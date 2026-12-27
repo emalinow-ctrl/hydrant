@@ -220,6 +220,8 @@ jobs:
             Write-Host "--- mount log summary ---"
             Write-Host ("transfer key reused: " + (Select-String -Path $log -Pattern 'transfer key reused' -SimpleMatch).Count)
             Select-String -Path $log -Pattern '\] FAIL ' | ForEach-Object { if ($_.Line -match 'status=(\S+)') { $Matches[1] } } | Group-Object | ForEach-Object { Write-Host "FAIL status=$($_.Name): $($_.Count)" }
+            Write-Host "--- first failed transfers, with the lines before them ---"
+            Select-String -Path $log -Pattern '\] FAIL ' -Context 6,0 | Select-Object -First 6 | ForEach-Object { $_.Context.PreContext; $_.Line; '' }
             Write-Host "--- mount log (last 40 lines) ---"; Get-Content $log -Tail 40
           }
           if ($code -ne 0) { throw "hydrant torture failed with exit code $code" }
