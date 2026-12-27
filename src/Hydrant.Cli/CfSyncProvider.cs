@@ -27,6 +27,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly HydrationTraceLog _trace;
     private readonly HydrateMode _hydrateMode;
     private readonly CF_HYDRATION_POLICY_PRIMARY _policy;
+    private readonly HydrationCoordinator _coordinator;
     private readonly ConcurrentDictionary<string, string> _shaToPath = new(StringComparer.OrdinalIgnoreCase);
 
     private GCHandle _selfHandle;
@@ -39,7 +40,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         IBlobStore blobStore,
         HydrationTraceLog trace,
         HydrateMode hydrateMode,
-        CF_HYDRATION_POLICY_PRIMARY policy)
+        CF_HYDRATION_POLICY_PRIMARY policy,
+        int workers = 16)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _store = store;
@@ -48,6 +50,12 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _trace = trace;
         _hydrateMode = hydrateMode;
         _policy = policy;
+        _coordinator = new HydrationCoordinator(
+            _blobStore,
+            _executor,
+            _trace,
+            maxConcurrency: workers,
+            wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile);
     }
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)
@@ -98,7 +106,6 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             int hr = CfNative.CfRegisterSyncRoot(_syncRootPath, &reg, &policies, flags);
             if (hr < 0)
             {
-                // Retry with UPDATE flag if already registered.
                 int updateHr = CfNative.CfRegisterSyncRoot(
                     _syncRootPath,
                     &reg,
@@ -112,7 +119,6 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             }
         }
 
-        // Index sha -> path for readable logs and create placeholders grouped by parent directory.
         var byDir = new Dictionary<string, List<StoreManifestEntry>>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in manifest.Files)
         {
@@ -292,126 +298,25 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             pid,
             info.PriorityHint);
 
-        long length = info.FileSize;
-        long reqOffset = parameters.RequiredFileOffset;
-        long reqLength = parameters.RequiredLength;
-        if (_hydrateMode == HydrateMode.WholeFile)
-        {
-            _ = Task.Run(() => DispatchWholeFileBaselineAsync(ctx, shaHex, length, reqOffset, reqLength));
-        }
-        else
-        {
-            _ = Task.Run(() => DispatchRangeFetchAsync(ctx, shaHex, length, reqOffset, reqLength));
-        }
-    }
-
-    private async Task DispatchRangeFetchAsync(
-        TransferContext ctx,
-        string shaHex,
-        long fileSize,
-        long reqOffset,
-        long reqLength)
-    {
-        ByteRange rawReq = ByteRange.FromOffsetLength(reqOffset, reqLength == RangeMath.CfEof ? Math.Max(0, fileSize - reqOffset) : reqLength);
-        ByteRange aligned = RangeMath.AlignRequiredRange(reqOffset, reqLength, fileSize);
-        _trace.Record(new HydrationEvent(
-            DateTimeOffset.UtcNow,
-            HydrationEventKind.FetchRequested,
-            ctx.RelativePath,
-            ctx.TransferKey,
-            rawReq,
-            aligned,
-            ctx.ProcessId,
-            0,
-            CloudStatus.STATUS_SUCCESS));
-
-        if (aligned.IsEmpty)
-        {
-            if (fileSize == 0)
-            {
-                _executor.TransferData(ctx, 0, ReadOnlyMemory<byte>.Empty);
-            }
-            return;
-        }
-
-        foreach (ByteRange chunk in RangeMath.PlanChunks(aligned, fileSize))
-        {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            try
-            {
-                byte[] data = await _blobStore.ReadRangeAsync(shaHex, chunk.Start, (int)chunk.Length, CancellationToken.None)
-                    .ConfigureAwait(false);
-                int hr = _executor.TransferData(ctx, chunk.Start, data);
-                sw.Stop();
-                _trace.Record(new HydrationEvent(
-                    DateTimeOffset.UtcNow,
-                    hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
-                    ctx.RelativePath,
-                    ctx.TransferKey,
-                    rawReq,
-                    new ByteRange(chunk.Start, chunk.Start + data.Length),
-                    ctx.ProcessId,
-                    sw.Elapsed.TotalMilliseconds,
-                    hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr));
-                if (hr < 0)
-                {
-                    break;
-                }
-            }
-            catch (CloudStoreException ex)
-            {
-                sw.Stop();
-                _executor.FailTransfer(ctx, chunk.Start, chunk.Length, ex.CloudStatusCode);
-                _trace.Record(new HydrationEvent(
-                    DateTimeOffset.UtcNow,
-                    HydrationEventKind.TransferFailed,
-                    ctx.RelativePath,
-                    ctx.TransferKey,
-                    rawReq,
-                    chunk,
-                    ctx.ProcessId,
-                    sw.Elapsed.TotalMilliseconds,
-                    ex.CloudStatusCode,
-                    ex.Message));
-                break;
-            }
-        }
-    }
-
-    private async Task DispatchWholeFileBaselineAsync(
-        TransferContext ctx,
-        string shaHex,
-        long length,
-        long reqOffset,
-        long reqLength)
-    {
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        try
-        {
-            byte[] data = await _blobStore.ReadRangeAsync(shaHex, 0, (int)length, CancellationToken.None)
-                .ConfigureAwait(false);
-            int hr = _executor.TransferData(ctx, 0, data);
-            sw.Stop();
-            _trace.Record(new HydrationEvent(
-                DateTimeOffset.UtcNow,
-                hr >= 0 ? HydrationEventKind.WholeFileFallback : HydrationEventKind.TransferFailed,
-                ctx.RelativePath,
-                ctx.TransferKey,
-                ByteRange.FromOffsetLength(reqOffset, reqLength),
-                ByteRange.FromOffsetLength(0, data.Length),
-                ctx.ProcessId,
-                sw.Elapsed.TotalMilliseconds,
-                hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr));
-        }
-        catch (CloudStoreException ex)
-        {
-            _executor.FailTransfer(ctx, 0, length, ex.CloudStatusCode);
-        }
+        _coordinator.EnqueueFetch(new HydrationRequest(
+            ctx,
+            parameters.RequiredFileOffset,
+            parameters.RequiredLength,
+            parameters.OptionalFileOffset,
+            parameters.OptionalLength,
+            IsRecovery: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_RECOVERY) != 0,
+            IsExplicitHydration: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0));
     }
 
     public void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters)
     {
-        // Wired in Commit 4 with HydrationCoordinator IntervalSet.
+        _coordinator.Cancel(new CancelRequest(
+            info.TransferKey,
+            parameters.FetchData.FileOffset,
+            parameters.FetchData.Length,
+            IsTimeout: (parameters.Flags & CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT) != 0,
+            IsAborted: (parameters.Flags & CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_ABORTED) != 0,
+            RequestKey: info.RequestKey));
     }
 
     public void OnDehydrate(in CF_CALLBACK_INFO info, in CF_CALLBACK_DEHYDRATE parameters)
@@ -436,6 +341,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             _connected = false;
             CfNative.CfDisconnectSyncRoot(_connectionKey);
         }
+        _coordinator.DisposeAsync().AsTask().GetAwaiter().GetResult();
         if (_selfHandle.IsAllocated)
         {
             _selfHandle.Free();
