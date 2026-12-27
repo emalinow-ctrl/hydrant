@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ '**' ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -10,10 +11,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     name: Linux Build & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -26,11 +32,12 @@ jobs:
         run: dotnet build Hydrant.slnx -c Release
 
       - name: Run Unit & Mock Torture Tests
-        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal
+        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal --blame-hang-timeout 2m
 
   windows-abi-and-aot:
     name: Windows ABI Proof, Tests & NativeAOT (${{ matrix.rid }})
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +56,7 @@ jobs:
 
       - name: Run Tests
         if: matrix.rid == 'win-x64'
-        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal
+        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal --blame-hang-timeout 2m
 
       - name: Publish Windows NativeAOT (${{ matrix.rid }})
         run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r ${{ matrix.rid }} -o artifacts/${{ matrix.rid }}
@@ -98,3 +105,95 @@ jobs:
           name: hydrant-${{ matrix.rid }}
           path: artifacts/${{ matrix.rid }}/hydrant.exe
           retention-days: 14
+
+  stress:
+    name: Stress Tests x5 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Build Tests
+        run: dotnet build tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release
+
+      # 64 readers, unaligned reads, racing sub-range cancels, injected disk and network
+      # errors, then a SHA-256 verify pass. Repeated because thread timing differs each run.
+      - name: Run 64-Reader Stress Suite 5 Times
+        shell: bash
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "::group::Stress round $i of 5"
+            dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build \
+              --filter "Category=Stress" --blame-hang-timeout 2m --logger "console;verbosity=normal"
+            echo "::endgroup::"
+          done
+
+  live-torture:
+    name: Live cldflt.sys Torture (win-x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      # Runs the real `hydrant torture` harness against cldflt.sys when the runner allows a
+      # sync root. Hosted Windows Server runners may not, so a failed registration is reported
+      # as a warning and the step is skipped; once the mount connects, any torture failure fails CI.
+      - name: Mount, Torture (64 readers, 35% cancels, 3 rounds), Unmount
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path artifacts\win-x64\hydrant.exe
+          $store = Join-Path $env:RUNNER_TEMP 'hydrant-store'
+          $root = Join-Path $env:RUNNER_TEMP 'Hydrant'
+          $log = Join-Path $env:RUNNER_TEMP 'mount.log'
+          $err = Join-Path $env:RUNNER_TEMP 'mount.err.log'
+
+          & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
+          if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
+
+          $mount = Start-Process -FilePath $exe -PassThru -NoNewWindow `
+            -RedirectStandardOutput $log -RedirectStandardError $err `
+            -ArgumentList @('mount', $store, $root, '--policy', 'partial', '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
+
+          $connected = $false
+          for ($i = 0; $i -lt 60 -and -not $mount.HasExited; $i++) {
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet)) { $connected = $true; break }
+            Start-Sleep -Milliseconds 500
+          }
+
+          if (-not $connected) {
+            Write-Host "--- mount stdout ---"; if (Test-Path $log) { Get-Content $log }
+            Write-Host "--- mount stderr ---"; if (Test-Path $err) { Get-Content $err }
+            if (-not $mount.HasExited) { Stop-Process -Id $mount.Id -Force }
+            Write-Host "::warning title=Live torture skipped::This runner did not allow a Cloud Files sync root, so the live cldflt.sys torture run was skipped. The mock stress suite still ran."
+            & $exe unmount $root 2>$null
+            exit 0
+          }
+
+          try {
+            & $exe torture $root --store $store --readers 64 --cancel-rate 0.35 --rounds 3 --seed 42 --dehydrate-between-rounds
+            $code = $LASTEXITCODE
+          }
+          finally {
+            if (-not $mount.HasExited) { Stop-Process -Id $mount.Id -Force }
+            Start-Sleep -Milliseconds 500
+            & $exe unmount $root
+            Write-Host "--- mount log (last 40 lines) ---"; Get-Content $log -Tail 40
+          }
+          if ($code -ne 0) { throw "hydrant torture failed with exit code $code" }
