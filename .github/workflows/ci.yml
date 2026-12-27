@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [ dehydrate-between-rounds, single-reader, single-reader-one-worker, one-worker ]
+        mode: [ dehydrate-between-rounds, single-reader ]
     # Known failing (see docs/release-notes/v0.1.0.md, "Known issues"): shown in each run,
     # but not blocking until the live SHA-256 mismatch and timeouts are fixed.
     # Delete this line once the job passes.
@@ -176,7 +176,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
 
           $mountArgs = @('mount', $store, $root, '--policy', 'partial', '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
-          if ('${{ matrix.mode }}' -like '*one-worker') { $mountArgs += @('--workers', '1') }
           $mount = Start-Process -FilePath $exe -PassThru -NoNewWindow `
             -RedirectStandardOutput $log -RedirectStandardError $err -ArgumentList $mountArgs
 
@@ -197,8 +196,7 @@ jobs:
 
           $code = 1
           try {
-            # dehydrate-between-rounds is the full test. The single-reader and one-worker modes
-            # isolate whether failures need cancels, many readers, or parallel transfers.
+            # dehydrate-between-rounds is the full test; single-reader (no cancels) is a quick baseline.
             $readers = '64'; $cancelRate = '0.35'
             if ('${{ matrix.mode }}' -like 'single-reader*') { $readers = '1'; $cancelRate = '0' }
             $tortureArgs = @('torture', $root, '--store', $store, '--readers', $readers, '--cancel-rate', $cancelRate, '--rounds', '3', '--seed', '42')

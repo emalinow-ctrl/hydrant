@@ -478,41 +478,51 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
                     foreach (ByteRange slice in stillDemanded)
                     {
-                        int localOffset = (int)(slice.Start - claim.Range.Start);
-                        int localLength = (int)Math.Min(slice.Length, Math.Max(0, buffer.Length - localOffset));
-                        if (localLength <= 0)
+                        List<(TransferContext Target, ByteRange Part)> targets;
+                        lock (state.Sync)
                         {
-                            continue;
+                            targets = PlanDeliveryLocked(state, ctx, slice);
                         }
 
-                        ReadOnlyMemory<byte> sliceMemory = buffer.AsMemory(localOffset, localLength);
-                        int hr;
-                        TransferContext usedCtx = ctx;
                         try
                         {
-                            var sliceCopy = sliceMemory;
-                            long sliceStart = slice.Start;
-                            hr = ExecuteForLiveRequest(state, ctx, slice, c => _executor.TransferData(c, sliceStart, sliceCopy), out usedCtx);
+                            foreach (var (target, part) in targets)
+                            {
+                                int localOffset = (int)(part.Start - claim.Range.Start);
+                                int localLength = (int)Math.Min(part.Length, Math.Max(0, buffer.Length - localOffset));
+                                if (localLength <= 0)
+                                {
+                                    continue;
+                                }
+
+                                int hr = _executor.TransferData(target, part.Start, buffer.AsMemory(localOffset, localLength));
+                                if (IsRequestGone(hr))
+                                {
+                                    lock (state.Sync)
+                                    {
+                                        state.LiveRequests.Remove(target.RequestKey);
+                                    }
+                                }
+
+                                _trace.Record(new HydrationEvent(
+                                    DateTimeOffset.UtcNow,
+                                    hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
+                                    ctx.RelativePath,
+                                    ctx.TransferKey,
+                                    claim.Range,
+                                    new ByteRange(part.Start, part.Start + localLength),
+                                    target.ProcessId,
+                                    sw.Elapsed.TotalMilliseconds,
+                                    hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
+                                    IsRequestGone(hr) ? $"request {target.RequestKey} already gone" : null));
+                            }
                         }
                         catch (Exception ex)
                         {
                             // The slice is already out of ActiveDemand, so tell the kernel it failed
-                            // rather than leave the reader waiting, and move on to the next slice.
+                            // rather than leave the readers waiting, and move on to the next slice.
                             FailSlice(state, ctx, claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, sw.Elapsed.TotalMilliseconds);
-                            continue;
                         }
-
-                        _trace.Record(new HydrationEvent(
-                            DateTimeOffset.UtcNow,
-                            hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
-                            ctx.RelativePath,
-                            ctx.TransferKey,
-                            claim.Range,
-                            new ByteRange(slice.Start, slice.Start + localLength),
-                            ctx.ProcessId,
-                            sw.Elapsed.TotalMilliseconds,
-                            hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
-                            usedCtx.RequestKey != ctx.RequestKey ? $"sent under live request {usedCtx.RequestKey}" : null));
                     }
                 }
                 finally
@@ -548,50 +558,39 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED || hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_ABORTED;
 
     /// <summary>
-    /// Demand from several FETCH_DATA requests is coalesced, but CfExecute names one RequestKey.
-    /// If cldflt.sys says that request is gone (its reader cancelled), the bytes are still owed to
-    /// the other readers, so send them again under another live request that overlaps the slice.
-    /// Before this, the transfer was dropped and the other readers waited until the kernel timed out.
+    /// Store reads are shared between readers, but each FETCH_DATA request gets its own transfer of
+    /// the bytes it asked for, under its own RequestKey. Sending one reader's bytes under another
+    /// reader's key left the first reader waiting: in the live torture run those readers timed out,
+    /// and the kernel failed others with ERROR_CLOUD_FILE_* and alignment errors. Bytes in the slice
+    /// that no live request covers (a request without a key) go under the claim's context.
     /// </summary>
-    private static int ExecuteForLiveRequest(
+    private static List<(TransferContext Target, ByteRange Part)> PlanDeliveryLocked(
         FileHydrationState state,
-        TransferContext first,
-        ByteRange slice,
-        Func<TransferContext, int> execute,
-        out TransferContext used)
+        TransferContext claimContext,
+        ByteRange slice)
     {
-        const int MaxAttempts = 8;
-        var tried = new HashSet<long>();
-        TransferContext? candidate = first;
-        used = first;
-        int hr = 0;
+        var targets = new List<(TransferContext Target, ByteRange Part)>();
+        var leftover = new IntervalSet();
+        leftover.Add(slice);
 
-        for (int attempt = 0; attempt < MaxAttempts && candidate is not null; attempt++)
+        foreach (var live in state.LiveRequests.Values)
         {
-            used = candidate;
-            tried.Add(candidate.RequestKey);
-            hr = execute(candidate);
-            if (hr >= 0 || !IsRequestGone(hr))
+            ByteRange part = live.Range.Intersect(slice);
+            if (part.IsEmpty)
             {
-                return hr;
+                continue;
             }
-
-            lock (state.Sync)
-            {
-                state.LiveRequests.Remove(candidate.RequestKey);
-                candidate = null;
-                foreach (var live in state.LiveRequests.Values)
-                {
-                    if (!tried.Contains(live.Context.RequestKey) && live.Range.Overlaps(slice))
-                    {
-                        candidate = live.Context;
-                        break;
-                    }
-                }
-            }
+            targets.Add((live.Context, part));
+            leftover.Subtract(live.Range);
         }
 
-        return hr;
+        foreach (ByteRange rest in leftover.Snapshot())
+        {
+            targets.Add((claimContext, rest));
+        }
+
+        targets.Sort((x, y) => x.Part.CompareTo(y.Part));
+        return targets;
     }
 
     /// <summary>
@@ -712,7 +711,21 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         try
         {
-            ExecuteForLiveRequest(state, ctx, slice, c => _executor.FailTransfer(c, slice.Start, slice.Length, failStatus), out _);
+            List<(TransferContext Target, ByteRange Part)> targets;
+            lock (state.Sync)
+            {
+                targets = PlanDeliveryLocked(state, ctx, slice);
+            }
+            foreach (var (target, part) in targets)
+            {
+                if (IsRequestGone(_executor.FailTransfer(target, part.Start, part.Length, failStatus)))
+                {
+                    lock (state.Sync)
+                    {
+                        state.LiveRequests.Remove(target.RequestKey);
+                    }
+                }
+            }
         }
         catch (Exception failEx)
         {
