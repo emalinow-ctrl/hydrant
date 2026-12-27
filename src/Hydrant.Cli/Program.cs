@@ -45,6 +45,12 @@ internal static class Program
         {
             "mount" => RunMount(args[1..]),
             "unmount" => RunUnmount(args[1..]),
+            "torture" => RunTorture(args[1..]),
+            "status" => RunStatus(args[1..]),
+            "dehydrate" => RunDehydrate(args[1..]),
+            "pin" => RunPin(args[1..], CF_PIN_STATE.CF_PIN_STATE_PINNED),
+            "unpin" => RunPin(args[1..], CF_PIN_STATE.CF_PIN_STATE_UNPINNED),
+            "shell-probe" => RunShellProbe(args[1..]),
             _ => Unknown(cmd),
         };
     }
@@ -63,8 +69,14 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--latency-ms N] [--jitter-ms N] [--fail-rate R] [--workers N]");
         Console.WriteLine("  hydrant unmount <syncRootPath>");
+        Console.WriteLine("  hydrant status <path>");
+        Console.WriteLine("  hydrant dehydrate <path>");
+        Console.WriteLine("  hydrant pin <path> [--recurse]");
+        Console.WriteLine("  hydrant unpin <path> [--recurse]");
+        Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
+        Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
     }
 
     private static int RunInitStore(string[] args)
@@ -96,7 +108,7 @@ internal static class Program
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("Usage: hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file]");
+            Console.Error.WriteLine("Usage: hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--latency-ms N] [--jitter-ms N] [--fail-rate R] [--workers N]");
             return 1;
         }
 
@@ -161,6 +173,78 @@ internal static class Program
         return 0;
     }
 
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunTorture(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
+            return 1;
+        }
+
+        string syncRoot = args[0];
+        string? storePath = FindOptionValue(args, "--store");
+        if (string.IsNullOrWhiteSpace(storePath))
+        {
+            Console.Error.WriteLine("Missing required --store <storePath> argument.");
+            return 1;
+        }
+
+        int readers = GetIntOption(args, "--readers", 64);
+        double cancelRate = GetDoubleOption(args, "--cancel-rate", 0.35);
+        int rounds = GetIntOption(args, "--rounds", 3);
+        int seed = GetIntOption(args, "--seed", 42);
+        bool dehydrateBetweenRounds = HasFlag(args, "--dehydrate-between-rounds");
+
+        return TortureHarness.Run(syncRoot, storePath, readers, cancelRate, rounds, seed, dehydrateBetweenRounds);
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunStatus(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: hydrant status <path>");
+            return 1;
+        }
+        PlaceholderInspector.PrintStatus(args[0]);
+        return 0;
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunDehydrate(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: hydrant dehydrate <path>");
+            return 1;
+        }
+        return PlaceholderInspector.Dehydrate(args[0]);
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunPin(string[] args, CF_PIN_STATE pinState)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine($"Usage: hydrant {(pinState == CF_PIN_STATE.CF_PIN_STATE_PINNED ? "pin" : "unpin")} <path> [--recurse]");
+            return 1;
+        }
+        return PlaceholderInspector.SetPinState(args[0], pinState, HasFlag(args, "--recurse"));
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunShellProbe(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
+            return 1;
+        }
+        string mode = GetStringOption(args, "--mode", "check");
+        return ShellIntegrationProbe.Run(args[0], mode);
+    }
+
     internal static int GetIntOption(string[] args, string name, int defaultValue)
     {
         string? raw = FindOptionValue(args, name);
@@ -179,6 +263,9 @@ internal static class Program
 
     internal static string GetStringOption(string[] args, string name, string defaultValue)
         => FindOptionValue(args, name) ?? defaultValue;
+
+    internal static bool HasFlag(string[] args, string name)
+        => args.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));
 
     internal static string? FindOptionValue(string[] args, string name)
     {
