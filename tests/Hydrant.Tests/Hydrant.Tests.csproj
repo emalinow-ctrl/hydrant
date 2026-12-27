@@ -11,6 +11,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Hydrant.Core\Hydrant.Core.csproj" />
     <ProjectReference Include="..\..\src\Hydrant.Interop\Hydrant.Interop.csproj" />
   </ItemGroup>
 </Project>
