@@ -9,6 +9,8 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
 {
     public int TransferData(TransferContext context, long offset, ReadOnlyMemory<byte> data)
     {
+        RangeMath.ValidateTransferRange(offset, data.Length, context.FileSize);
+
         fixed (byte* bufferPtr = data.Span)
         {
             var opInfo = new CF_OPERATION_INFO
@@ -39,6 +41,7 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
 
     public int FailTransfer(TransferContext context, long offset, long length, int cloudStatus)
     {
+        RangeMath.ValidateTransferRange(offset, length, context.FileSize);
         int normalized = CloudStatus.NormalizeFailureStatus(cloudStatus);
 
         var opInfo = new CF_OPERATION_INFO
