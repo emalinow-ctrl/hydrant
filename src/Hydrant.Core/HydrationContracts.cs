@@ -31,7 +31,8 @@ public sealed record CancelRequest(
     long FileOffset,
     long Length,
     bool IsTimeout = false,
-    bool IsAborted = false);
+    bool IsAborted = false,
+    long RequestKey = 0);
 
 public enum HydrationEventKind
 {

@@ -118,11 +118,19 @@ internal static class Program
             _ => HydrateMode.Range,
         };
 
+        int latencyMs = GetIntOption(args, "--latency-ms", 0);
+        int jitterMs = GetIntOption(args, "--jitter-ms", 0);
+        double failRate = GetDoubleOption(args, "--fail-rate", 0.0);
+        int workers = GetIntOption(args, "--workers", 16);
+
         var store = new ContentAddressedStore(storePath);
+        IBlobStore backend = (latencyMs > 0 || jitterMs > 0 || failRate > 0.0)
+            ? new FaultInjectingStore(store, new FaultInjectionOptions(latencyMs, jitterMs, failRate))
+            : store;
         var manifest = store.LoadManifest();
         var trace = new HydrationTraceLog(Console.WriteLine);
 
-        using var provider = new CfSyncProvider(syncRoot, store, store, trace, mode, policy);
+        using var provider = new CfSyncProvider(syncRoot, store, backend, trace, mode, policy, workers);
         provider.RegisterAndPopulate(manifest);
         provider.Connect();
 
@@ -157,6 +165,16 @@ internal static class Program
     {
         string? raw = FindOptionValue(args, name);
         return raw is not null && int.TryParse(raw, out int parsed) ? parsed : defaultValue;
+    }
+
+    internal static double GetDoubleOption(string[] args, string name, double defaultValue)
+    {
+        string? raw = FindOptionValue(args, name);
+        return raw is not null && double.TryParse(
+            raw,
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out double parsed) ? parsed : defaultValue;
     }
 
     internal static string GetStringOption(string[] args, string name, string defaultValue)

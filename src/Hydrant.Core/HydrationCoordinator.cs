@@ -1,0 +1,501 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Threading.Channels;
+
+namespace Hydrant.Core;
+
+/// <summary>
+/// Concurrent range-exact Cloud Files hydration coordinator.
+/// Tracks active demand per TransferKey as a canonical IntervalSet so overlapping FETCH_DATA
+/// requests coalesce cleanly and strict sub-range CANCEL_FETCH_DATA requests cancel only the
+/// abandoned slices while preserving still-needed sibling ranges and 4 KB / EOF alignment.
+/// </summary>
+public sealed class HydrationCoordinator : IAsyncDisposable
+{
+    private readonly IBlobStore _store;
+    private readonly ICfExecutor _executor;
+    private readonly HydrationTraceLog _trace;
+    private readonly long _maxChunkSize;
+    private readonly bool _wholeFileBaseline;
+    private readonly ConcurrentDictionary<long, FileHydrationState> _files = new();
+    private readonly Channel<long> _workChannel = Channel.CreateUnbounded<long>(
+        new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
+    private readonly Task[] _workers;
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private int _activeWorkCount;
+    private TaskCompletionSource _idleTcs = CreateCompletedTcs();
+    private readonly Lock _idleLock = new();
+
+    public HydrationCoordinator(
+        IBlobStore store,
+        ICfExecutor executor,
+        HydrationTraceLog trace,
+        int maxConcurrency = 16,
+        long maxChunkSize = RangeMath.DefaultChunkSize,
+        bool wholeFileBaseline = false)
+    {
+        if (maxConcurrency <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxConcurrency));
+        }
+        if (maxChunkSize <= 0 || maxChunkSize % RangeMath.PageSize != 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxChunkSize));
+        }
+
+        _store = store;
+        _executor = executor;
+        _trace = trace;
+        _maxChunkSize = maxChunkSize;
+        _wholeFileBaseline = wholeFileBaseline;
+
+        _workers = new Task[maxConcurrency];
+        for (int i = 0; i < maxConcurrency; i++)
+        {
+            _workers[i] = Task.Run(() => WorkerLoopAsync(_shutdownCts.Token));
+        }
+    }
+
+    public void EnqueueFetch(HydrationRequest request)
+    {
+        var ctx = request.Context;
+        long reqLength = request.RequiredLength;
+        long reqOffset = request.RequiredOffset;
+
+        ByteRange rawReq = ByteRange.FromOffsetLength(
+            Math.Max(0, reqOffset),
+            reqLength == RangeMath.CfEof ? Math.Max(0, ctx.FileSize - Math.Max(0, reqOffset)) : reqLength);
+
+        ByteRange aligned = _wholeFileBaseline
+            ? (ctx.FileSize > 0 ? new ByteRange(0, ctx.FileSize) : ByteRange.Empty)
+            : RangeMath.AlignRequiredRange(reqOffset, reqLength, ctx.FileSize);
+
+        _trace.Record(new HydrationEvent(
+            DateTimeOffset.UtcNow,
+            _wholeFileBaseline ? HydrationEventKind.WholeFileFallback : HydrationEventKind.FetchRequested,
+            ctx.RelativePath,
+            ctx.TransferKey,
+            rawReq,
+            aligned,
+            ctx.ProcessId,
+            0,
+            CloudStatus.STATUS_SUCCESS));
+
+        if (ctx.FileSize == 0)
+        {
+            _executor.TransferData(ctx, 0, ReadOnlyMemory<byte>.Empty);
+            return;
+        }
+
+        if (aligned.IsEmpty)
+        {
+            return;
+        }
+
+        var state = _files.GetOrAdd(ctx.TransferKey, key => new FileHydrationState(key, ctx));
+        bool shouldWake = false;
+
+        lock (state.Sync)
+        {
+            // Check for out-of-order cancel matching this explicit RequestKey.
+            if (ctx.RequestKey != 0 && state.PreCancelledRequestKeys.Remove(ctx.RequestKey))
+            {
+                _trace.Record(new HydrationEvent(
+                    DateTimeOffset.UtcNow,
+                    HydrationEventKind.CancelledSkip,
+                    ctx.RelativePath,
+                    ctx.TransferKey,
+                    rawReq,
+                    ByteRange.Empty,
+                    ctx.ProcessId,
+                    0,
+                    CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                    "pre-cancelled request key"));
+                return;
+            }
+
+            state.LatestContext = ctx;
+            state.FileSize = ctx.FileSize;
+            state.ActiveDemand.Add(aligned);
+
+            // Schedule work if there is uncovered demand and we haven't already queued enough wakeups.
+            if (!state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
+            {
+                shouldWake = true;
+                IncrementActiveWork();
+            }
+        }
+
+        if (shouldWake)
+        {
+            if (!_workChannel.Writer.TryWrite(ctx.TransferKey))
+            {
+                DecrementActiveWork();
+            }
+        }
+    }
+
+    public void Cancel(CancelRequest request)
+    {
+        var state = _files.GetOrAdd(request.TransferKey, key => new FileHydrationState(key, null));
+        List<CancellationTokenSource>? toCancel = null;
+        string path;
+        uint pid;
+        ByteRange snapped;
+        long removedBytes = 0;
+
+        lock (state.Sync)
+        {
+            path = state.LatestContext?.RelativePath ?? $"tk:{request.TransferKey}";
+            pid = state.LatestContext?.ProcessId ?? 0;
+
+            if (state.LatestContext is null)
+            {
+                // Out-of-order cancel arrived before the matching FETCH_DATA callback.
+                if (request.RequestKey != 0)
+                {
+                    state.PreCancelledRequestKeys.Add(request.RequestKey);
+                }
+                snapped = ByteRange.Empty;
+            }
+            else
+            {
+                snapped = RangeMath.SnapCancelInward(request.FileOffset, request.Length, state.FileSize);
+                if (!snapped.IsEmpty)
+                {
+                    long before = state.ActiveDemand.TotalLength;
+                    state.ActiveDemand.Subtract(snapped);
+                    long after = state.ActiveDemand.TotalLength;
+                    removedBytes = Math.Max(0, before - after);
+
+                    // Abort any in-flight store read whose entire chunk is no longer demanded.
+                    for (int i = 0; i < state.InFlightClaims.Count; i++)
+                    {
+                        var claim = state.InFlightClaims[i];
+                        if (!state.ActiveDemand.Overlaps(claim.Range))
+                        {
+                            toCancel ??= [];
+                            toCancel.Add(claim.Cts);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (toCancel is not null)
+        {
+            for (int i = 0; i < toCancel.Count; i++)
+            {
+                try
+                {
+                    toCancel[i].Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        ByteRange rawCancel = ByteRange.FromOffsetLength(
+            Math.Max(0, request.FileOffset),
+            request.Length == RangeMath.CfEof ? Math.Max(0, state.FileSize - Math.Max(0, request.FileOffset)) : request.Length);
+
+        _trace.Record(new HydrationEvent(
+            DateTimeOffset.UtcNow,
+            HydrationEventKind.CancelRequested,
+            path,
+            request.TransferKey,
+            rawCancel,
+            snapped,
+            pid,
+            0,
+            CloudStatus.STATUS_SUCCESS,
+            removedBytes > 0 ? $"removed={removedBytes}B" : "already-completed-or-subpage"));
+    }
+
+    public Task WaitForIdleAsync()
+    {
+        lock (_idleLock)
+        {
+            return _idleTcs.Task;
+        }
+    }
+
+    private void IncrementActiveWork()
+    {
+        lock (_idleLock)
+        {
+            _activeWorkCount++;
+            if (_activeWorkCount == 1)
+            {
+                _idleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+    }
+
+    private void DecrementActiveWork()
+    {
+        TaskCompletionSource? toComplete = null;
+        lock (_idleLock)
+        {
+            _activeWorkCount--;
+            if (_activeWorkCount <= 0)
+            {
+                _activeWorkCount = 0;
+                toComplete = _idleTcs;
+            }
+        }
+        toComplete?.TrySetResult();
+    }
+
+    private async Task WorkerLoopAsync(CancellationToken shutdownToken)
+    {
+        try
+        {
+            await foreach (long transferKey in _workChannel.Reader.ReadAllAsync(shutdownToken).ConfigureAwait(false))
+            {
+                try
+                {
+                    await ProcessFileWorkAsync(transferKey, shutdownToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    DecrementActiveWork();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private async Task ProcessFileWorkAsync(long transferKey, CancellationToken shutdownToken)
+    {
+        if (!_files.TryGetValue(transferKey, out FileHydrationState? state))
+        {
+            return;
+        }
+
+        while (!shutdownToken.IsCancellationRequested)
+        {
+            InFlightClaim? claim = null;
+            TransferContext? ctx = null;
+            bool reEnqueueSibling = false;
+
+            lock (state.Sync)
+            {
+                ByteRange uncovered = state.ActiveDemand.FindFirstUncovered(state.InFlight);
+                if (uncovered.IsEmpty || state.LatestContext is null)
+                {
+                    return;
+                }
+
+                const long WholeFileChunkSize = 1_048_576L; // 1 MiB (4 KB aligned)
+                long chunkLen = _wholeFileBaseline
+                    ? Math.Min(WholeFileChunkSize, uncovered.Length)
+                    : Math.Min(_maxChunkSize, uncovered.Length);
+
+                // Ensure planned chunk satisfies 4 KB / EOF rules.
+                var chunk = new ByteRange(uncovered.Start, uncovered.Start + chunkLen);
+                RangeMath.ValidateTransferRange(chunk.Start, chunk.Length, state.FileSize);
+
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+                claim = new InFlightClaim(chunk, cts);
+                state.InFlight.Add(chunk);
+                state.InFlightClaims.Add(claim);
+                ctx = state.LatestContext;
+
+                // Wake a peer worker if additional chunks remain ready in parallel.
+                if (!state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
+                {
+                    reEnqueueSibling = true;
+                    IncrementActiveWork();
+                }
+            }
+
+            if (reEnqueueSibling)
+            {
+                if (!_workChannel.Writer.TryWrite(transferKey))
+                {
+                    DecrementActiveWork();
+                }
+            }
+
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                byte[] buffer;
+                try
+                {
+                    buffer = await _store.ReadRangeAsync(
+                        ctx.Sha256Hex,
+                        claim.Range.Start,
+                        (int)claim.Range.Length,
+                        claim.Cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested)
+                {
+                    sw.Stop();
+                    _trace.Record(new HydrationEvent(
+                        DateTimeOffset.UtcNow,
+                        HydrationEventKind.CancelledSkip,
+                        ctx.RelativePath,
+                        ctx.TransferKey,
+                        claim.Range,
+                        ByteRange.Empty,
+                        ctx.ProcessId,
+                        sw.Elapsed.TotalMilliseconds,
+                        CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                        "aborted in-flight store read"));
+                    continue;
+                }
+                catch (CloudStoreException ex)
+                {
+                    sw.Stop();
+                    int failStatus = CloudStatus.NormalizeFailureStatus(ex.CloudStatusCode);
+                    List<ByteRange> stillDemandedOnFail;
+                    lock (state.Sync)
+                    {
+                        stillDemandedOnFail = state.ActiveDemand.Intersect(claim.Range);
+                        foreach (ByteRange failSlice in stillDemandedOnFail)
+                        {
+                            state.ActiveDemand.Subtract(failSlice);
+                        }
+                    }
+
+                    foreach (ByteRange failSlice in stillDemandedOnFail)
+                    {
+                        _executor.FailTransfer(ctx, failSlice.Start, failSlice.Length, failStatus);
+                        _trace.Record(new HydrationEvent(
+                            DateTimeOffset.UtcNow,
+                            HydrationEventKind.TransferFailed,
+                            ctx.RelativePath,
+                            ctx.TransferKey,
+                            claim.Range,
+                            failSlice,
+                            ctx.ProcessId,
+                            sw.Elapsed.TotalMilliseconds,
+                            failStatus,
+                            ex.Message));
+                    }
+                    continue;
+                }
+
+                // Atomically snapshot and consume only the still-demanded sub-ranges right before transfer.
+                List<ByteRange> stillDemanded;
+                bool wasTrimmed;
+                lock (state.Sync)
+                {
+                    stillDemanded = state.ActiveDemand.Intersect(claim.Range);
+                    wasTrimmed = stillDemanded.Count > 1 ||
+                        (stillDemanded.Count == 1 && stillDemanded[0] != claim.Range);
+
+                    foreach (ByteRange slice in stillDemanded)
+                    {
+                        state.ActiveDemand.Subtract(slice);
+                    }
+                }
+
+                sw.Stop();
+
+                if (stillDemanded.Count == 0)
+                {
+                    _trace.Record(new HydrationEvent(
+                        DateTimeOffset.UtcNow,
+                        HydrationEventKind.CancelledSkip,
+                        ctx.RelativePath,
+                        ctx.TransferKey,
+                        claim.Range,
+                        ByteRange.Empty,
+                        ctx.ProcessId,
+                        sw.Elapsed.TotalMilliseconds,
+                        CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                        "cancelled before CfExecute"));
+                    continue;
+                }
+
+                if (wasTrimmed)
+                {
+                    _trace.Record(new HydrationEvent(
+                        DateTimeOffset.UtcNow,
+                        HydrationEventKind.PartialCancelTrim,
+                        ctx.RelativePath,
+                        ctx.TransferKey,
+                        claim.Range,
+                        stillDemanded[0],
+                        ctx.ProcessId,
+                        sw.Elapsed.TotalMilliseconds,
+                        CloudStatus.STATUS_SUCCESS,
+                        $"remainingSlices={stillDemanded.Count}"));
+                }
+
+                foreach (ByteRange slice in stillDemanded)
+                {
+                    int localOffset = (int)(slice.Start - claim.Range.Start);
+                    int localLength = (int)Math.Min(slice.Length, Math.Max(0, buffer.Length - localOffset));
+                    if (localLength <= 0)
+                    {
+                        continue;
+                    }
+
+                    ReadOnlyMemory<byte> sliceMemory = buffer.AsMemory(localOffset, localLength);
+                    int hr = _executor.TransferData(ctx, slice.Start, sliceMemory);
+                    _trace.Record(new HydrationEvent(
+                        DateTimeOffset.UtcNow,
+                        hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
+                        ctx.RelativePath,
+                        ctx.TransferKey,
+                        claim.Range,
+                        new ByteRange(slice.Start, slice.Start + localLength),
+                        ctx.ProcessId,
+                        sw.Elapsed.TotalMilliseconds,
+                        hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr));
+                }
+            }
+            finally
+            {
+                lock (state.Sync)
+                {
+                    state.InFlight.Subtract(claim.Range);
+                    state.InFlightClaims.Remove(claim);
+                }
+                claim.Cts.Dispose();
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _workChannel.Writer.TryComplete();
+        await _shutdownCts.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(_workers).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        _shutdownCts.Dispose();
+    }
+
+    private static TaskCompletionSource CreateCompletedTcs()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.SetResult();
+        return tcs;
+    }
+
+    private sealed record InFlightClaim(ByteRange Range, CancellationTokenSource Cts);
+
+    private sealed class FileHydrationState(long transferKey, TransferContext? initialContext)
+    {
+        public long TransferKey { get; } = transferKey;
+        public Lock Sync { get; } = new();
+        public TransferContext? LatestContext { get; set; } = initialContext;
+        public long FileSize { get; set; } = initialContext?.FileSize ?? 0;
+        public IntervalSet ActiveDemand { get; } = new();
+        public IntervalSet InFlight { get; } = new();
+        public List<InFlightClaim> InFlightClaims { get; } = [];
+        public HashSet<long> PreCancelledRequestKeys { get; } = [];
+    }
+}
