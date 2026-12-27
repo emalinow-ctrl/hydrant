@@ -158,6 +158,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             }
 
             state.LatestContext = ctx;
+            state.LiveRequests[ctx.RequestKey] = new LiveRequest(ctx, aligned);
             state.FileSize = ctx.FileSize;
             state.ActiveDemand.Add(aligned);
 
@@ -480,15 +481,18 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
                     ReadOnlyMemory<byte> sliceMemory = buffer.AsMemory(localOffset, localLength);
                     int hr;
+                    TransferContext usedCtx = ctx;
                     try
                     {
-                        hr = _executor.TransferData(ctx, slice.Start, sliceMemory);
+                        var sliceCopy = sliceMemory;
+                        long sliceStart = slice.Start;
+                        hr = ExecuteForLiveRequest(state, ctx, slice, c => _executor.TransferData(c, sliceStart, sliceCopy), out usedCtx);
                     }
                     catch (Exception ex)
                     {
                         // The slice is already out of ActiveDemand, so tell the kernel it failed
                         // rather than leave the reader waiting, and move on to the next slice.
-                        FailSlice(ctx, claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, sw.Elapsed.TotalMilliseconds);
+                        FailSlice(state, ctx, claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, sw.Elapsed.TotalMilliseconds);
                         continue;
                     }
 
@@ -501,7 +505,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         new ByteRange(slice.Start, slice.Start + localLength),
                         ctx.ProcessId,
                         sw.Elapsed.TotalMilliseconds,
-                        hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr));
+                        hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
+                        usedCtx.RequestKey != ctx.RequestKey ? $"sent under live request {usedCtx.RequestKey}" : null));
                 }
             }
             finally
@@ -510,8 +515,90 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 {
                     state.InFlight.Subtract(claim.Range);
                     state.InFlightClaims.Remove(claim);
+                    PruneServedRequestsLocked(state);
                 }
                 claim.Cts.Dispose();
+            }
+        }
+    }
+
+    // HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_REQUEST_CANCELED / _ABORTED): the RequestKey we sent is gone.
+    private const int HrRequestCanceled = unchecked((int)0x8007018E);
+    private const int HrRequestAborted = unchecked((int)0x8007018B);
+
+    private static bool IsRequestGone(int hr) =>
+        hr == HrRequestCanceled || hr == HrRequestAborted ||
+        hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED || hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_ABORTED;
+
+    /// <summary>
+    /// Demand from several FETCH_DATA requests is coalesced, but CfExecute names one RequestKey.
+    /// If cldflt.sys says that request is gone (its reader cancelled), the bytes are still owed to
+    /// the other readers, so send them again under another live request that overlaps the slice.
+    /// Before this, the transfer was dropped and the other readers waited until the kernel timed out.
+    /// </summary>
+    private static int ExecuteForLiveRequest(
+        FileHydrationState state,
+        TransferContext first,
+        ByteRange slice,
+        Func<TransferContext, int> execute,
+        out TransferContext used)
+    {
+        const int MaxAttempts = 8;
+        var tried = new HashSet<long>();
+        TransferContext? candidate = first;
+        used = first;
+        int hr = 0;
+
+        for (int attempt = 0; attempt < MaxAttempts && candidate is not null; attempt++)
+        {
+            used = candidate;
+            tried.Add(candidate.RequestKey);
+            hr = execute(candidate);
+            if (hr >= 0 || !IsRequestGone(hr))
+            {
+                return hr;
+            }
+
+            lock (state.Sync)
+            {
+                state.LiveRequests.Remove(candidate.RequestKey);
+                candidate = null;
+                foreach (var live in state.LiveRequests.Values)
+                {
+                    if (!tried.Contains(live.Context.RequestKey) && live.Range.Overlaps(slice))
+                    {
+                        candidate = live.Context;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return hr;
+    }
+
+    /// <summary>Forgets requests whose bytes are neither still demanded nor in flight.</summary>
+    private static void PruneServedRequestsLocked(FileHydrationState state)
+    {
+        if (state.LiveRequests.Count == 0)
+        {
+            return;
+        }
+
+        List<long>? done = null;
+        foreach (var (key, live) in state.LiveRequests)
+        {
+            if (!state.ActiveDemand.Overlaps(live.Range) && !state.InFlight.Overlaps(live.Range))
+            {
+                (done ??= []).Add(key);
+            }
+        }
+
+        if (done is not null)
+        {
+            foreach (long key in done)
+            {
+                state.LiveRequests.Remove(key);
             }
         }
     }
@@ -520,6 +607,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         state.Retired = true;
         state.ActiveDemand.Clear();
+        state.LiveRequests.Clear();
         claimsToCancel = state.InFlightClaims.Count == 0 ? null : state.InFlightClaims.ConvertAll(c => c.Cts);
     }
 
@@ -569,15 +657,15 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         string note = ex is CloudStoreException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
         foreach (ByteRange slice in stillDemanded)
         {
-            FailSlice(ctx, claimRange, slice, failStatus, note, elapsedMs);
+            FailSlice(state, ctx, claimRange, slice, failStatus, note, elapsedMs);
         }
     }
 
-    private void FailSlice(TransferContext ctx, ByteRange claimRange, ByteRange slice, int failStatus, string note, double elapsedMs)
+    private void FailSlice(FileHydrationState state, TransferContext ctx, ByteRange claimRange, ByteRange slice, int failStatus, string note, double elapsedMs)
     {
         try
         {
-            _executor.FailTransfer(ctx, slice.Start, slice.Length, failStatus);
+            ExecuteForLiveRequest(state, ctx, slice, c => _executor.FailTransfer(c, slice.Start, slice.Length, failStatus), out _);
         }
         catch (Exception failEx)
         {
@@ -645,6 +733,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
     private sealed record InFlightClaim(ByteRange Range, CancellationTokenSource Cts);
 
+    private sealed record LiveRequest(TransferContext Context, ByteRange Range);
+
     private sealed class FileHydrationState(long transferKey, TransferContext? initialContext)
     {
         public long TransferKey { get; } = transferKey;
@@ -655,6 +745,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public IntervalSet InFlight { get; } = new();
         public List<InFlightClaim> InFlightClaims { get; } = [];
         public HashSet<long> PreCancelledRequestKeys { get; } = [];
+        public Dictionary<long, LiveRequest> LiveRequests { get; } = [];
 
         /// <summary>Set when the TransferKey was reused for another file; this state must not transfer anything.</summary>
         public bool Retired { get; set; }

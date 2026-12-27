@@ -1,0 +1,135 @@
+using System.Security.Cryptography;
+using Hydrant.Core;
+using Xunit;
+
+namespace Hydrant.Tests;
+
+/// <summary>
+/// Overlapping FETCH_DATA requests share one demand set, but CfExecute names a single RequestKey.
+/// Found by the live torture run: when the request whose key was used had been cancelled,
+/// cldflt.sys rejected the transfer, Hydrant dropped the slice, and the other readers waiting
+/// on the same bytes timed out.
+/// </summary>
+public sealed class CoalescedRequestTests
+{
+    private const int HrRequestCanceled = unchecked((int)0x8007018E);
+
+    /// <summary>Rejects transfers sent under cancelled RequestKeys, like cldflt.sys does.</summary>
+    private sealed class KernelLikeExecutor(HashSet<long> cancelledKeys, long fileSize) : ICfExecutor
+    {
+        private readonly Lock _sync = new();
+        public byte[] Disk { get; } = new byte[fileSize];
+        public bool[] Present { get; } = new bool[fileSize];
+        public List<long> RejectedKeys { get; } = [];
+        public List<(long RequestKey, long Offset, long Length)> Failures { get; } = [];
+
+        public int TransferData(TransferContext context, long offset, ReadOnlyMemory<byte> data)
+        {
+            lock (_sync)
+            {
+                if (cancelledKeys.Contains(context.RequestKey))
+                {
+                    RejectedKeys.Add(context.RequestKey);
+                    return HrRequestCanceled;
+                }
+                data.Span.CopyTo(Disk.AsSpan((int)offset));
+                Array.Fill(Present, true, (int)offset, data.Length);
+                return CloudStatus.STATUS_SUCCESS;
+            }
+        }
+
+        public int FailTransfer(TransferContext context, long offset, long length, int cloudStatus)
+        {
+            lock (_sync)
+            {
+                if (cancelledKeys.Contains(context.RequestKey))
+                {
+                    RejectedKeys.Add(context.RequestKey);
+                    return HrRequestCanceled;
+                }
+                Failures.Add((context.RequestKey, offset, length));
+                return CloudStatus.STATUS_SUCCESS;
+            }
+        }
+    }
+
+    private sealed class GatedStore(byte[] data) : IBlobStore
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Fail { get; init; }
+
+        public async ValueTask<byte[]> ReadRangeAsync(string sha256Hex, long offset, int length, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (Fail)
+            {
+                throw new IOException("Simulated disk read error.");
+            }
+            int take = (int)Math.Min(length, data.Length - offset);
+            return data.AsSpan((int)offset, take).ToArray();
+        }
+    }
+
+    private static (byte[] Data, string Sha) Blob(int size)
+    {
+        byte[] data = new byte[size];
+        new Random(size).NextBytes(data);
+        return (data, Convert.ToHexStringLower(SHA256.HashData(data)));
+    }
+
+    [Fact]
+    public async Task TransferRejectedForACancelledRequestIsResentForTheReaderStillWaiting()
+    {
+        var (data, sha) = Blob(65_536);
+        var store = new GatedStore(data);
+        var cancelled = new HashSet<long>();
+        var exec = new KernelLikeExecutor(cancelled, data.Length);
+        await using var coordinator = new HydrationCoordinator(store, exec, new HydrationTraceLog(), maxConcurrency: 2, maxChunkSize: 65_536);
+
+        // Reader 2 asks for the first 16 KB and its chunk is claimed under its key. Reader 1 then
+        // asks for the whole file, so the first 16 KB are owed to both readers.
+        var reader1 = new TransferContext(1, 5, RequestKey: 101, 0, data.Length, "shared.bin", sha, 1, 1);
+        var reader2 = new TransferContext(1, 5, RequestKey: 202, 0, data.Length, "shared.bin", sha, 2, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader2, 0, 16_384, 0, 16_384));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.EnqueueFetch(new HydrationRequest(reader1, 0, data.Length, 0, data.Length));
+
+        // Reader 2 goes away inside the kernel. No CANCEL reaches Hydrant before the transfer.
+        lock (cancelled)
+        {
+            cancelled.Add(202);
+        }
+        store.Release.SetResult();
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.All(exec.Present, Assert.True);
+        Assert.Equal(data, exec.Disk);
+    }
+
+    [Fact]
+    public async Task FailureRejectedForACancelledRequestIsResentForTheReaderStillWaiting()
+    {
+        var (data, sha) = Blob(8192);
+        var store = new GatedStore(data) { Fail = true };
+        var cancelled = new HashSet<long>();
+        var exec = new KernelLikeExecutor(cancelled, data.Length);
+        await using var coordinator = new HydrationCoordinator(store, exec, new HydrationTraceLog(), maxConcurrency: 1);
+
+        var reader1 = new TransferContext(1, 6, RequestKey: 11, 0, data.Length, "f.bin", sha, 1, 1);
+        var reader2 = new TransferContext(1, 6, RequestKey: 22, 0, data.Length, "f.bin", sha, 2, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader2, 0, 8192, 0, 8192));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.EnqueueFetch(new HydrationRequest(reader1, 0, 8192, 0, 8192));
+        lock (cancelled)
+        {
+            cancelled.Add(22);
+        }
+        store.Release.SetResult();
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var failure = Assert.Single(exec.Failures);
+        Assert.Equal(11, failure.RequestKey);
+    }
+}
