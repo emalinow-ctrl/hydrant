@@ -2,10 +2,14 @@
 #define WIN32_NO_STATUS
 #include <windows.h>
 #undef WIN32_NO_STATUS
+typedef LONG NTSTATUS;
 #include <ntstatus.h>
 #include <cfapi.h>
 #include <cstddef>
 #include <cstdio>
+
+#define HYDRANT_OP_PARAM_SIZE(member) \
+    (offsetof(CF_OPERATION_PARAMETERS, member) + sizeof(static_cast<CF_OPERATION_PARAMETERS*>(nullptr)->member))
 
 int main()
 {
@@ -68,10 +72,10 @@ int main()
     std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferData.Buffer=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferData.Buffer));
     std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferData.Offset=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferData.Offset));
     std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferData.Length=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferData.Length));
-    std::printf("paramsize.TransferData=%zu\n", static_cast<std::size_t>(CF_SIZE_OF_OP_PARAM(TransferData)));
-    std::printf("paramsize.RetrieveData=%zu\n", static_cast<std::size_t>(CF_SIZE_OF_OP_PARAM(RetrieveData)));
-    std::printf("paramsize.AckData=%zu\n", static_cast<std::size_t>(CF_SIZE_OF_OP_PARAM(AckData)));
-    std::printf("paramsize.AckDehydrate=%zu\n", static_cast<std::size_t>(CF_SIZE_OF_OP_PARAM(AckDehydrate)));
+    std::printf("paramsize.TransferData=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(TransferData)));
+    std::printf("paramsize.RetrieveData=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(RetrieveData)));
+    std::printf("paramsize.AckData=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(AckData)));
+    std::printf("paramsize.AckDehydrate=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(AckDehydrate)));
 
     std::printf("sizeof.CF_PLACEHOLDER_STANDARD_INFO=%zu\n", sizeof(CF_PLACEHOLDER_STANDARD_INFO));
     std::printf("offsetof.CF_PLACEHOLDER_STANDARD_INFO.PinState=%zu\n", offsetof(CF_PLACEHOLDER_STANDARD_INFO, PinState));
