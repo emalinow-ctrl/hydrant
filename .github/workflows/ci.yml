@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [ dehydrate-between-rounds, no-dehydrate ]
+        mode: [ dehydrate-between-rounds, no-cancels, single-reader ]
     # Known failing (see docs/release-notes/v0.1.0.md, "Known issues"): shown in each run,
     # but not blocking until the live SHA-256 mismatch and timeouts are fixed.
     # Delete this line once the job passes.
@@ -196,7 +196,12 @@ jobs:
 
           $code = 1
           try {
-            $tortureArgs = @('torture', $root, '--store', $store, '--readers', '64', '--cancel-rate', '0.35', '--rounds', '3', '--seed', '42')
+            # dehydrate-between-rounds is the full test. no-cancels and single-reader isolate
+            # whether wrong bytes need cancels or concurrency to appear.
+            $readers = '64'; $cancelRate = '0.35'
+            if ('${{ matrix.mode }}' -eq 'no-cancels') { $cancelRate = '0' }
+            if ('${{ matrix.mode }}' -eq 'single-reader') { $readers = '1'; $cancelRate = '0' }
+            $tortureArgs = @('torture', $root, '--store', $store, '--readers', $readers, '--cancel-rate', $cancelRate, '--rounds', '3', '--seed', '42')
             if ('${{ matrix.mode }}' -eq 'dehydrate-between-rounds') { $tortureArgs += '--dehydrate-between-rounds' }
             & $exe @tortureArgs
             $code = $LASTEXITCODE
