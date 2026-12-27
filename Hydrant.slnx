@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Hydrant.Core/Hydrant.Core.csproj" />
     <Project Path="src/Hydrant.Interop/Hydrant.Interop.csproj" />
     <Project Path="src/Hydrant.Cli/Hydrant.Cli.csproj" />
   </Folder>

@@ -8,6 +8,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Hydrant.Core\Hydrant.Core.csproj" />
     <ProjectReference Include="..\Hydrant.Interop\Hydrant.Interop.csproj" />
   </ItemGroup>
 </Project>
