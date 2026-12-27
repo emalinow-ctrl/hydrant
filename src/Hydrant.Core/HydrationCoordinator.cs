@@ -258,6 +258,13 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 {
                     await ProcessFileWorkAsync(transferKey, shutdownToken).ConfigureAwait(false);
                 }
+                catch (Exception ex) when (!shutdownToken.IsCancellationRequested)
+                {
+                    // Last line of defence: a worker must never die. ProcessFileWorkAsync already
+                    // fails the reader for store and CfExecute errors; anything reaching here is a
+                    // bug in planning, so record it and keep serving other files.
+                    RecordWorkerFault(transferKey, ex);
+                }
                 finally
                 {
                     DecrementActiveWork();
@@ -333,8 +340,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         (int)claim.Range.Length,
                         claim.Cts.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (claim.Cts.IsCancellationRequested && !shutdownToken.IsCancellationRequested)
                 {
+                    // Hydrant itself aborted this read because CANCEL_FETCH_DATA removed all its demand.
                     sw.Stop();
                     _trace.Record(new HydrationEvent(
                         DateTimeOffset.UtcNow,
@@ -349,35 +357,13 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         "aborted in-flight store read"));
                     continue;
                 }
-                catch (CloudStoreException ex)
+                catch (Exception ex) when (!shutdownToken.IsCancellationRequested)
                 {
+                    // Any other store failure (a cloud error, an ordinary IOException, a timeout the
+                    // store raised on its own) must fail the waiting readers. Before this, only
+                    // CloudStoreException was handled and anything else killed the worker for good.
                     sw.Stop();
-                    int failStatus = CloudStatus.NormalizeFailureStatus(ex.CloudStatusCode);
-                    List<ByteRange> stillDemandedOnFail;
-                    lock (state.Sync)
-                    {
-                        stillDemandedOnFail = state.ActiveDemand.Intersect(claim.Range);
-                        foreach (ByteRange failSlice in stillDemandedOnFail)
-                        {
-                            state.ActiveDemand.Subtract(failSlice);
-                        }
-                    }
-
-                    foreach (ByteRange failSlice in stillDemandedOnFail)
-                    {
-                        _executor.FailTransfer(ctx, failSlice.Start, failSlice.Length, failStatus);
-                        _trace.Record(new HydrationEvent(
-                            DateTimeOffset.UtcNow,
-                            HydrationEventKind.TransferFailed,
-                            ctx.RelativePath,
-                            ctx.TransferKey,
-                            claim.Range,
-                            failSlice,
-                            ctx.ProcessId,
-                            sw.Elapsed.TotalMilliseconds,
-                            failStatus,
-                            ex.Message));
-                    }
+                    FailStillDemanded(state, ctx, claim.Range, ClassifyStoreFailure(ex), ex, sw.Elapsed.TotalMilliseconds);
                     continue;
                 }
 
@@ -439,7 +425,19 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     }
 
                     ReadOnlyMemory<byte> sliceMemory = buffer.AsMemory(localOffset, localLength);
-                    int hr = _executor.TransferData(ctx, slice.Start, sliceMemory);
+                    int hr;
+                    try
+                    {
+                        hr = _executor.TransferData(ctx, slice.Start, sliceMemory);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The slice is already out of ActiveDemand, so tell the kernel it failed
+                        // rather than leave the reader waiting, and move on to the next slice.
+                        FailSlice(ctx, claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, sw.Elapsed.TotalMilliseconds);
+                        continue;
+                    }
+
                     _trace.Record(new HydrationEvent(
                         DateTimeOffset.UtcNow,
                         hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
@@ -461,6 +459,87 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 }
                 claim.Cts.Dispose();
             }
+        }
+    }
+
+    private static int ClassifyStoreFailure(Exception ex) => ex switch
+    {
+        CloudStoreException cloud => CloudStatus.NormalizeFailureStatus(cloud.CloudStatusCode),
+        OperationCanceledException or TimeoutException => CloudStatus.STATUS_CLOUD_FILE_REQUEST_TIMEOUT,
+        _ => CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL,
+    };
+
+    private void FailStillDemanded(
+        FileHydrationState state,
+        TransferContext ctx,
+        ByteRange claimRange,
+        int failStatus,
+        Exception ex,
+        double elapsedMs)
+    {
+        List<ByteRange> stillDemanded;
+        lock (state.Sync)
+        {
+            stillDemanded = state.ActiveDemand.Intersect(claimRange);
+            foreach (ByteRange slice in stillDemanded)
+            {
+                state.ActiveDemand.Subtract(slice);
+            }
+        }
+
+        string note = ex is CloudStoreException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
+        foreach (ByteRange slice in stillDemanded)
+        {
+            FailSlice(ctx, claimRange, slice, failStatus, note, elapsedMs);
+        }
+    }
+
+    private void FailSlice(TransferContext ctx, ByteRange claimRange, ByteRange slice, int failStatus, string note, double elapsedMs)
+    {
+        try
+        {
+            _executor.FailTransfer(ctx, slice.Start, slice.Length, failStatus);
+        }
+        catch (Exception failEx)
+        {
+            note = $"{note}; FailTransfer threw {failEx.GetType().Name}: {failEx.Message}";
+        }
+
+        _trace.Record(new HydrationEvent(
+            DateTimeOffset.UtcNow,
+            HydrationEventKind.TransferFailed,
+            ctx.RelativePath,
+            ctx.TransferKey,
+            claimRange,
+            slice,
+            ctx.ProcessId,
+            elapsedMs,
+            failStatus,
+            note));
+    }
+
+    private void RecordWorkerFault(long transferKey, Exception ex)
+    {
+        try
+        {
+            string path = _files.TryGetValue(transferKey, out FileHydrationState? state)
+                ? state.LatestContext?.RelativePath ?? $"tk:{transferKey}"
+                : $"tk:{transferKey}";
+            _trace.Record(new HydrationEvent(
+                DateTimeOffset.UtcNow,
+                HydrationEventKind.TransferFailed,
+                path,
+                transferKey,
+                ByteRange.Empty,
+                ByteRange.Empty,
+                0,
+                0,
+                CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                $"worker recovered from {ex.GetType().Name}: {ex.Message}"));
+        }
+        catch
+        {
+            // A failing trace sink must not take the worker down either.
         }
     }
 
