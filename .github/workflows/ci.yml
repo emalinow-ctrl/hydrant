@@ -206,6 +206,17 @@ jobs:
             Start-Sleep -Milliseconds 500
             & $exe unmount $root
             Write-Host "--- mount stderr ---"; if (Test-Path $err) { Get-Content $err -Tail 60 }
+            Write-Host "--- mount log summary ---"
+            Write-Host ("transfer key reused: " + (Select-String -Path $log -Pattern 'transfer key reused' -SimpleMatch).Count)
+            Select-String -Path $log -Pattern '\] FAIL ' | ForEach-Object { if ($_.Line -match 'status=(\S+)') { $Matches[1] } } | Group-Object | ForEach-Object { Write-Host "FAIL status=$($_.Name): $($_.Count)" }
             Write-Host "--- mount log (last 40 lines) ---"; Get-Content $log -Tail 40
           }
           if ($code -ne 0) { throw "hydrant torture failed with exit code $code" }
+
+      - name: Upload Live Torture Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-torture-logs
+          path: ${{ runner.temp }}/mount*.log
+          retention-days: 14

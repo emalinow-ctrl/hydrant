@@ -127,6 +127,7 @@ internal static class TortureHarness
                 if (!string.Equals(actualSha, entry.Sha256Hex, StringComparison.OrdinalIgnoreCase))
                 {
                     Console.Error.WriteLine($"SHA-256 MISMATCH: {entry.RelativePath} expected={entry.Sha256Hex} actual={actualSha}");
+                    DescribeMismatch(store, entry, fullPath);
                     hashMismatches++;
                 }
 
@@ -161,6 +162,59 @@ internal static class TortureHarness
             $"ioErrors={totalIoErrors} hashMismatches={hashMismatches} stateErrors={stateErrors}");
 
         return (totalIoErrors == 0 && hashMismatches == 0 && stateErrors == 0) ? 0 : 1;
+    }
+
+    /// <summary>Prints which 4 KB pages differ and what they hold, to tell zeros from shifted or foreign bytes.</summary>
+    private static void DescribeMismatch(ContentAddressedStore store, StoreManifestEntry entry, string fullPath)
+    {
+        try
+        {
+            byte[] expected = store.ReadRangeAsync(entry.Sha256Hex, 0, (int)entry.Size, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            byte[] actual = File.ReadAllBytes(fullPath);
+            Console.Error.WriteLine($"  sizes: expected={expected.Length} actual={actual.Length}");
+            int pages = (Math.Max(expected.Length, actual.Length) + 4095) / 4096;
+            int shown = 0;
+            int bad = 0;
+            for (int p = 0; p < pages; p++)
+            {
+                int start = p * 4096;
+                int eLen = Math.Clamp(expected.Length - start, 0, 4096);
+                int aLen = Math.Clamp(actual.Length - start, 0, 4096);
+                var e = expected.AsSpan(start, eLen);
+                var a = actual.AsSpan(start, aLen);
+                if (e.SequenceEqual(a))
+                {
+                    continue;
+                }
+                bad++;
+                if (shown++ >= 8)
+                {
+                    continue;
+                }
+                int firstDiff = 0;
+                while (firstDiff < Math.Min(eLen, aLen) && e[firstDiff] == a[firstDiff]) firstDiff++;
+                bool allZero = !a.ContainsAnyExcept((byte)0);
+                int shift = FindShift(expected, a[firstDiff..]);
+                Console.Error.WriteLine(
+                    $"  page {p} (offset {start}): first diff at +{firstDiff}, actual all zeros={allZero}" +
+                    (shift == int.MinValue ? ", not found elsewhere in the file" : $", actual bytes match expected at offset {shift}"));
+            }
+            Console.Error.WriteLine($"  {bad} of {pages} pages differ");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"  could not describe mismatch: {ex.Message}");
+        }
+    }
+
+    private static int FindShift(byte[] expected, ReadOnlySpan<byte> actualPage)
+    {
+        if (actualPage.Length < 64 || !actualPage.ContainsAnyExcept((byte)0))
+        {
+            return int.MinValue;
+        }
+        int idx = expected.AsSpan().IndexOf(actualPage[..64]);
+        return idx < 0 ? int.MinValue : idx;
     }
 
     private readonly record struct ReadOutcome(bool CancelIssued, bool Aborted, bool UnexpectedError, string? ErrorWhere = null, int ErrorCode = 0);
