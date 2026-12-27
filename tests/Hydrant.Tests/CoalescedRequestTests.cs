@@ -173,3 +173,50 @@ public sealed class CoalescedRequestTests
         Assert.Equal(11, failure.RequestKey);
     }
 }
+
+public sealed class PerFileOrderTests
+{
+    private sealed class OrderRecorder : ICfExecutor
+    {
+        private readonly Lock _sync = new();
+        public List<long> Offsets { get; } = [];
+
+        public int TransferData(TransferContext context, long offset, ReadOnlyMemory<byte> data)
+        {
+            lock (_sync)
+            {
+                Offsets.Add(offset);
+            }
+            return CloudStatus.STATUS_SUCCESS;
+        }
+
+        public int FailTransfer(TransferContext context, long offset, long length, int cloudStatus) => CloudStatus.STATUS_SUCCESS;
+    }
+
+    /// <summary>The first chunk is the slowest, so parallel workers would transfer later chunks first.</summary>
+    private sealed class SlowStartStore(byte[] data) : IBlobStore
+    {
+        public async ValueTask<byte[]> ReadRangeAsync(string sha256Hex, long offset, int length, CancellationToken cancellationToken)
+        {
+            await Task.Delay(offset == 0 ? 200 : 1, cancellationToken).ConfigureAwait(false);
+            int take = (int)Math.Min(length, data.Length - offset);
+            return data.AsSpan((int)offset, take).ToArray();
+        }
+    }
+
+    [Fact]
+    public async Task ChunksOfOneFileAreTransferredInFileOrder()
+    {
+        byte[] data = new byte[4 * 65_536 + 123];
+        new Random(9).NextBytes(data);
+        string sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+        var exec = new OrderRecorder();
+        await using var coordinator = new HydrationCoordinator(new SlowStartStore(data), exec, new HydrationTraceLog(), maxConcurrency: 8, maxChunkSize: 65_536);
+
+        var ctx = new TransferContext(1, 9, 900, 0, data.Length, "big.bin", sha, 1, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(ctx, 0, RangeMath.CfEof, 0, RangeMath.CfEof));
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([0L, 65_536L, 131_072L, 196_608L, 262_144L], exec.Offsets);
+    }
+}
