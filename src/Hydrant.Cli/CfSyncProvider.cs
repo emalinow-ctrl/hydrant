@@ -292,11 +292,90 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             pid,
             info.PriorityHint);
 
-        // Baseline whole-file hydration path (Commit 2); Commit 3/4 replace with range-exact HydrationCoordinator.
         long length = info.FileSize;
         long reqOffset = parameters.RequiredFileOffset;
         long reqLength = parameters.RequiredLength;
-        _ = Task.Run(() => DispatchWholeFileBaselineAsync(ctx, shaHex, length, reqOffset, reqLength));
+        if (_hydrateMode == HydrateMode.WholeFile)
+        {
+            _ = Task.Run(() => DispatchWholeFileBaselineAsync(ctx, shaHex, length, reqOffset, reqLength));
+        }
+        else
+        {
+            _ = Task.Run(() => DispatchRangeFetchAsync(ctx, shaHex, length, reqOffset, reqLength));
+        }
+    }
+
+    private async Task DispatchRangeFetchAsync(
+        TransferContext ctx,
+        string shaHex,
+        long fileSize,
+        long reqOffset,
+        long reqLength)
+    {
+        ByteRange rawReq = ByteRange.FromOffsetLength(reqOffset, reqLength == RangeMath.CfEof ? Math.Max(0, fileSize - reqOffset) : reqLength);
+        ByteRange aligned = RangeMath.AlignRequiredRange(reqOffset, reqLength, fileSize);
+        _trace.Record(new HydrationEvent(
+            DateTimeOffset.UtcNow,
+            HydrationEventKind.FetchRequested,
+            ctx.RelativePath,
+            ctx.TransferKey,
+            rawReq,
+            aligned,
+            ctx.ProcessId,
+            0,
+            CloudStatus.STATUS_SUCCESS));
+
+        if (aligned.IsEmpty)
+        {
+            if (fileSize == 0)
+            {
+                _executor.TransferData(ctx, 0, ReadOnlyMemory<byte>.Empty);
+            }
+            return;
+        }
+
+        foreach (ByteRange chunk in RangeMath.PlanChunks(aligned, fileSize))
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                byte[] data = await _blobStore.ReadRangeAsync(shaHex, chunk.Start, (int)chunk.Length, CancellationToken.None)
+                    .ConfigureAwait(false);
+                int hr = _executor.TransferData(ctx, chunk.Start, data);
+                sw.Stop();
+                _trace.Record(new HydrationEvent(
+                    DateTimeOffset.UtcNow,
+                    hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
+                    ctx.RelativePath,
+                    ctx.TransferKey,
+                    rawReq,
+                    new ByteRange(chunk.Start, chunk.Start + data.Length),
+                    ctx.ProcessId,
+                    sw.Elapsed.TotalMilliseconds,
+                    hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr));
+                if (hr < 0)
+                {
+                    break;
+                }
+            }
+            catch (CloudStoreException ex)
+            {
+                sw.Stop();
+                _executor.FailTransfer(ctx, chunk.Start, chunk.Length, ex.CloudStatusCode);
+                _trace.Record(new HydrationEvent(
+                    DateTimeOffset.UtcNow,
+                    HydrationEventKind.TransferFailed,
+                    ctx.RelativePath,
+                    ctx.TransferKey,
+                    rawReq,
+                    chunk,
+                    ctx.ProcessId,
+                    sw.Elapsed.TotalMilliseconds,
+                    ex.CloudStatusCode,
+                    ex.Message));
+                break;
+            }
+        }
     }
 
     private async Task DispatchWholeFileBaselineAsync(

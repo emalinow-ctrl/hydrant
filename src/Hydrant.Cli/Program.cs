@@ -103,7 +103,7 @@ internal static class Program
         string storePath = args[0];
         string syncRoot = args[1];
         string policyStr = GetStringOption(args, "--policy", "partial");
-        string modeStr = GetStringOption(args, "--hydrate-mode", "whole-file");
+        string modeStr = GetStringOption(args, "--hydrate-mode", "range");
 
         var policy = policyStr.ToLowerInvariant() switch
         {
