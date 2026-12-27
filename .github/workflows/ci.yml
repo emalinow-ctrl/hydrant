@@ -138,9 +138,13 @@ jobs:
           done
 
   live-torture:
-    name: Live cldflt.sys Torture (win-x64)
+    name: Live cldflt.sys Torture (win-x64, ${{ matrix.mode }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ dehydrate-between-rounds, no-dehydrate ]
     # Known failing (see docs/release-notes/v0.1.0.md, "Known issues"): shown in each run,
     # but not blocking until the live SHA-256 mismatch and timeouts are fixed.
     # Delete this line once the job passes.
@@ -192,7 +196,9 @@ jobs:
 
           $code = 1
           try {
-            & $exe torture $root --store $store --readers 64 --cancel-rate 0.35 --rounds 3 --seed 42 --dehydrate-between-rounds
+            $tortureArgs = @('torture', $root, '--store', $store, '--readers', '64', '--cancel-rate', '0.35', '--rounds', '3', '--seed', '42')
+            if ('${{ matrix.mode }}' -eq 'dehydrate-between-rounds') { $tortureArgs += '--dehydrate-between-rounds' }
+            & $exe @tortureArgs
             $code = $LASTEXITCODE
           }
           finally {
@@ -217,6 +223,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: live-torture-logs
+          name: live-torture-logs-${{ matrix.mode }}
           path: ${{ runner.temp }}/mount*.log
           retention-days: 14
