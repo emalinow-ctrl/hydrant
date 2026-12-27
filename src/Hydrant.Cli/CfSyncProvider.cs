@@ -291,7 +291,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             info.ConnectionKey,
             info.TransferKey,
             info.RequestKey,
-            (nint)info.CorrelationVector,
+            0, // info.CorrelationVector is only valid during this callback; transfers run later.
             info.FileSize,
             path,
             shaHex,
