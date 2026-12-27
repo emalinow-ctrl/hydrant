@@ -109,6 +109,46 @@ public sealed class CoalescedRequestTests
     }
 
     [Fact]
+    public async Task CancelFromOneReaderKeepsBytesAnotherReaderStillNeeds()
+    {
+        var (data, sha) = Blob(65_536);
+        var store = new GatedStore(data);
+        var exec = new KernelLikeExecutor([], data.Length);
+        await using var coordinator = new HydrationCoordinator(store, exec, new HydrationTraceLog(), maxConcurrency: 2, maxChunkSize: 65_536);
+
+        var reader1 = new TransferContext(1, 7, RequestKey: 301, 0, data.Length, "shared.bin", sha, 1, 1);
+        var reader2 = new TransferContext(1, 7, RequestKey: 302, 0, data.Length, "shared.bin", sha, 2, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader1, 0, data.Length, 0, data.Length));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.EnqueueFetch(new HydrationRequest(reader2, 0, data.Length, 0, data.Length));
+
+        // Only reader 2 cancels. Reader 1 still needs every byte.
+        coordinator.Cancel(new CancelRequest(7, 0, data.Length, IsAborted: true, RequestKey: 302, Sha256Hex: sha));
+        store.Release.SetResult();
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.All(exec.Present, Assert.True);
+        Assert.Equal(data, exec.Disk);
+    }
+
+    [Fact]
+    public async Task CancelFromTheOnlyReaderStillAbortsTheRead()
+    {
+        var (data, sha) = Blob(65_536);
+        var store = new GatedStore(data);
+        var exec = new KernelLikeExecutor([], data.Length);
+        await using var coordinator = new HydrationCoordinator(store, exec, new HydrationTraceLog(), maxConcurrency: 2, maxChunkSize: 65_536);
+
+        var reader = new TransferContext(1, 8, RequestKey: 401, 0, data.Length, "solo.bin", sha, 1, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader, 0, data.Length, 0, data.Length));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.Cancel(new CancelRequest(8, 0, data.Length, IsAborted: true, RequestKey: 401, Sha256Hex: sha));
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.DoesNotContain(exec.Present, b => b);
+    }
+
+    [Fact]
     public async Task FailureRejectedForACancelledRequestIsResentForTheReaderStillWaiting()
     {
         var (data, sha) = Blob(8192);

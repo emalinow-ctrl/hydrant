@@ -219,7 +219,10 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 if (!snapped.IsEmpty)
                 {
                     long before = state.ActiveDemand.TotalLength;
-                    state.ActiveDemand.Subtract(snapped);
+                    foreach (ByteRange abandoned in AbandonedByCancelLocked(state, request.RequestKey, snapped))
+                    {
+                        state.ActiveDemand.Subtract(abandoned);
+                    }
                     long after = state.ActiveDemand.TotalLength;
                     removedBytes = Math.Max(0, before - after);
 
@@ -575,6 +578,36 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
 
         return hr;
+    }
+
+    /// <summary>
+    /// The part of a cancelled range that no other live request still needs. CANCEL_FETCH_DATA is
+    /// per request, but demand is a union across readers: subtracting the whole cancelled range
+    /// used to take away bytes another reader was still waiting for, and that reader timed out.
+    /// A cancel with no RequestKey keeps the old meaning and cancels the whole range.
+    /// </summary>
+    private static IReadOnlyList<ByteRange> AbandonedByCancelLocked(FileHydrationState state, long requestKey, ByteRange snapped)
+    {
+        if (requestKey == 0)
+        {
+            return [snapped];
+        }
+
+        if (state.LiveRequests.TryGetValue(requestKey, out LiveRequest? cancelled) && snapped.Contains(cancelled.Range))
+        {
+            state.LiveRequests.Remove(requestKey);
+        }
+
+        var abandoned = new IntervalSet();
+        abandoned.Add(snapped);
+        foreach (var (key, live) in state.LiveRequests)
+        {
+            if (key != requestKey)
+            {
+                abandoned.Subtract(live.Range);
+            }
+        }
+        return abandoned.Snapshot();
     }
 
     /// <summary>Forgets requests whose bytes are neither still demanded nor in flight.</summary>
