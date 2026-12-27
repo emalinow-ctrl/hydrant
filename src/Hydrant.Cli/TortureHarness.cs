@@ -43,6 +43,7 @@ internal static class TortureHarness
         long totalCancelsIssued = 0;
         long totalAborted = 0;
         long totalIoErrors = 0;
+        var errorCounts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         var sw = Stopwatch.StartNew();
 
         for (int round = 1; round <= rounds; round++)
@@ -83,7 +84,11 @@ internal static class TortureHarness
                         Interlocked.Increment(ref totalReads);
                         if (outcome.CancelIssued) Interlocked.Increment(ref totalCancelsIssued);
                         if (outcome.Aborted) Interlocked.Increment(ref totalAborted);
-                        if (outcome.UnexpectedError) Interlocked.Increment(ref totalIoErrors);
+                        if (outcome.UnexpectedError)
+                        {
+                            Interlocked.Increment(ref totalIoErrors);
+                            errorCounts.AddOrUpdate($"{outcome.ErrorWhere} Win32 error {outcome.ErrorCode}", 1, (_, n) => n + 1);
+                        }
                     }
                 });
             }
@@ -147,6 +152,10 @@ internal static class TortureHarness
         }
 
         sw.Stop();
+        foreach (var kv in errorCounts.OrderByDescending(kv => kv.Value))
+        {
+            Console.Error.WriteLine($"UNEXPECTED: {kv.Value} x {kv.Key}");
+        }
         Console.WriteLine(
             $"Torture finished in {sw.Elapsed.TotalSeconds:F2}s: reads={totalReads} cancels={totalCancelsIssued} aborted={totalAborted} " +
             $"ioErrors={totalIoErrors} hashMismatches={hashMismatches} stateErrors={stateErrors}");
@@ -154,7 +163,7 @@ internal static class TortureHarness
         return (totalIoErrors == 0 && hashMismatches == 0 && stateErrors == 0) ? 0 : 1;
     }
 
-    private readonly record struct ReadOutcome(bool CancelIssued, bool Aborted, bool UnexpectedError);
+    private readonly record struct ReadOutcome(bool CancelIssued, bool Aborted, bool UnexpectedError, string? ErrorWhere = null, int ErrorCode = 0);
 
     private static unsafe ReadOutcome ExecuteOverlappedRead(
         string fullPath,
@@ -174,19 +183,21 @@ internal static class TortureHarness
 
         if (handle == Kernel32Native.InvalidHandleValue)
         {
-            return new ReadOutcome(false, false, true);
+            return new ReadOutcome(false, false, true, "CreateFileW", Marshal.GetLastPInvokeError());
         }
 
         nint ev = Kernel32Native.CreateEventW(null, true, false, null);
         if (ev == 0)
         {
             Kernel32Native.CloseHandle(handle);
-            return new ReadOutcome(false, false, true);
+            return new ReadOutcome(false, false, true, "CreateEventW", Marshal.GetLastPInvokeError());
         }
 
         bool cancelIssued = false;
         bool aborted = false;
         bool unexpected = false;
+        string? errorWhere = null;
+        int errorCode = 0;
         bool handleClosed = false;
 
         try
@@ -221,6 +232,8 @@ internal static class TortureHarness
                             if (cancelErr != Kernel32Native.ERROR_NOT_FOUND)
                             {
                                 unexpected = true;
+                                errorWhere = "CancelIoEx";
+                                errorCode = cancelErr;
                             }
                         }
                     }
@@ -236,6 +249,8 @@ internal static class TortureHarness
                         else
                         {
                             unexpected = true;
+                            errorWhere = "GetOverlappedResult";
+                            errorCode = waitErr;
                         }
                     }
                 }
@@ -248,6 +263,8 @@ internal static class TortureHarness
                     else
                     {
                         unexpected = true;
+                        errorWhere = "ReadFile";
+                        errorCode = err;
                     }
                 }
             }
@@ -261,6 +278,6 @@ internal static class TortureHarness
             Kernel32Native.CloseHandle(ev);
         }
 
-        return new ReadOutcome(cancelIssued, aborted, unexpected);
+        return new ReadOutcome(cancelIssued, aborted, unexpected, errorWhere, errorCode);
     }
 }

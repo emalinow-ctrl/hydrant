@@ -186,6 +186,7 @@ jobs:
             exit 0
           }
 
+          $code = 1
           try {
             & $exe torture $root --store $store --readers 64 --cancel-rate 0.35 --rounds 3 --seed 42 --dehydrate-between-rounds
             $code = $LASTEXITCODE
@@ -194,6 +195,8 @@ jobs:
             if (-not $mount.HasExited) { Stop-Process -Id $mount.Id -Force }
             Start-Sleep -Milliseconds 500
             & $exe unmount $root
+            if ($mount.HasExited) { Write-Host "::error title=Provider exited::hydrant mount exited during the torture run with code $($mount.ExitCode)" }
+            Write-Host "--- mount stderr ---"; if (Test-Path $err) { Get-Content $err -Tail 60 }
             Write-Host "--- mount log (last 40 lines) ---"; Get-Content $log -Tail 40
           }
           if ($code -ne 0) { throw "hydrant torture failed with exit code $code" }
