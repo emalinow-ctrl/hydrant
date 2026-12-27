@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Deterministic>true</Deterministic>
+    <Authors>emalinow-ctrl</Authors>
+    <RepositoryUrl>https://github.com/emalinow-ctrl/hydrant</RepositoryUrl>
+  </PropertyGroup>
+</Project>

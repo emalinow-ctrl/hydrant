@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Hydrant.Interop/Hydrant.Interop.csproj" />
+    <Project Path="src/Hydrant.Cli/Hydrant.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Hydrant.Tests/Hydrant.Tests.csproj" />
+  </Folder>
+</Solution>

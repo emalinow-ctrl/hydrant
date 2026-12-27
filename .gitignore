@@ -1,0 +1,17 @@
+bin/
+obj/
+artifacts/
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.obj
+*.exe
+*.ilk
+*.exp
+*.lib
+!tests/abi-check/abi_check.cpp
+.hydrant-store/
+.hydrant-root/
+TestResults/
