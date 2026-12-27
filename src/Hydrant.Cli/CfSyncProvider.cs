@@ -308,15 +308,24 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             IsExplicitHydration: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0));
     }
 
-    public void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters)
+    public unsafe void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters)
     {
+        // Pass the file's identity so a cancel can't touch another file that later got the same TransferKey.
+        string? shaHex = null;
+        if (info.FileIdentity != null && info.FileIdentityLength != 0 &&
+            FileIdentityCodec.TryDecode(new ReadOnlySpan<byte>(info.FileIdentity, (int)info.FileIdentityLength), out FileIdentity identity))
+        {
+            shaHex = identity.Sha256Hex;
+        }
+
         _coordinator.Cancel(new CancelRequest(
             info.TransferKey,
             parameters.FetchData.FileOffset,
             parameters.FetchData.Length,
             IsTimeout: (parameters.Flags & CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT) != 0,
             IsAborted: (parameters.Flags & CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_ABORTED) != 0,
-            RequestKey: info.RequestKey));
+            RequestKey: info.RequestKey,
+            Sha256Hex: shaHex));
     }
 
     public void OnDehydrate(in CF_CALLBACK_INFO info, in CF_CALLBACK_DEHYDRATE parameters)

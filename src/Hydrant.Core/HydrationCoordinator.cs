@@ -92,10 +92,53 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             return;
         }
 
-        var state = _files.GetOrAdd(ctx.TransferKey, key => new FileHydrationState(key, ctx));
         bool shouldWake = false;
+        FileHydrationState state;
 
-        lock (state.Sync)
+        while (true)
+        {
+            state = _files.GetOrAdd(ctx.TransferKey, key => new FileHydrationState(key, ctx));
+            state.Sync.Enter();
+            if (!state.Retired &&
+                (state.LatestContext is null ||
+                 string.Equals(state.LatestContext.Sha256Hex, ctx.Sha256Hex, StringComparison.OrdinalIgnoreCase)))
+            {
+                break; // Keep holding state.Sync; released in the finally below.
+            }
+
+            // cldflt.sys reuses TransferKey values once a file's transfers end, so the same key
+            // can arrive for a different file. Everything held under the old file (its demand,
+            // in-flight reads and LatestContext) must be dropped, or its bytes get written into
+            // the new file and the new file's own demand is never served.
+            List<CancellationTokenSource>? staleClaims = null;
+            string? stalePath = null;
+            if (!state.Retired)
+            {
+                stalePath = state.LatestContext!.RelativePath;
+                RetireLocked(state, out staleClaims);
+            }
+            state.Sync.Exit();
+
+            _files.TryRemove(new KeyValuePair<long, FileHydrationState>(ctx.TransferKey, state));
+            CancelAll(staleClaims);
+            if (stalePath is not null)
+            {
+                _trace.Record(new HydrationEvent(
+                    DateTimeOffset.UtcNow,
+                    HydrationEventKind.CancelledSkip,
+                    stalePath,
+                    ctx.TransferKey,
+                    ByteRange.Empty,
+                    ByteRange.Empty,
+                    ctx.ProcessId,
+                    0,
+                    CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                    $"transfer key reused for {ctx.RelativePath}; dropped stale demand"));
+            }
+        }
+
+        // The loop above exits holding state.Sync for a live state whose file matches ctx.
+        try
         {
             // Check for out-of-order cancel matching this explicit RequestKey.
             if (ctx.RequestKey != 0 && state.PreCancelledRequestKeys.Remove(ctx.RequestKey))
@@ -125,6 +168,10 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 IncrementActiveWork();
             }
         }
+        finally
+        {
+            state.Sync.Exit();
+        }
 
         if (shouldWake)
         {
@@ -149,7 +196,14 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             path = state.LatestContext?.RelativePath ?? $"tk:{request.TransferKey}";
             pid = state.LatestContext?.ProcessId ?? 0;
 
-            if (state.LatestContext is null)
+            if (state.Retired ||
+                (request.Sha256Hex is not null && state.LatestContext is not null &&
+                 !string.Equals(state.LatestContext.Sha256Hex, request.Sha256Hex, StringComparison.OrdinalIgnoreCase)))
+            {
+                // A cancel for a file this TransferKey no longer belongs to; nothing of ours to cancel.
+                snapped = ByteRange.Empty;
+            }
+            else if (state.LatestContext is null)
             {
                 // Out-of-order cancel arrived before the matching FETCH_DATA callback.
                 if (request.RequestKey != 0)
@@ -292,7 +346,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             lock (state.Sync)
             {
                 ByteRange uncovered = state.ActiveDemand.FindFirstUncovered(state.InFlight);
-                if (uncovered.IsEmpty || state.LatestContext is null)
+                if (state.Retired || uncovered.IsEmpty || state.LatestContext is null)
                 {
                     return;
                 }
@@ -462,6 +516,31 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
     }
 
+    private static void RetireLocked(FileHydrationState state, out List<CancellationTokenSource>? claimsToCancel)
+    {
+        state.Retired = true;
+        state.ActiveDemand.Clear();
+        claimsToCancel = state.InFlightClaims.Count == 0 ? null : state.InFlightClaims.ConvertAll(c => c.Cts);
+    }
+
+    private static void CancelAll(List<CancellationTokenSource>? sources)
+    {
+        if (sources is null)
+        {
+            return;
+        }
+        foreach (var cts in sources)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
     private static int ClassifyStoreFailure(Exception ex) => ex switch
     {
         CloudStoreException cloud => CloudStatus.NormalizeFailureStatus(cloud.CloudStatusCode),
@@ -576,5 +655,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public IntervalSet InFlight { get; } = new();
         public List<InFlightClaim> InFlightClaims { get; } = [];
         public HashSet<long> PreCancelledRequestKeys { get; } = [];
+
+        /// <summary>Set when the TransferKey was reused for another file; this state must not transfer anything.</summary>
+        public bool Retired { get; set; }
     }
 }
