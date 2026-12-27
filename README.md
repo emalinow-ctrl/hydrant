@@ -74,7 +74,7 @@ Most Cloud Files demos hydrate the entire file on first read, ignore the `cldflt
 - **CI (`ubuntu-latest` & `windows-latest`, on every push):**
   - Cross-platform unit tests, 1,000-case `RangeMath` property checks, `IntervalSet` tests, sub-range `CANCEL_FETCH_DATA` & 64-reader mock torture tests.
   - The 64-reader stress suite five times per OS, including injected disk and network errors, with a SHA-256 verify pass.
-  - A live `hydrant torture` run against `cldflt.sys` on `windows-latest` when the runner allows a sync root (otherwise skipped with a warning).
+  - A live `hydrant torture` run against `cldflt.sys` on `windows-latest`. It runs on every push but doesn't block yet: it currently reports a SHA-256 mismatch and timeouts (see the release notes).
   - Real Windows SDK `<cfapi.h>` C++ vs. NativeAOT `hydrant.exe --dump-abi` byte-for-byte struct/offset/`CF_SIZE_OF_OP_PARAM` proof.
   - NativeAOT single-file publish for `win-x64` and `win-arm64` (0 warnings).
 - **Local Windows 11 NTFS (required for live minifilter & Explorer UI):**
