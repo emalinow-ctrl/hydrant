@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [ dehydrate-between-rounds, partial-range-exact, remote-zip-http ]
+        mode: [ dehydrate-between-rounds, partial-range-exact, remote-zip-http, pq-tamper-http, lazy-tree-validate ]
     steps:
       - uses: actions/checkout@v4
 
@@ -197,6 +197,55 @@ jobs:
             Start-Sleep -Seconds 2
             $mountArgs = @('mount-zip', 'http://127.0.0.1:18942/archive.zip', $root, '--policy', 'partial')
           }
+          elseif ('${{ matrix.mode }}' -eq 'pq-tamper-http') {
+            $keyPrefix = Join-Path $env:RUNNER_TEMP 'ci-pq'
+            $plainPath = Join-Path $env:RUNNER_TEMP 'secret.bin'
+            $hpqPath = Join-Path $env:RUNNER_TEMP 'secret.hpq'
+            $srvPy = Join-Path $env:RUNNER_TEMP 'pq_srv.py'
+            $plainBytes = New-Object byte[] 262144
+            for ($i = 0; $i -lt $plainBytes.Length; $i++) { $plainBytes[$i] = (($i * 17 + 5) -band 0xFF) }
+            [IO.File]::WriteAllBytes($plainPath, $plainBytes)
+            & $exe keygen-pq $keyPrefix
+            if ($LASTEXITCODE -ne 0) { throw "keygen-pq failed" }
+            & $exe pack-pq $plainPath $hpqPath "$keyPrefix.pqpub"
+            if ($LASTEXITCODE -ne 0) { throw "pack-pq failed" }
+            # Flip 1 bit inside ciphertext chunk #2 (leaving chunk #0 intact!)
+            $hpqBytes = [IO.File]::ReadAllBytes($hpqPath)
+            $tamperOffset = $hpqBytes.Length - 80000
+            $hpqBytes[$tamperOffset] = ($hpqBytes[$tamperOffset] -bxor 0x01)
+            [IO.File]::WriteAllBytes($hpqPath, $hpqBytes)
+            @'
+          import http.server, socketserver, sys
+          hpq_path, port = sys.argv[1], int(sys.argv[2])
+          data = open(hpq_path, 'rb').read()
+          class H(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args): pass
+              def do_HEAD(self):
+                  self.send_response(200); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"ci-hpq-v1"'); self.send_header('Content-Length', str(len(data))); self.end_headers()
+              def do_GET(self):
+                  rng = self.headers.get('Range')
+                  if rng and rng.startswith('bytes='):
+                      s, e = rng[6:].split('-'); st, en = int(s), min(len(data)-1, int(e)); ch = data[st:en+1]
+                      self.send_response(206); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"ci-hpq-v1"'); self.send_header('Content-Range', f'bytes {st}-{en}/{len(data)}'); self.send_header('Content-Length', str(len(ch))); self.end_headers(); self.wfile.write(ch)
+                  else:
+                      self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+          with socketserver.ThreadingTCPServer(('127.0.0.1', port), H) as httpd:
+              httpd.serve_forever()
+          '@ -replace '(?m)^          ', '' | Set-Content -Path $srvPy
+            $srv = Start-Process -FilePath python -ArgumentList @($srvPy, $hpqPath, '18943') -PassThru -NoNewWindow
+            Start-Sleep -Seconds 2
+            $mountArgs = @('mount-pq', 'http://127.0.0.1:18943/secret.hpq', $root, "$keyPrefix.pqkey", '--policy', 'partial')
+          }
+          elseif ('${{ matrix.mode }}' -eq 'lazy-tree-validate') {
+            $sigPrefix = Join-Path $env:RUNNER_TEMP 'ci-sig'
+            & $exe init-store $store --small-files 40 --large-file-mb 2 --torture-files 2 --seed 42
+            if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
+            & $exe keygen-pq $sigPrefix
+            if ($LASTEXITCODE -ne 0) { throw "keygen-pq failed" }
+            & $exe sign-manifest $store "$sigPrefix.sigkey"
+            if ($LASTEXITCODE -ne 0) { throw "sign-manifest failed" }
+            $mountArgs = @('mount', $store, $root, '--policy', 'partial', '--lazy-tree', '--validate-data', '--require-signature', "$sigPrefix.sigpub")
+          }
           else {
             & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
             if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
@@ -247,6 +296,48 @@ jobs:
               $after = (& $exe status $tensor) -join "`n"
               Write-Host "=== AFTER 64 KB ZIP SCRUB ===`n$after"
               if ($after -notmatch 'OnDiskData:\s+65,536 bytes') { throw "Expected strictly 65,536 bytes on disk after ZIP scrub" }
+              $code = 0
+            }
+            elseif ('${{ matrix.mode }}' -eq 'pq-tamper-http') {
+              $secretFile = Join-Path $root 'secret.bin'
+              # Clean chunk #0 must decrypt and verify byte-for-byte
+              $fs = [IO.File]::OpenRead($secretFile)
+              $buf0 = New-Object byte[] 65536
+              $read0 = $fs.Read($buf0, 0, 65536)
+              if ($read0 -ne 65536) { $fs.Dispose(); throw "Expected 65536 bytes on clean PQ chunk 0, got $read0" }
+              if ($buf0[0] -ne 5 -or $buf0[1] -ne 22) { $fs.Dispose(); throw "Unexpected plaintext bytes in clean PQ chunk 0" }
+              # Tampered chunk #2 must be rejected with an I/O error (STATUS_CLOUD_FILE_VALIDATION_FAILED)
+              $rejected = $false
+              try {
+                $fs.Seek(131072, 'Begin') | Out-Null
+                $buf2 = New-Object byte[] 65536
+                [void]$fs.Read($buf2, 0, 65536)
+              }
+              catch {
+                Write-Host "Expected PQ tamper rejection observed: $($_.Exception.Message)"
+                $rejected = $true
+              }
+              finally {
+                $fs.Dispose()
+              }
+              if (-not $rejected) { throw "Expected 1-bit tampered remote PQ chunk to be rejected!" }
+              $code = 0
+            }
+            elseif ('${{ matrix.mode }}' -eq 'lazy-tree-validate') {
+              $top = Get-ChildItem $root
+              if ($top.Count -lt 2) { throw "Expected lazy top-level directories to materialize on enumeration" }
+              $media = (Get-ChildItem (Join-Path $root 'media') -File | Select-Object -First 1).FullName
+              $fs = [IO.File]::OpenRead($media)
+              $fs.Seek(65536, 'Begin') | Out-Null
+              $buf = New-Object byte[] 65536
+              $read = $fs.Read($buf, 0, 65536)
+              $fs.Dispose()
+              if ($read -ne 65536) { throw "Expected 65536 bytes read under --lazy-tree --validate-data, got $read" }
+              $after = (& $exe status $media) -join "`n"
+              Write-Host "=== LAZY TREE + VALIDATE_DATA STATUS ===`n$after"
+              if ($after -notmatch 'ValidatedData:\s+([\d,]+) bytes') { throw "Missing ValidatedData line in status output" }
+              $valBytes = [long]($Matches[1] -replace ',', '')
+              if ($valBytes -lt 65536 -or $valBytes -ge 2097152) { throw "Expected partial ValidatedData >= 65536 and < 2097152 after VALIDATE_DATA + ACK_DATA, got $valBytes" }
               $code = 0
             }
             elseif ('${{ matrix.mode }}' -eq 'partial-range-exact') {

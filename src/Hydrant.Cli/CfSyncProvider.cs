@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -18,7 +19,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
     public const string ProviderName = "Hydrant";
-    public const string ProviderVersion = "0.5.0";
+    public const string ProviderVersion = "0.6.0";
 
     private const uint FileAttributeDirectory = 0x10;
     private const uint FileAttributeNormal = 0x80;
@@ -31,7 +32,9 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly HydrateMode _hydrateMode;
     private readonly CF_HYDRATION_POLICY_PRIMARY _policy;
     private readonly bool _lazyTreeEnabled;
+    private readonly bool _validateDataEnabled;
     private readonly HydrationCoordinator _coordinator;
+    private readonly DataValidationVerifier _verifier;
     private readonly ConcurrentDictionary<string, string> _shaToPath = new(StringComparer.OrdinalIgnoreCase);
 
     private LazyTreeIndex? _lazyTree;
@@ -43,6 +46,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public long LazyDirectoriesPopulated => Interlocked.Read(ref _lazyDirectoriesPopulated);
     public long LazyPlaceholdersTransferred => Interlocked.Read(ref _lazyPlaceholdersTransferred);
+    public DataValidationVerifier Verifier => _verifier;
 
     public CfSyncProvider(
         string syncRootPath,
@@ -51,7 +55,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         HydrateMode hydrateMode,
         CF_HYDRATION_POLICY_PRIMARY policy,
         int workers = 16,
-        bool lazyTree = false)
+        bool lazyTree = false,
+        bool validateData = false)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -60,6 +65,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _hydrateMode = hydrateMode;
         _policy = policy;
         _lazyTreeEnabled = lazyTree;
+        _validateDataEnabled = validateData;
+        _verifier = new DataValidationVerifier(_blobStore);
         _coordinator = new HydrationCoordinator(
             _blobStore,
             _executor,
@@ -99,7 +106,10 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 Hydration = new CF_HYDRATION_POLICY
                 {
                     Primary = _policy,
-                    Modifier = CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
+                    Modifier = _validateDataEnabled
+                        ? CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED |
+                          CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_VALIDATION_REQUIRED
+                        : CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
                 },
                 Population = new CF_POPULATION_POLICY
                 {
@@ -259,7 +269,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     public unsafe void Connect()
     {
         _selfHandle = GCHandle.Alloc(this);
-        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[6];
+        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[7];
         int idx = 0;
         callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
@@ -276,6 +286,14 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
             Callback = CfCallbackBridge.DehydratePtr,
         };
+        if (_validateDataEnabled)
+        {
+            callbacks[idx++] = new CF_CALLBACK_REGISTRATION
+            {
+                Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_VALIDATE_DATA,
+                Callback = CfCallbackBridge.ValidateDataPtr,
+            };
+        }
         if (_lazyTreeEnabled)
         {
             callbacks[idx++] = new CF_CALLBACK_REGISTRATION
@@ -548,6 +566,75 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     public void OnDehydrate(in CF_CALLBACK_INFO info, in CF_CALLBACK_DEHYDRATE parameters)
     {
         Win32CfExecutor.AckDehydrate(in info, CloudStatus.STATUS_SUCCESS);
+    }
+
+    public unsafe void OnValidateData(in CF_CALLBACK_INFO info, in CF_CALLBACK_VALIDATE_DATA parameters)
+    {
+        long connKey = info.ConnectionKey;
+        long xferKey = info.TransferKey;
+        long reqKey = info.RequestKey;
+        long fileSize = info.FileSize;
+        long reqOffset = parameters.RequiredFileOffset;
+        long reqLength = parameters.RequiredLength;
+
+        if (info.FileIdentity == null || info.FileIdentityLength == 0 ||
+            !FileIdentityCodec.TryDecode(new ReadOnlySpan<byte>(info.FileIdentity, (int)info.FileIdentityLength), out FileIdentity identity))
+        {
+            Win32CfExecutor.AckData(connKey, xferKey, reqKey, reqOffset, reqLength, CloudStatus.STATUS_CLOUD_FILE_VALIDATION_FAILED);
+            return;
+        }
+
+        _ = ValidateRangeWorkerAsync(connKey, xferKey, reqKey, fileSize, reqOffset, reqLength, identity);
+    }
+
+    private async Task ValidateRangeWorkerAsync(
+        long connKey,
+        long xferKey,
+        long reqKey,
+        long fileSize,
+        long reqOffset,
+        long reqLength,
+        FileIdentity identity)
+    {
+        await Task.Yield();
+        ByteRange aligned = RangeMath.AlignRequiredRange(reqOffset, reqLength, fileSize);
+        if (fileSize <= 0 || aligned.IsEmpty)
+        {
+            Win32CfExecutor.AckData(connKey, xferKey, reqKey, reqOffset, reqLength, CloudStatus.STATUS_SUCCESS);
+            return;
+        }
+
+        byte[] diskBuf = ArrayPool<byte>.Shared.Rent(DataValidationVerifier.ChunkSize);
+        try
+        {
+            for (long pos = aligned.Start; pos < aligned.End; pos += DataValidationVerifier.ChunkSize)
+            {
+                int len = (int)Math.Min(DataValidationVerifier.ChunkSize, aligned.End - pos);
+                int hr = Win32CfExecutor.RetrieveData(connKey, xferKey, reqKey, pos, diskBuf.AsSpan(0, len), out long got);
+                if (hr < 0 || got != len)
+                {
+                    Win32CfExecutor.AckData(connKey, xferKey, reqKey, aligned.Start, aligned.Length, CloudStatus.STATUS_CLOUD_FILE_VALIDATION_FAILED);
+                    return;
+                }
+
+                int status = await _verifier.VerifyHydratedRangeAsync(identity, pos, diskBuf.AsMemory(0, len)).ConfigureAwait(false);
+                if (status != CloudStatus.STATUS_SUCCESS)
+                {
+                    Win32CfExecutor.AckData(connKey, xferKey, reqKey, aligned.Start, aligned.Length, status);
+                    return;
+                }
+            }
+
+            Win32CfExecutor.AckData(connKey, xferKey, reqKey, aligned.Start, aligned.Length, CloudStatus.STATUS_SUCCESS);
+        }
+        catch
+        {
+            Win32CfExecutor.AckData(connKey, xferKey, reqKey, aligned.Start, aligned.Length, CloudStatus.STATUS_CLOUD_FILE_VALIDATION_FAILED);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(diskBuf);
+        }
     }
 
     public static void Unregister(string syncRootPath)

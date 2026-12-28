@@ -6,7 +6,7 @@ namespace Hydrant.Cli;
 
 internal static class Program
 {
-    public const string VersionString = "0.5.0";
+    public const string VersionString = "0.6.0";
 
     private static int Main(string[] args)
     {
@@ -41,7 +41,8 @@ internal static class Program
         {
             case "keygen-pq": return PqCommands.KeygenPq(args[1..]);
             case "pack-pq": return PqCommands.PackPq(args[1..]);
-            case "sign": return PqCommands.Sign(args[1..]);
+            case "sign":
+            case "sign-manifest": return PqCommands.Sign(args[1..]);
             case "verify": return PqCommands.Verify(args[1..]);
             case "inspect-remote": return RunInspectRemote(args[1..]);
         }
@@ -86,7 +87,7 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--cache-dir DIR] [--cache-max-gb N|--cache-max-mb N] [--prefetch N] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--lazy-tree] [--cache-dir DIR]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
@@ -96,7 +97,7 @@ internal static class Program
         Console.WriteLine("  hydrant keygen-pq <outPrefix>");
         Console.WriteLine("  hydrant pack-pq <inputFile> <out.hpq> <recipient.pqpub> [--chunk-kb 64]");
         Console.WriteLine("  hydrant mount-pq <file.hpq|https-url> <syncRootPath> <recipient.pqkey> [--policy ...] [--token BEARER] [--cache-dir DIR]");
-        Console.WriteLine("  hydrant sign <file> <signer.sigkey>   |   hydrant verify <file> <signer.sigpub> [--sig file.sig]");
+        Console.WriteLine("  hydrant sign <fileOrStore> <signer.sigkey>   |   hydrant sign-manifest <storeDir> <signer.sigkey>   |   hydrant verify <fileOrStore> <signer.sigpub>");
         Console.WriteLine("  hydrant unmount <syncRootPath>");
         Console.WriteLine("  hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin <path> [--recurse]   |   hydrant unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
@@ -138,6 +139,10 @@ internal static class Program
 
         string storePath = args[0];
         string syncRoot = args[1];
+        if (!PqCommands.EnforceMountSignatureIfRequired(storePath, args))
+        {
+            return 2;
+        }
         var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
         var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
 
@@ -165,6 +170,10 @@ internal static class Program
 
         string source = args[0];
         string syncRoot = args[1];
+        if (!PqCommands.EnforceMountSignatureIfRequired(source, args))
+        {
+            return 2;
+        }
         var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
         var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
         int workers = GetIntOption(args, "--workers", 16);
@@ -321,6 +330,10 @@ internal static class Program
 
         string target = args[0];
         string syncRoot = args[1];
+        if (!PqCommands.EnforceMountSignatureIfRequired(target, args))
+        {
+            return 2;
+        }
         string? token = FindOptionValue(args, "--token");
         IRangeSource source = Uri.TryCreate(target, UriKind.Absolute, out Uri? uri) &&
                               (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
@@ -407,13 +420,22 @@ internal static class Program
         }
 
         bool lazyTree = HasFlag(args, "--lazy-tree");
+        bool validateData = HasFlag(args, "--validate-data");
         bool useTui = HasFlag(args, "--tui");
         LiveTuiRenderer? tuiRenderer = useTui ? new LiveTuiRenderer() : null;
         var trace = new HydrationTraceLog(
             consoleSink: useTui ? null : Console.WriteLine,
             eventSink: tuiRenderer is null ? null : ev => tuiRenderer.Observe(in ev));
 
-        using var provider = new CfSyncProvider(syncRoot, activeBackend, trace, mode, policy, workers, lazyTree: lazyTree);
+        using var provider = new CfSyncProvider(
+            syncRoot,
+            activeBackend,
+            trace,
+            mode,
+            policy,
+            workers,
+            lazyTree: lazyTree,
+            validateData: validateData);
         provider.RegisterAndPopulate(manifest);
         provider.Connect();
 
@@ -437,7 +459,8 @@ internal static class Program
         prefetcher?.Dispose();
         string cachePart = cache is null ? string.Empty : $" cacheHits={cache.Hits} cacheMisses={cache.Misses} evictions={cache.Evictions}";
         string lazyPart = lazyTree ? $" lazyDirs={provider.LazyDirectoriesPopulated} lazyPlaceholders={provider.LazyPlaceholdersTransferred}" : string.Empty;
-        Console.WriteLine($"Disconnecting. requested={trace.TotalRequestedBytes}B transferred={trace.TotalTransferredBytes}B skipped={trace.TotalCancelledBytesSkipped}B failures={trace.TotalFailures}{cachePart}{lazyPart}");
+        string valPart = validateData ? $" validatedChunks={provider.Verifier.VerifiedChunks} valFailures={provider.Verifier.FailedValidations}" : string.Empty;
+        Console.WriteLine($"Disconnecting. requested={trace.TotalRequestedBytes}B transferred={trace.TotalTransferredBytes}B skipped={trace.TotalCancelledBytesSkipped}B failures={trace.TotalFailures}{cachePart}{lazyPart}{valPart}");
         return 0;
     }
 
