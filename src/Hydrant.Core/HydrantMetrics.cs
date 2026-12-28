@@ -9,7 +9,7 @@ namespace Hydrant.Core;
 public sealed class HydrantMetrics : IDisposable
 {
     public const string MeterName = "Hydrant.Provider";
-    public const string MeterVersion = "0.5.0";
+    public const string MeterVersion = "0.6.0";
 
     public static readonly HydrantMetrics Shared = new();
 

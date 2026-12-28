@@ -71,6 +71,76 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
         return CfNative.CfExecute(&opInfo, &opParams);
     }
 
+    public static int RetrieveData(
+        long connectionKey,
+        long transferKey,
+        long requestKey,
+        long offset,
+        Span<byte> destination,
+        out long returnedLength)
+    {
+        fixed (byte* bufPtr = destination)
+        {
+            var opInfo = new CF_OPERATION_INFO
+            {
+                StructSize = (uint)sizeof(CF_OPERATION_INFO),
+                Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_RETRIEVE_DATA,
+                ConnectionKey = connectionKey,
+                TransferKey = transferKey,
+                CorrelationVector = null,
+                SyncStatus = null,
+                RequestKey = requestKey,
+            };
+
+            var opParams = default(CF_OPERATION_PARAMETERS);
+            opParams.ParamSize = CfAbi.RetrieveDataParamSize;
+            opParams.RetrieveData = new CF_OPERATION_RETRIEVE_DATA
+            {
+                Flags = CF_OPERATION_RETRIEVE_DATA_FLAGS.CF_OPERATION_RETRIEVE_DATA_FLAG_NONE,
+                Buffer = bufPtr,
+                Offset = offset,
+                Length = destination.Length,
+                ReturnedLength = 0,
+            };
+
+            int hr = CfNative.CfExecute(&opInfo, &opParams);
+            returnedLength = opParams.RetrieveData.ReturnedLength;
+            return hr;
+        }
+    }
+
+    public static int AckData(
+        long connectionKey,
+        long transferKey,
+        long requestKey,
+        long offset,
+        long length,
+        int status = CloudStatus.STATUS_SUCCESS)
+    {
+        var opInfo = new CF_OPERATION_INFO
+        {
+            StructSize = (uint)sizeof(CF_OPERATION_INFO),
+            Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_DATA,
+            ConnectionKey = connectionKey,
+            TransferKey = transferKey,
+            CorrelationVector = null,
+            SyncStatus = null,
+            RequestKey = requestKey,
+        };
+
+        var opParams = default(CF_OPERATION_PARAMETERS);
+        opParams.ParamSize = CfAbi.AckDataParamSize;
+        opParams.AckData = new CF_OPERATION_ACK_DATA
+        {
+            Flags = CF_OPERATION_ACK_DATA_FLAGS.CF_OPERATION_ACK_DATA_FLAG_NONE,
+            CompletionStatus = status,
+            Offset = offset,
+            Length = length,
+        };
+
+        return CfNative.CfExecute(&opInfo, &opParams);
+    }
+
     public static int AckDehydrate(in CF_CALLBACK_INFO info, int status = CloudStatus.STATUS_SUCCESS)
     {
         var opInfo = new CF_OPERATION_INFO

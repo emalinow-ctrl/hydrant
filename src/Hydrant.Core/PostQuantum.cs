@@ -527,4 +527,15 @@ public sealed class HybridSigningKey
             return false;
         }
     }
+
+    public static bool VerifyDetachedFiles(string artifactPath, string signerPublicKeyPath, string? signaturePath = null)
+    {
+        string sigFile = string.IsNullOrWhiteSpace(signaturePath) ? artifactPath + ".sig" : signaturePath;
+        if (!File.Exists(artifactPath) || !File.Exists(signerPublicKeyPath) || !File.Exists(sigFile))
+        {
+            return false;
+        }
+        HybridSigningKey pub = Deserialize(File.ReadAllBytes(signerPublicKeyPath));
+        return pub.Verify(File.ReadAllBytes(artifactPath), File.ReadAllBytes(sigFile));
+    }
 }

@@ -153,6 +153,14 @@ public struct CF_CALLBACK_DEHYDRATE
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public struct CF_CALLBACK_VALIDATE_DATA
+{
+    public CF_CALLBACK_VALIDATE_DATA_FLAGS Flags;
+    public long RequiredFileOffset;
+    public long RequiredLength;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct CF_CALLBACK_FETCH_PLACEHOLDERS
 {
     public CF_CALLBACK_FETCH_PLACEHOLDERS_FLAGS Flags;
@@ -170,6 +178,9 @@ public struct CF_CALLBACK_PARAMETERS
 
     [FieldOffset(8)]
     public CF_CALLBACK_FETCH_DATA FetchData;
+
+    [FieldOffset(8)]
+    public CF_CALLBACK_VALIDATE_DATA ValidateData;
 
     [FieldOffset(8)]
     public CF_CALLBACK_FETCH_PLACEHOLDERS FetchPlaceholders;
@@ -428,6 +439,7 @@ public static unsafe class CfAbi
         lines.Add($"paramsize.AckData={AckDataParamSize}");
         lines.Add($"paramsize.TransferPlaceholders={TransferPlaceholdersParamSize}");
         lines.Add($"paramsize.AckDehydrate={AckDehydrateParamSize}");
+        lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.ValidateData={Off(&cbp, &cbp.ValidateData)}");
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders={Off(&cbp, &cbp.FetchPlaceholders)}");
         lines.Add($"offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders={Off(&cop, &cop.TransferPlaceholders)}");
 
