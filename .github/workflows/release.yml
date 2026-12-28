@@ -59,9 +59,14 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ('${{ inputs.tag }}' -ne '') { '${{ inputs.tag }}' } else { $env:GITHUB_REF_NAME }
+          $ver = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force release-assets | Out-Null
           Copy-Item "artifacts/${{ matrix.rid }}/hydrant.exe" "release-assets/hydrant-${tag}-${{ matrix.rid }}.exe"
           Compress-Archive -Path "artifacts/${{ matrix.rid }}/hydrant.exe", "LICENSE", "README.md" -DestinationPath "release-assets/hydrant-${tag}-${{ matrix.rid }}.zip" -Force
+          if ('${{ matrix.rid }}' -eq 'win-x64') {
+            dotnet pack src/Hydrant.Interop/Hydrant.Interop.csproj -c Release -p:Version=$ver -o release-assets
+            if ($LASTEXITCODE -ne 0) { throw "dotnet pack Hydrant.CfApi failed" }
+          }
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
@@ -92,8 +97,16 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum hydrant-* > SHA256SUMS.txt
+          sha256sum hydrant-* Hydrant.CfApi.* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Optional Publish Hydrant.CfApi to NuGet.org
+        if: env.NUGET_API_KEY != ''
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "dist/Hydrant.CfApi.*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Create GitHub Release
         shell: bash

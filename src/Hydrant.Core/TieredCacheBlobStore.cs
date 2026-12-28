@@ -109,6 +109,7 @@ public sealed class TieredCacheBlobStore : IBlobStore
         if (cached is not null)
         {
             Interlocked.Increment(ref _hits);
+            HydrantMetrics.Shared.RecordCacheHit();
             return cached;
         }
 
@@ -131,6 +132,7 @@ public sealed class TieredCacheBlobStore : IBlobStore
     private async Task<byte[]> FetchAndStoreAsync(string blobId, long block, string path)
     {
         Interlocked.Increment(ref _misses);
+        HydrantMetrics.Shared.RecordCacheMiss();
         byte[] data = await _inner.ReadRangeAsync(blobId, block * BlockSize, BlockSize, CancellationToken.None).ConfigureAwait(false);
         if (data.Length > 0)
         {
@@ -236,6 +238,7 @@ public sealed class TieredCacheBlobStore : IBlobStore
                     f.Delete();
                     Interlocked.Add(ref _currentBytes, -len);
                     Interlocked.Increment(ref _evictions);
+                    HydrantMetrics.Shared.RecordCacheEviction();
                 }
                 catch (IOException)
                 {

@@ -6,7 +6,7 @@ namespace Hydrant.Cli;
 
 internal static class Program
 {
-    public const string VersionString = "0.4.0";
+    public const string VersionString = "0.5.0";
 
     private static int Main(string[] args)
     {
@@ -86,7 +86,7 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--cache-dir DIR] [--cache-max-gb N|--cache-max-mb N]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--cache-dir DIR] [--cache-max-gb N|--cache-max-mb N] [--prefetch N] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--lazy-tree] [--cache-dir DIR]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
@@ -384,6 +384,7 @@ internal static class Program
     {
         IBlobStore activeBackend = backend;
         TieredCacheBlobStore? cache = null;
+        AdaptivePrefetchBlobStore? prefetcher = null;
 
         string? cacheDir = FindOptionValue(args, "--cache-dir");
         if (!string.IsNullOrWhiteSpace(cacheDir))
@@ -397,12 +398,28 @@ internal static class Program
             Console.WriteLine($"Enabled persistent NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
         }
 
+        int prefetchWindow = GetIntOption(args, "--prefetch", 0);
+        if (prefetchWindow > 0)
+        {
+            prefetcher = new AdaptivePrefetchBlobStore(activeBackend, prefetchWindow);
+            activeBackend = prefetcher;
+            Console.WriteLine($"Enabled adaptive stride prefetcher (window={prefetchWindow} x 64 KB blocks).");
+        }
+
         bool lazyTree = HasFlag(args, "--lazy-tree");
-        var trace = new HydrationTraceLog(Console.WriteLine);
+        bool useTui = HasFlag(args, "--tui");
+        LiveTuiRenderer? tuiRenderer = useTui ? new LiveTuiRenderer() : null;
+        var trace = new HydrationTraceLog(
+            consoleSink: useTui ? null : Console.WriteLine,
+            eventSink: tuiRenderer is null ? null : ev => tuiRenderer.Observe(in ev));
 
         using var provider = new CfSyncProvider(syncRoot, activeBackend, trace, mode, policy, workers, lazyTree: lazyTree);
         provider.RegisterAndPopulate(manifest);
         provider.Connect();
+
+        using var tui = tuiRenderer is null
+            ? null
+            : new LiveTuiDashboard(tuiRenderer, trace, policy.ToString(), mode.ToString(), cache);
 
         using var exitEvent = new ManualResetEventSlim(false);
         Console.CancelKeyPress += (_, e) =>
@@ -411,8 +428,13 @@ internal static class Program
             exitEvent.Set();
         };
 
-        Console.WriteLine("Hydrant connected. Press Ctrl+C to disconnect cleanly.");
+        if (!useTui)
+        {
+            Console.WriteLine("Hydrant connected. Press Ctrl+C to disconnect cleanly.");
+        }
         exitEvent.Wait();
+        tui?.Dispose();
+        prefetcher?.Dispose();
         string cachePart = cache is null ? string.Empty : $" cacheHits={cache.Hits} cacheMisses={cache.Misses} evictions={cache.Evictions}";
         string lazyPart = lazyTree ? $" lazyDirs={provider.LazyDirectoriesPopulated} lazyPlaceholders={provider.LazyPlaceholdersTransferred}" : string.Empty;
         Console.WriteLine($"Disconnecting. requested={trace.TotalRequestedBytes}B transferred={trace.TotalTransferredBytes}B skipped={trace.TotalCancelledBytesSkipped}B failures={trace.TotalFailures}{cachePart}{lazyPart}");
