@@ -61,10 +61,6 @@ Every pull request runs the full CI, including live jobs that mount real sync ro
 3. Say in the description what was wrong or missing before, and what's different after.
 4. If you change how Hydrant behaves for users, update the README or the relevant doc in the same pull request.
 
-## Using AI tools
-
-You're welcome to use AI tools. The rule is the same for everyone: only send code you understand and can explain in review.
-
 ## Code of conduct
 
 Be kind and assume good intent. Critique code, not people. Maintainers may close issues or pull requests that don't follow this.
