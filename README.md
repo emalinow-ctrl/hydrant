@@ -1,6 +1,6 @@
 # Hydrant
 
-**NativeAOT `.NET 11` Windows Cloud Files API (`cfapi.h` / `cldapi.dll`) placeholder provider that hydrates exact byte ranges on demand under concurrent reads and racing sub-range cancels.**
+**Zero-dependency NativeAOT `.NET 11` Windows Cloud Files API (`cfapi.h` / `cldapi.dll`) placeholder provider — mount remote multi-GB `.zip` / `ZIP64` archives, HuggingFace Hub repos, or `HTTP 206` URLs instantaneously and hydrate exact 4 KB-aligned byte ranges on demand under concurrent reads and racing sub-range cancels.**
 
 [![CI](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml/badge.svg)](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -62,22 +62,58 @@ Most Cloud Files demos hydrate the entire file on first read, ignore the `cldflt
 
 | Project | Target | Purpose |
 |---|---|---|
-| `src/Hydrant.Core` | `net11.0` | Cross-platform, AOT-safe spine: `RangeMath`, `IntervalSet`, `HydrationCoordinator`, `ContentAddressedStore`, `FaultInjectingStore`, `FileIdentityCodec`, `CloudStatus`, `HydrationTraceLog` |
+| `src/Hydrant.Core` | `net11.0` | Cross-platform, AOT-safe spine: `RangeMath`, `IntervalSet`, `HydrationCoordinator` (`ArrayPool` + ref-counted demand), `HttpRangeBlobStore`, `RemoteZipBlobStore`, `ContentAddressedStore`, `HydrantEventSource` |
 | `src/Hydrant.Interop` | `net11.0` | Exact `cfapi.h` enums/structs, `LibraryImport` bindings (`cldapi`, `kernel32`, `advapi32`), `CfCallbackBridge`, NativeAOT-safe `CfAbi.DumpAbiLayout()` |
-| `src/Hydrant.Cli` | `net11.0-windows` | Single-file NativeAOT CLI (`hydrant.exe`): `init-store`, `mount`, `unmount`, `status`, `dehydrate`, `pin`, `unpin`, `torture`, `shell-probe`, `--dump-abi` |
-| `tests/Hydrant.Tests` | `net11.0` | ABI layout tests, `RangeMath` edge-case & 1,000-case property tests, `IntervalSet` tests, 64-reader mock torture & sub-range cancel suite, gated live `cldflt.sys` integration test |
+| `src/Hydrant.Cli` | `net11.0-windows` | Single-file NativeAOT CLI (`hydrant.exe`): `mount-zip`, `mount-hf`, `mount-http`, `mount`, `init-store`, `unmount`, `status`, `dehydrate`, `pin`, `unpin`, `torture`, `shell-probe`, `--dump-abi` |
+| `tests/Hydrant.Tests` | `net11.0` | 50 unit, property, allocation, HTTP Range / HuggingFace / Remote ZIP, worker fault-tolerance, `TransferKey` reuse, and 64-reader stress tests |
 | `tests/abi-check/abi_check.cpp` | MSVC (`windows-latest`) | Compiles against real Windows SDK `<cfapi.h>` / `<ntstatus.h>` in CI and diffs byte-for-byte against `hydrant.exe --dump-abi` |
+| `benchmarks/Hydrant.Benchmarks` | `net11.0` | BenchmarkDotNet `[MemoryDiagnoser]` suite + 2-second `--quick` Markdown latency/throughput/allocation report |
+
+---
+
+## Instant Remote Mounts (`mount-zip`, `mount-hf`, `mount-http`)
+
+Mount multi-gigabyte remote archives and repositories into Windows Explorer / PowerShell in under a second with **0 upfront payload bytes downloaded**:
+
+```powershell
+# 1. Mount a remote multi-GB .zip / ZIP64 archive (fetches only the ~65 KB Central Directory tail via HTTP 206)
+.\hydrant.exe mount-zip https://example.com/datasets/archive.zip C:\Archive --policy partial
+
+# 2. Mount an entire HuggingFace Hub model or dataset repository (--token or $env:HF_TOKEN for gated repos)
+.\hydrant.exe mount-hf openai-community/gpt2 C:\Models\gpt2 --type model --revision main
+
+# 3. Mount any HTTP 206 URL (S3 presigned URL, CDN file, or multi-file JSON manifest)
+.\hydrant.exe mount-http https://example.com/weights/shard-00.safetensors C:\Weights
+```
+
+- **O(1) random-access inside remote `.zip` files:** `STORED` entries hydrate exact 4 KB-aligned byte ranges directly from inside the remote archive; `CANCEL_FETCH_DATA` aborts in-flight HTTP socket reads in `< 1 ms`. `DEFLATE` entries stream-inflate on demand with a bounded LRU cache.
+- **Consistency & resilience:** Captures strong `ETag`s at mount time (`STATUS_CLOUD_FILE_NOT_IN_SYNC` if mutated mid-hydration) and retries transient `429`/`5xx` responses with `Retry-After` backoff.
+
+---
+
+## Measured Performance & Zero-Allocation Hot Path
+
+`HydrationCoordinator` rents chunk buffers from `ArrayPool<byte>.Shared` and `ContentAddressedStore` reads via `RandomAccess.Read` into caller-owned `Memory<byte>`, eliminating per-chunk `byte[]` and `FileStream` / IOCP `ThreadPoolBoundHandle` allocations (`dotnet run -c Release --project benchmarks/Hydrant.Benchmarks -- --quick`):
+
+| Benchmark (`.NET 11`, Windows 11 x64) | Mean Latency | Throughput | Managed Alloc / Op |
+|---|---:|---:|---:|
+| `RangeMath.AlignRequiredRange` + `IsValidTransferRange` | `22.2 ns` | — | **`0 B`** |
+| `IntervalSet` 8-way coalesce + sub-range cancel | `787.2 ns` | — | `144 B` |
+| `ContentAddressedStore` legacy `byte[]` read (64 KB) | `72.49 us` | `0.84 GiB/s` | `64.53 KiB` |
+| `ContentAddressedStore` pooled `RandomAccess` read (64 KB) | **`49.68 us`** | **`1.23 GiB/s`** | **`520 B` (-99.2%)** |
+| `HydrationCoordinator` 16 MiB end-to-end (256 × 64 KB) | **`2.73 ms`** | **`5.73 GiB/s`** | `247.73 KiB` (0 chunk buffers) |
 
 ---
 
 ## What's Verified in CI vs. Locally on Windows 11
 
 - **CI (`ubuntu-latest` & `windows-latest`, blocking on every push):**
-  - Cross-platform unit tests, 1,000-case `RangeMath` property checks, `IntervalSet` tests, worker fault tolerance, `TransferKey` reuse, unkeyed multi-reader cancel tests, and `EventSource` counter/event tests.
+  - 50 cross-platform unit tests, 1,000-case `RangeMath` property checks, pooled-read allocation guards, HTTP Range / HuggingFace / Remote ZIP tests, worker fault tolerance, `TransferKey` reuse, unkeyed multi-reader cancel tests, and `EventSource` counter/event tests.
   - **64-reader mock stress suite x5** on both Linux and Windows, including injected disk and network errors and SHA-256 verification.
-  - **Live `cldflt.sys` verification on `windows-latest`:**
+  - **Live `cldflt.sys` verification on `windows-latest` (3 blocking jobs):**
     - `dehydrate-between-rounds`: 64 concurrent overlapped readers, 35% `CancelIoEx`, 3 rounds with dehydration between rounds, and SHA-256 + `IN_SYNC` verification (`--policy full --hydrate-mode range`).
     - `partial-range-exact`: verifies reading 64 KB at 4 MiB of an 8 MiB placeholder under `--policy partial --hydrate-mode range` hydrates strictly `65,536` bytes on disk and dehydrates cleanly back to `0` bytes.
+    - `remote-zip-http`: mounts a 16 MiB remote `.zip` over HTTP 206 Range via `hydrant mount-zip` against real `cldflt.sys`, verifying Central-Directory-only mount (`~65 KB` fetched) + 64 KB mid-entry `.safetensors` scrub + `DEFLATE` entry read.
   - Real Windows SDK `<cfapi.h>` C++ vs. NativeAOT `hydrant.exe --dump-abi` byte-for-byte struct/offset/`CF_SIZE_OF_OP_PARAM` proof.
   - NativeAOT single-file publish for `win-x64` and `win-arm64` (0 warnings, `TreatWarningsAsErrors=true`).
 - **Local Windows 11 NTFS:**
@@ -101,10 +137,11 @@ Exposed counters: `transfer-latency-ms`, `bytes-requested`, `bytes-transferred`,
 
 ---
 
-## Engineering Write-Up & Release Notes
+## Engineering Write-Ups & Release Notes
 
+- **Kernel reference:** [The Unofficial `cldflt.sys` Field Guide](docs/cldflt-field-guide.md) — 7 empirically verified rules & traps (`ParamSize = 40 vs 48`, `CorrelationVector` lifetime, `RequestKey == 0` cancel starvation, `PARTIAL` policy `Win32 327`, and more)
 - **Engineering post:** [Debugging Hydrant: Silent Worker Death, Stale Kernel Pointers, and Real `cldflt.sys` Quirks](docs/posts/worker-crash-and-cldflt-lessons.md)
-- **Release notes:** [v0.1.0](docs/release-notes/v0.1.0.md)
+- **Release notes:** [v0.2.0](docs/release-notes/v0.2.0.md) · [v0.1.0](docs/release-notes/v0.1.0.md)
 - **License:** [MIT](LICENSE)
 
 ---
@@ -155,7 +192,7 @@ The core hydration engine, `attrib` inspection, `dehydrate`/`pin`, and `hydrant 
 
 ---
 
-## What's Faked
+## Intentional Scope Limits
 
-- **The "cloud" backend:** `ContentAddressedStore` stores immutable blobs locally at `blobs/<xx>/<sha256>` with a source-generated `manifest.json`. `FaultInjectingStore` adds seeded latency, jitter, and `STATUS_CLOUD_FILE_*` errors.
-- **No network transport, auth, upload/write-back, or conflict resolution.** Hydrant is intentionally scoped to the hardest local contract: range-exact hydration, 4 KB / EOF correctness, and cancel-safe concurrency verified by SHA-256 and placeholder state.
+- **Read-only hydration engine:** Hydrant implements read-path cloud hydration (`HTTP 206` URLs, HuggingFace Hub repos, remote `.zip`/`ZIP64` archives, and local content-addressed stores with `FaultInjectingStore`). Upload/write-back, bidirectional sync, and conflict resolution are intentionally out of scope.
+- **`CF_HYDRATION_POLICY_PARTIAL` unaligned reads:** Windows `cldflt.sys` rejects unaligned mid-file `ReadFile` offsets (`offset % 4 != 0`) across partially-hydrated boundaries with `ERROR_OFFSET_ALIGNMENT_VIOLATION` (`327`); use `--policy partial` for 4 KB-aligned readers/scrubbers and `--policy full` for arbitrary unaligned Win32 callers (see [Trap 7 in the Field Guide](docs/cldflt-field-guide.md)).

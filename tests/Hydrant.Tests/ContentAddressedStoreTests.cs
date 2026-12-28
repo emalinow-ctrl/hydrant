@@ -110,4 +110,30 @@ public sealed class ContentAddressedStoreTests : IDisposable
             store.ReadRangeAsync(new string('0', 64), 0, 4096, CancellationToken.None).AsTask());
         Assert.True(CloudStatus.IsCloudFileStatus(ex.CloudStatusCode));
     }
+
+    [Fact]
+    public async Task PooledReadRangeAvoidsChunkHeapAllocation()
+    {
+        var store = new ContentAddressedStore(_tempDir);
+        byte[] data = new byte[256 * 1024];
+        Random.Shared.NextBytes(data);
+        string sha = store.PutBytes(data);
+
+        byte[] destination = new byte[65_536];
+        // Warmup JIT
+        _ = await store.ReadRangeAsync(sha, 0, destination.AsMemory(), CancellationToken.None);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 16; i++)
+        {
+            int n = await store.ReadRangeAsync(sha, (i % 4) * 65_536L, destination.AsMemory(), CancellationToken.None);
+            Assert.Equal(65_536, n);
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // 16 x 64 KB = 1,048,576 bytes hydrated; old FileStream+byte[] path allocated >1.1 MB.
+        // RandomAccess + caller Memory<byte> allocates <16 KB total across all 16 reads (>98.5% reduction, 0 LOH/chunk buffers).
+        Assert.True(allocated < 16_384, $"Expected <16 KB allocated across 1 MiB of pooled reads, got {allocated} B");
+        Assert.Equal(data.AsSpan(196_608, 65_536).ToArray(), destination);
+    }
 }

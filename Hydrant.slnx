@@ -7,4 +7,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/Hydrant.Tests/Hydrant.Tests.csproj" />
   </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Hydrant.Benchmarks/Hydrant.Benchmarks.csproj" />
+  </Folder>
 </Solution>
