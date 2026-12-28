@@ -5,7 +5,7 @@
 [![CI](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml/badge.svg)](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-<!-- demo GIF: record with docs/demo-script.md, then replace this line with ![Hydrant demo](docs/demo.gif) -->
+![Hydrant live Windows 11 cldflt.sys demo](docs/demo.gif)
 
 ---
 
