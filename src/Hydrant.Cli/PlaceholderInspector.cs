@@ -84,7 +84,75 @@ internal static unsafe class PlaceholderInspector
         return new PlaceholderStatus(full, logicalSize, compressedSize, attrs, reparseTag, tagState, hasStdInfo, stdInfo);
     }
 
-    public static void PrintStatus(string path)
+    public static List<CF_FILE_RANGE> QueryRanges(
+        string path,
+        CF_PLACEHOLDER_RANGE_INFO_CLASS infoClass = CF_PLACEHOLDER_RANGE_INFO_CLASS.CF_PLACEHOLDER_RANGE_INFO_ONDISK)
+    {
+        var result = new List<CF_FILE_RANGE>();
+        string full = Path.GetFullPath(path);
+        var fi = new FileInfo(full);
+        if (!fi.Exists || fi.Length == 0)
+        {
+            return result;
+        }
+
+        nint handle = Kernel32Native.CreateFileW(
+            full,
+            Kernel32Native.FILE_READ_ATTRIBUTES,
+            Kernel32Native.FILE_SHARE_READ | Kernel32Native.FILE_SHARE_WRITE | Kernel32Native.FILE_SHARE_DELETE,
+            null,
+            Kernel32Native.OPEN_EXISTING,
+            Kernel32Native.FILE_FLAG_BACKUP_SEMANTICS | Kernel32Native.FILE_FLAG_OPEN_REPARSE_POINT,
+            0);
+        if (handle == Kernel32Native.InvalidHandleValue)
+        {
+            return result;
+        }
+
+        try
+        {
+            long fileLen = fi.Length;
+            long cursor = 0;
+            var buf = new CF_FILE_RANGE[256];
+            while (cursor < fileLen)
+            {
+                fixed (CF_FILE_RANGE* ptr = buf)
+                {
+                    int hr = CfNative.CfGetPlaceholderRangeInfo(
+                        handle,
+                        infoClass,
+                        cursor,
+                        fileLen - cursor,
+                        ptr,
+                        (uint)(buf.Length * sizeof(CF_FILE_RANGE)),
+                        out uint returned);
+                    int count = (int)(returned / (uint)sizeof(CF_FILE_RANGE));
+                    if (count <= 0)
+                    {
+                        break;
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        result.Add(buf[i]);
+                    }
+                    CF_FILE_RANGE last = buf[count - 1];
+                    long nextCursor = last.StartingOffset + last.Length;
+                    if (nextCursor <= cursor || hr >= 0 && count < buf.Length)
+                    {
+                        break;
+                    }
+                    cursor = nextCursor;
+                }
+            }
+        }
+        finally
+        {
+            Kernel32Native.CloseHandle(handle);
+        }
+        return result;
+    }
+
+    public static void PrintStatus(string path, bool includeRanges = false)
     {
         var s = Inspect(path);
         Console.WriteLine($"Path:          {s.Path}");
@@ -105,6 +173,21 @@ internal static unsafe class PlaceholderInspector
         else
         {
             Console.WriteLine("StandardInfo:  unavailable (not a cloud placeholder or access denied)");
+        }
+
+        if (includeRanges)
+        {
+            List<CF_FILE_RANGE> ranges = QueryRanges(path);
+            long total = ranges.Sum(r => r.Length);
+            Console.WriteLine($"OnDiskRanges:  {ranges.Count:N0} range(s), {total:N0} bytes total");
+            foreach (CF_FILE_RANGE r in ranges.Take(20))
+            {
+                Console.WriteLine($"  [{r.StartingOffset:N0}..+{r.Length:N0}]");
+            }
+            if (ranges.Count > 20)
+            {
+                Console.WriteLine($"  ... and {ranges.Count - 20:N0} more range(s).");
+            }
         }
     }
 

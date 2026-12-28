@@ -1,0 +1,1011 @@
+using System.Buffers.Text;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Text;
+
+namespace Hydrant.Core;
+
+/// <summary>
+/// Minimal, zero-per-request-allocation HTTP/1.1 keep-alive range client built directly on
+/// <see cref="Socket"/> (and <see cref="SslStream"/> for HTTPS).
+/// Parses response headers with SIMD-vectorized <see cref="ReadOnlySpan{T}"/> scans and reads
+/// payload bytes straight into the caller's transfer buffer with no <see cref="HttpRequestMessage"/>,
+/// <see cref="HttpResponseMessage"/>, or response stream allocations.
+/// </summary>
+public sealed class RawHttpRangeClient : IDisposable
+{
+    private readonly string? _bearerToken;
+    private readonly int _timeoutMs;
+    private readonly ConcurrentDictionary<EndpointKey, ConcurrentBag<PooledConn>> _pools = new();
+    private readonly ConcurrentDictionary<string, byte[]> _requestPrefixCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
+    private int _disposed;
+
+    public RawHttpRangeClient(string? bearerToken = null, int timeoutMs = 30_000)
+    {
+        _bearerToken = string.IsNullOrWhiteSpace(bearerToken) ? null : bearerToken.Trim();
+        _timeoutMs = Math.Clamp(timeoutMs, 1000, 300_000);
+    }
+
+    /// <summary>
+    /// Pre-warms a keep-alive socket and cached request prefix for <paramref name="url"/> on a
+    /// background thread so the very first 64 KB read skips TCP connect latency.
+    /// </summary>
+    public void WarmUp(Uri url)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        _ = GetOrBuildPrefix(url);
+        bool isHttps = string.Equals(url.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var endpoint = new EndpointKey(url.Host, url.Port, isHttps);
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static state =>
+            {
+                if (Volatile.Read(ref state.Self._disposed) != 0)
+                {
+                    return;
+                }
+                try
+                {
+                    PooledConn conn = state.Self.Connect(state.Endpoint);
+                    if (Volatile.Read(ref state.Self._disposed) == 0)
+                    {
+                        state.Self._pools.GetOrAdd(state.Endpoint, static _ => new ConcurrentBag<PooledConn>()).Add(conn);
+                    }
+                    else
+                    {
+                        conn.Dispose();
+                    }
+                }
+                catch
+                {
+                    // Best-effort warm-up; first real read will connect normally.
+                }
+            },
+            (Self: this, Endpoint: endpoint),
+            preferLocal: false);
+    }
+
+    public int ReadRange(
+        Uri url,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        int maxRetries,
+        CancellationToken cancellationToken)
+    {
+        if (destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        long endInclusive = offset + destination.Length - 1;
+        bool isHttps = string.Equals(url.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var endpoint = new EndpointKey(url.Host, url.Port, isHttps);
+        byte[] prefix = GetOrBuildPrefix(url);
+        SeqTracker tracker = _seqTrackers.GetOrAdd(url.AbsoluteUri, static _ => new SeqTracker());
+
+        // Fast path: serve from an active sequential read-ahead stream if offset matches.
+        if (TryServeFromReadAhead(tracker, offset, destination, expectedStrongETag, cancellationToken, out int streamedBytes))
+        {
+            return streamedBytes;
+        }
+
+        ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
+
+        int delayMs = 50;
+        for (int attempt = 0; ; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PooledConn? conn = null;
+            bool reused = false;
+
+            try
+            {
+                if (pool.TryTake(out conn))
+                {
+                    reused = true;
+                }
+                else
+                {
+                    conn = Connect(endpoint);
+                }
+
+                int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
+                conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
+
+                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus);
+                if (retryStatus != 0)
+                {
+                    conn.Dispose();
+                    conn = null;
+                    if (attempt < maxRetries)
+                    {
+                        Thread.Sleep(delayMs);
+                        delayMs = Math.Min(2000, delayMs * 2);
+                        continue;
+                    }
+                    throw new CloudStoreException(
+                        CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                        $"HTTP {retryStatus} fetching range [{offset}..{endInclusive}] from '{url}'.");
+                }
+
+                if (keepAlive && Volatile.Read(ref _disposed) == 0)
+                {
+                    pool.Add(conn);
+                }
+                else
+                {
+                    conn.Dispose();
+                }
+                conn = null;
+                RecordSequentialProgress(tracker, url, endpoint, prefix, offset, destination.Length, got, expectedStrongETag);
+                return got;
+            }
+            catch (CloudStoreException)
+            {
+                conn?.Dispose();
+                throw;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                conn?.Dispose();
+                throw;
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                conn?.Dispose();
+                // Stale keep-alive socket closed by server: retry immediately once on a fresh socket
+                if (reused)
+                {
+                    continue;
+                }
+                if (attempt < maxRetries)
+                {
+                    Thread.Sleep(delayMs);
+                    delayMs = Math.Min(2000, delayMs * 2);
+                    continue;
+                }
+                throw new CloudStoreException(
+                    CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                    $"Raw HTTP range transfer failed for '{url}': {ex.Message}",
+                    ex);
+            }
+        }
+    }
+
+    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 1024 * 1024)
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+            ReceiveBufferSize = receiveBufferSize,
+            SendBufferSize = 64 * 1024,
+            ReceiveTimeout = _timeoutMs,
+            SendTimeout = _timeoutMs,
+        };
+        try
+        {
+            socket.Connect(ep.Host, ep.Port);
+            if (!ep.IsHttps)
+            {
+                return new PooledConn(socket, null);
+            }
+
+            var netStream = new NetworkStream(socket, ownsSocket: true);
+            var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
+            ssl.AuthenticateAsClient(ep.Host);
+            return new PooledConn(socket, ssl);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    private byte[] GetOrBuildPrefix(Uri url)
+    {
+        return _requestPrefixCache.GetOrAdd(url.AbsoluteUri, _ =>
+        {
+            string hostHeader = url.IsDefaultPort ? url.Host : $"{url.Host}:{url.Port}";
+            var sb = new StringBuilder(256);
+            sb.Append("GET ").Append(url.PathAndQuery).Append(" HTTP/1.1\r\n");
+            sb.Append("Host: ").Append(hostHeader).Append("\r\n");
+            sb.Append("Connection: keep-alive\r\n");
+            sb.Append("User-Agent: Hydrant/0.7.0\r\n");
+            if (_bearerToken is not null)
+            {
+                sb.Append("Authorization: Bearer ").Append(_bearerToken).Append("\r\n");
+            }
+            sb.Append("Range: bytes=");
+            return Encoding.ASCII.GetBytes(sb.ToString());
+        });
+    }
+
+    private static int BuildRequest(byte[] buf, byte[] prefix, long start, long endInclusive)
+    {
+        prefix.CopyTo(buf, 0);
+        int pos = prefix.Length;
+        Utf8Formatter.TryFormat(start, buf.AsSpan(pos), out int w1);
+        pos += w1;
+        buf[pos++] = (byte)'-';
+        Utf8Formatter.TryFormat(endInclusive, buf.AsSpan(pos), out int w2);
+        pos += w2;
+        buf[pos++] = (byte)'\r';
+        buf[pos++] = (byte)'\n';
+        buf[pos++] = (byte)'\r';
+        buf[pos++] = (byte)'\n';
+        return pos;
+    }
+
+    private static int ReadResponse(
+        PooledConn conn,
+        Uri url,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        out bool keepAlive,
+        out int retryStatus)
+    {
+        keepAlive = true;
+        retryStatus = 0;
+
+        byte[] hdr = conn.HdrBuf;
+        int filled = 0;
+        int headerEnd = -1;
+        bool stampedFirstByte = false;
+
+        while (headerEnd < 0)
+        {
+            if (filled == hdr.Length)
+            {
+                throw new CloudStoreException(
+                    CloudStatus.STATUS_CLOUD_FILE_INVALID_REQUEST,
+                    $"HTTP response headers exceeded {hdr.Length} bytes for '{url}'.");
+            }
+            int n = conn.Receive(hdr.AsSpan(filled));
+            if (n == 0)
+            {
+                throw new IOException("Remote server closed connection before sending HTTP headers.");
+            }
+            if (!stampedFirstByte)
+            {
+                stampedFirstByte = true;
+                if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
+                {
+                    stamp.FirstByteTicks = Stopwatch.GetTimestamp();
+                }
+            }
+            filled += n;
+            headerEnd = hdr.AsSpan(0, filled).IndexOf("\r\n\r\n"u8);
+        }
+
+        ReadOnlySpan<byte> headerBlock = hdr.AsSpan(0, headerEnd);
+        int firstLineEnd = headerBlock.IndexOf("\r\n"u8);
+        ReadOnlySpan<byte> statusLine = firstLineEnd >= 0 ? headerBlock[..firstLineEnd] : headerBlock;
+        int statusCode = ParseStatusCode(statusLine);
+
+        long contentLength = -1;
+        bool chunked = false;
+        ReadOnlySpan<byte> actualETag = default;
+
+        ReadOnlySpan<byte> remaining = firstLineEnd >= 0 ? headerBlock[(firstLineEnd + 2)..] : default;
+        while (!remaining.IsEmpty)
+        {
+            int lineEnd = remaining.IndexOf("\r\n"u8);
+            ReadOnlySpan<byte> line = lineEnd >= 0 ? remaining[..lineEnd] : remaining;
+            remaining = lineEnd >= 0 ? remaining[(lineEnd + 2)..] : default;
+
+            int colon = line.IndexOf((byte)':');
+            if (colon <= 0)
+            {
+                continue;
+            }
+            ReadOnlySpan<byte> name = line[..colon];
+            ReadOnlySpan<byte> val = TrimAscii(line[(colon + 1)..]);
+
+            if (EqualsAsciiIgnoreCase(name, "Content-Length"u8))
+            {
+                Utf8Parser.TryParse(val, out contentLength, out _);
+            }
+            else if (EqualsAsciiIgnoreCase(name, "Connection"u8))
+            {
+                if (EqualsAsciiIgnoreCase(val, "close"u8))
+                {
+                    keepAlive = false;
+                }
+            }
+            else if (EqualsAsciiIgnoreCase(name, "Transfer-Encoding"u8))
+            {
+                if (val.IndexOf("chunked"u8) >= 0)
+                {
+                    chunked = true;
+                    keepAlive = false;
+                }
+            }
+            else if (expectedStrongETag is not null && EqualsAsciiIgnoreCase(name, "ETag"u8))
+            {
+                actualETag = val;
+            }
+        }
+
+        if (statusCode is 429 or 500 or 502 or 503 or 504)
+        {
+            retryStatus = statusCode;
+            return 0;
+        }
+        if (statusCode is 401 or 403)
+        {
+            throw new CloudStoreException(
+                CloudStatus.STATUS_CLOUD_FILE_ACCESS_DENIED,
+                $"HTTP {statusCode} access denied for '{url}'.");
+        }
+        if (statusCode is 404 or 410 or 412 or 416)
+        {
+            throw new CloudStoreException(
+                CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC,
+                $"HTTP {statusCode} out-of-sync range at offset {offset} for '{url}'.");
+        }
+        if (statusCode != 206 && !(statusCode == 200 && offset == 0))
+        {
+            throw new CloudStoreException(
+                CloudStatus.STATUS_CLOUD_FILE_NOT_SUPPORTED,
+                $"Expected HTTP 206 Partial Content for '{url}', got {statusCode}.");
+        }
+
+        if (expectedStrongETag is not null && !actualETag.IsEmpty &&
+            !(actualETag.Length >= 2 && (actualETag[0] == (byte)'W' || actualETag[0] == (byte)'w') && actualETag[1] == (byte)'/'))
+        {
+            string actualStr = Encoding.ASCII.GetString(actualETag);
+            if (!string.Equals(actualStr, expectedStrongETag, StringComparison.Ordinal))
+            {
+                throw new CloudStoreException(
+                    CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC,
+                    $"Remote ETag changed during hydration ({expectedStrongETag} -> {actualStr}) for '{url}'.");
+            }
+        }
+
+        if (chunked || contentLength < 0)
+        {
+            keepAlive = false;
+        }
+
+        int bodyStart = headerEnd + 4;
+        int alreadyInBuf = filled - bodyStart;
+        int want = contentLength >= 0 ? (int)Math.Min(destination.Length, contentLength) : destination.Length;
+        int copied = 0;
+
+        if (alreadyInBuf > 0)
+        {
+            int take = Math.Min(alreadyInBuf, want);
+            hdr.AsSpan(bodyStart, take).CopyTo(destination);
+            copied = take;
+        }
+
+        while (copied < want)
+        {
+            int n = conn.Receive(destination[copied..want]);
+            if (n == 0)
+            {
+                keepAlive = false;
+                break;
+            }
+            copied += n;
+        }
+
+        // If server sent more bytes than destination (e.g. 200 OK), don't reuse dirty stream
+        if (contentLength > destination.Length)
+        {
+            keepAlive = false;
+        }
+
+        return copied;
+    }
+
+    private static int ParseStatusCode(ReadOnlySpan<byte> statusLine)
+    {
+        int sp1 = statusLine.IndexOf((byte)' ');
+        if (sp1 < 0 || sp1 + 4 > statusLine.Length)
+        {
+            return 0;
+        }
+        ReadOnlySpan<byte> codeSpan = statusLine.Slice(sp1 + 1, 3);
+        return Utf8Parser.TryParse(codeSpan, out int code, out _) ? code : 0;
+    }
+
+    private static ReadOnlySpan<byte> TrimAscii(ReadOnlySpan<byte> span)
+    {
+        int s = 0;
+        int e = span.Length - 1;
+        while (s <= e && (span[s] == (byte)' ' || span[s] == (byte)'\t')) s++;
+        while (e >= s && (span[e] == (byte)' ' || span[e] == (byte)'\t')) e--;
+        return s > e ? default : span[s..(e + 1)];
+    }
+
+    private static bool EqualsAsciiIgnoreCase(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+        for (int i = 0; i < a.Length; i++)
+        {
+            byte ca = a[i];
+            byte cb = b[i];
+            if (ca == cb) continue;
+            if ((ca | 0x20) != (cb | 0x20) || (uint)((ca | 0x20) - 'a') > ('z' - 'a'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int FetchRangeCore(
+        Uri url,
+        EndpointKey endpoint,
+        byte[] prefix,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        int maxRetries,
+        CancellationToken cancellationToken)
+    {
+        long endInclusive = offset + destination.Length - 1;
+        ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
+
+        int delayMs = 50;
+        for (int attempt = 0; ; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PooledConn? conn = null;
+            bool reused = false;
+
+            try
+            {
+                if (pool.TryTake(out conn))
+                {
+                    reused = true;
+                }
+                else
+                {
+                    conn = Connect(endpoint);
+                }
+
+                int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
+                conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
+
+                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus);
+                if (retryStatus != 0)
+                {
+                    conn.Dispose();
+                    conn = null;
+                    if (attempt < maxRetries)
+                    {
+                        Thread.Sleep(delayMs);
+                        delayMs = Math.Min(2000, delayMs * 2);
+                        continue;
+                    }
+                    throw new CloudStoreException(
+                        CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                        $"HTTP {retryStatus} fetching range [{offset}..{endInclusive}] from '{url}'.");
+                }
+
+                if (keepAlive && Volatile.Read(ref _disposed) == 0)
+                {
+                    pool.Add(conn);
+                }
+                else
+                {
+                    conn.Dispose();
+                }
+                conn = null;
+                return got;
+            }
+            catch (CloudStoreException)
+            {
+                conn?.Dispose();
+                throw;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                conn?.Dispose();
+                throw;
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                conn?.Dispose();
+                if (reused)
+                {
+                    continue;
+                }
+                if (attempt < maxRetries)
+                {
+                    Thread.Sleep(delayMs);
+                    delayMs = Math.Min(2000, delayMs * 2);
+                    continue;
+                }
+                throw new CloudStoreException(
+                    CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                    $"Raw HTTP range transfer failed for '{url}': {ex.Message}",
+                    ex);
+            }
+        }
+    }
+
+    private bool TryServeFromReadAhead(
+        SeqTracker tracker,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        CancellationToken cancellationToken,
+        out int bytesRead)
+    {
+        bytesRead = 0;
+        ParallelReadAhead? prefetcher;
+        ParallelReadAhead? toDispose = null;
+
+        lock (tracker.Sync)
+        {
+            prefetcher = tracker.ActivePrefetcher;
+            if (prefetcher is null)
+            {
+                return false;
+            }
+            if (!prefetcher.CanServe(offset, expectedStrongETag))
+            {
+                toDispose = prefetcher;
+                tracker.ActivePrefetcher = null;
+                tracker.ConsecutiveHits = 0;
+                prefetcher = null;
+            }
+        }
+
+        toDispose?.Dispose();
+        if (prefetcher is null)
+        {
+            return false;
+        }
+
+        if (prefetcher.TryRead(offset, destination, cancellationToken, out bytesRead))
+        {
+            lock (tracker.Sync)
+            {
+                tracker.LastEnd = offset + bytesRead;
+            }
+            return true;
+        }
+
+        lock (tracker.Sync)
+        {
+            if (ReferenceEquals(tracker.ActivePrefetcher, prefetcher))
+            {
+                tracker.ActivePrefetcher = null;
+                tracker.ConsecutiveHits = 0;
+            }
+        }
+        prefetcher.Dispose();
+        return false;
+    }
+
+    private void RecordSequentialProgress(
+        SeqTracker tracker,
+        Uri url,
+        EndpointKey endpoint,
+        byte[] prefix,
+        long offset,
+        int requestedLength,
+        int got,
+        string? expectedStrongETag)
+    {
+        if (got <= 0 || got < requestedLength || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (tracker.Sync)
+        {
+            if (offset == tracker.LastEnd && requestedLength >= 256 * 1024)
+            {
+                tracker.ConsecutiveHits++;
+                tracker.LastEnd = offset + got;
+                if (tracker.ConsecutiveHits >= 2 && tracker.ActivePrefetcher is null)
+                {
+                    tracker.ActivePrefetcher = new ParallelReadAhead(
+                        this,
+                        url,
+                        endpoint,
+                        prefix,
+                        offset + got,
+                        expectedStrongETag);
+                }
+            }
+            else
+            {
+                tracker.ConsecutiveHits = requestedLength >= 256 * 1024 ? 1 : 0;
+                tracker.LastEnd = offset + got;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        foreach (var tracker in _seqTrackers.Values)
+        {
+            ParallelReadAhead? prefetcher;
+            lock (tracker.Sync)
+            {
+                prefetcher = tracker.ActivePrefetcher;
+                tracker.ActivePrefetcher = null;
+            }
+            prefetcher?.Dispose();
+        }
+        foreach (var pool in _pools.Values)
+        {
+            while (pool.TryTake(out PooledConn? conn))
+            {
+                conn.Dispose();
+            }
+        }
+    }
+
+    private readonly record struct EndpointKey(string Host, int Port, bool IsHttps);
+
+    private sealed class SeqTracker
+    {
+        public readonly Lock Sync = new();
+        public long LastEnd = -1;
+        public int ConsecutiveHits;
+        public ParallelReadAhead? ActivePrefetcher;
+    }
+
+    /// <summary>
+    /// 4-way parallel keep-alive HTTP/1.1 range prefetcher backed by pooled 2 MiB POH buffers.
+    /// Keeps 4 sockets streaming 8 MiB ahead of sequential reads so CfExecute(TRANSFER_DATA)
+    /// copies directly from hot RAM while saturating multi-stream TCP throughput.
+    /// </summary>
+    private sealed class ParallelReadAhead : IDisposable
+    {
+        public const int SlotSize = 2 * 1024 * 1024; // 2 MiB per parallel range fetch
+        public const int NumSlots = 6;               // 6 parallel sockets = 12 MiB lookahead
+
+        private readonly RawHttpRangeClient _owner;
+        private readonly Uri _url;
+        private readonly EndpointKey _endpoint;
+        private readonly byte[] _prefix;
+        private readonly long _baseOffset;
+        private readonly string? _expectedStrongETag;
+        private readonly Slot[] _slots = new Slot[NumSlots];
+        private long _cursorBlock;
+        private volatile bool _disposed;
+
+        public ParallelReadAhead(
+            RawHttpRangeClient owner,
+            Uri url,
+            EndpointKey endpoint,
+            byte[] prefix,
+            long startOffset,
+            string? expectedStrongETag)
+        {
+            _owner = owner;
+            _url = url;
+            _endpoint = endpoint;
+            _prefix = prefix;
+            _baseOffset = startOffset;
+            _expectedStrongETag = expectedStrongETag;
+
+            for (int i = 0; i < NumSlots; i++)
+            {
+                var slot = new Slot(PinnedBufferPool.Rent(SlotSize));
+                _slots[i] = slot;
+                DispatchFetch(slot, startOffset + (long)i * SlotSize);
+            }
+        }
+
+        public bool CanServe(long offset, string? expectedStrongETag)
+        {
+            if (_disposed || offset < _baseOffset)
+            {
+                return false;
+            }
+            if (!string.Equals(_expectedStrongETag, expectedStrongETag, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            long block = (offset - _baseOffset) / SlotSize;
+            long cursor = Volatile.Read(ref _cursorBlock);
+            return block >= cursor && block < cursor + NumSlots;
+        }
+
+        public bool TryRead(long offset, Span<byte> destination, CancellationToken cancellationToken, out int totalCopied)
+        {
+            totalCopied = 0;
+            if (_disposed || offset < _baseOffset)
+            {
+                return false;
+            }
+
+            if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
+            {
+                stamp.FirstByteTicks = Stopwatch.GetTimestamp();
+            }
+
+            long curOff = offset;
+            int remaining = destination.Length;
+
+            while (remaining > 0)
+            {
+                long block = (curOff - _baseOffset) / SlotSize;
+                long blockStart = _baseOffset + block * SlotSize;
+                Slot slot = _slots[block % NumSlots];
+
+                if (!slot.TryAcquireRead(blockStart, cancellationToken, out int validLen))
+                {
+                    return false;
+                }
+
+                bool exhaustedSlot;
+                try
+                {
+                    int inSlotOffset = (int)(curOff - blockStart);
+                    int avail = validLen - inSlotOffset;
+                    if (avail <= 0)
+                    {
+                        // Reached EOF inside this slot
+                        return true;
+                    }
+
+                    int take = Math.Min(remaining, avail);
+                    slot.Buffer.AsSpan(inSlotOffset, take).CopyTo(destination.Slice(totalCopied, take));
+                    totalCopied += take;
+                    curOff += take;
+                    remaining -= take;
+
+                    exhaustedSlot = (inSlotOffset + take) >= SlotSize;
+                    if (validLen < SlotSize && (inSlotOffset + take) >= validLen)
+                    {
+                        // Short slot = EOF reached
+                        return true;
+                    }
+                }
+                finally
+                {
+                    slot.ReleaseRead();
+                }
+
+                if (exhaustedSlot && !_disposed)
+                {
+                    Volatile.Write(ref _cursorBlock, block + 1);
+                    long nextBlockStart = blockStart + (long)NumSlots * SlotSize;
+                    DispatchFetch(slot, nextBlockStart);
+                }
+            }
+
+            return true;
+        }
+
+        private void DispatchFetch(Slot slot, long startOffset)
+        {
+            if (_disposed || !slot.BeginFetch(startOffset))
+            {
+                return;
+            }
+
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state => state.Self.RunFetch(state.Slot, state.StartOffset),
+                (Self: this, Slot: slot, StartOffset: startOffset),
+                preferLocal: false);
+        }
+
+        private void RunFetch(Slot slot, long startOffset)
+        {
+            try
+            {
+                if (_disposed || Volatile.Read(ref _owner._disposed) != 0)
+                {
+                    slot.CompleteFetch(startOffset, failed: true, validLen: 0);
+                    return;
+                }
+
+                int got = _owner.FetchRangeCore(
+                    _url,
+                    _endpoint,
+                    _prefix,
+                    startOffset,
+                    slot.Buffer.AsSpan(0, SlotSize),
+                    _expectedStrongETag,
+                    maxRetries: 1,
+                    CancellationToken.None);
+
+                slot.CompleteFetch(startOffset, failed: false, validLen: got);
+            }
+            catch (CloudStoreException ex) when (ex.CloudStatusCode == CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC)
+            {
+                // 416 at EOF or ETag mismatch: fail slot so caller falls back cleanly
+                slot.CompleteFetch(startOffset, failed: true, validLen: 0);
+            }
+            catch
+            {
+                slot.CompleteFetch(startOffset, failed: true, validLen: 0);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            for (int i = 0; i < NumSlots; i++)
+            {
+                _slots[i].Dispose();
+            }
+        }
+
+        private sealed class Slot(byte[] buffer) : IDisposable
+        {
+            public readonly byte[] Buffer = buffer;
+            private readonly object _monitor = new();
+            private long _startOffset = -1;
+            private int _validLen;
+            private int _state; // 0 = idle, 1 = filling, 2 = ready, 3 = failed
+            private int _refs = 1; // 1 for Dispose; +1 per in-flight fetch or active reader
+            private bool _disposed;
+
+            public bool BeginFetch(long startOffset)
+            {
+                lock (_monitor)
+                {
+                    if (_disposed)
+                    {
+                        return false;
+                    }
+                    _startOffset = startOffset;
+                    _validLen = 0;
+                    _state = 1;
+                    _refs++;
+                    return true;
+                }
+            }
+
+            public void CompleteFetch(long startOffset, bool failed, int validLen)
+            {
+                bool returnBuf = false;
+                lock (_monitor)
+                {
+                    if (_startOffset == startOffset)
+                    {
+                        _validLen = validLen;
+                        _state = failed ? 3 : 2;
+                        Monitor.PulseAll(_monitor);
+                    }
+                    if (--_refs == 0)
+                    {
+                        returnBuf = true;
+                    }
+                }
+                if (returnBuf)
+                {
+                    PinnedBufferPool.Return(Buffer);
+                }
+            }
+
+            public bool TryAcquireRead(long expectedStart, CancellationToken ct, out int validLen)
+            {
+                validLen = 0;
+                // Quick spin before taking monitor
+                var spin = new SpinWait();
+                for (int i = 0; i < 32; i++)
+                {
+                    if (Volatile.Read(ref _state) != 1)
+                    {
+                        break;
+                    }
+                    spin.SpinOnce(-1);
+                }
+
+                lock (_monitor)
+                {
+                    while (!_disposed && _startOffset == expectedStart && _state == 1)
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                        }
+                        Monitor.Wait(_monitor, 25);
+                    }
+
+                    if (_disposed || _startOffset != expectedStart || _state != 2)
+                    {
+                        return false;
+                    }
+
+                    _refs++;
+                    validLen = _validLen;
+                    return true;
+                }
+            }
+
+            public void ReleaseRead()
+            {
+                bool returnBuf = false;
+                lock (_monitor)
+                {
+                    if (--_refs == 0)
+                    {
+                        returnBuf = true;
+                    }
+                }
+                if (returnBuf)
+                {
+                    PinnedBufferPool.Return(Buffer);
+                }
+            }
+
+            public void Dispose()
+            {
+                bool returnBuf = false;
+                lock (_monitor)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+                    _disposed = true;
+                    Monitor.PulseAll(_monitor);
+                    if (--_refs == 0)
+                    {
+                        returnBuf = true;
+                    }
+                }
+                if (returnBuf)
+                {
+                    PinnedBufferPool.Return(Buffer);
+                }
+            }
+        }
+    }
+
+    private sealed class PooledConn(Socket socket, SslStream? ssl) : IDisposable
+    {
+        public readonly byte[] ReqBuf = new byte[4096];
+        public readonly byte[] HdrBuf = new byte[8192];
+
+        public void SendAll(ReadOnlySpan<byte> data)
+        {
+            if (ssl is not null)
+            {
+                ssl.Write(data);
+                return;
+            }
+            int sent = 0;
+            while (sent < data.Length)
+            {
+                int n = socket.Send(data[sent..], SocketFlags.None);
+                if (n <= 0) throw new IOException("Socket send returned 0.");
+                sent += n;
+            }
+        }
+
+        public int Receive(Span<byte> destination)
+            => ssl is not null
+                ? ssl.Read(destination)
+                : socket.Receive(destination, SocketFlags.None);
+
+        public void Dispose()
+        {
+            try { ssl?.Dispose(); } catch { }
+            try { socket.Dispose(); } catch { }
+        }
+    }
+}

@@ -1,0 +1,68 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      size_mb:
+        description: Size of the test file in MB
+        default: '2048'
+  push:
+    paths:
+      - 'scripts/bench/**'
+      - '.github/workflows/bench.yml'
+
+jobs:
+  compare:
+    name: Hydrant vs rclone vs download (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      - name: Install rclone and WinFsp
+        run: choco install rclone winfsp -y --no-progress
+
+      - name: Run the comparison
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;" + $env:Path
+          $size = if ('${{ github.event.inputs.size_mb }}') { [int]'${{ github.event.inputs.size_mb }}' } else { 2048 }
+          .\scripts\bench\compare.ps1 -HydrantExe artifacts\win-x64\hydrant.exe -SizeMB $size -OutFile bench-results.json *>&1 | Tee-Object bench-output.txt
+
+      - name: Publish the results
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not (Test-Path bench-results.json)) { exit 0 }
+          $j = Get-Content bench-results.json -Raw | ConvertFrom-Json
+          "### Benchmark on $($j.machine.os)" >> $env:GITHUB_STEP_SUMMARY
+          Get-Content bench-output.txt | Where-Object { $_ -like '|*' } | Add-Content $env:GITHUB_STEP_SUMMARY
+          foreach ($p in $j.results.PSObject.Properties) {
+            $r = $p.Value
+            "::notice title=bench $($p.Name)::ready=$($r.ready_ms)ms first=$($r.first_read_ms)ms cold=$($r.random_cold_mbps)MB/s warm=$($r.random_warm_mbps)MB/s seq=$($r.seq_mbps)MB/s disk=$($r.disk_mb)MB ok=$($r.bytes_ok)"
+          }
+          "::notice title=bench machine::$($j.machine.os) | $($j.machine.cpu) | $($j.machine.ram_gb) GB | $($j.versions.hydrant) | $($j.versions.rclone)"
+
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bench-logs | Out-Null
+          Copy-Item C:\HydrantBench\*.log, C:\HydrantBench\*.err bench-logs -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: |
+            bench-results.json
+            bench-output.txt
+            bench-logs

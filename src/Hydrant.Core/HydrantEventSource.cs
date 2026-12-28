@@ -220,6 +220,31 @@ public sealed class HydrantEventSource : EventSource
         }
     }
 
+    [Event(8, Level = EventLevel.Informational, Message = "HOP demand={0:F3}ms wake={1:F3}ms ttfb={2:F3}ms body={3:F3}ms cfexec={4:F3}ms trace={5:F3}ms total={6:F3}ms bytes={7}")]
+    [UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode", Justification = "All event payload parameters are unmanaged primitive types.")]
+    public unsafe void HopTiming(
+        double demandAndEnqueueMs,
+        double workerWakeupMs,
+        double httpFirstByteMs,
+        double bodyReadMs,
+        double cfExecuteMs,
+        double traceOverheadMs,
+        double totalMs,
+        int bytesTransferred)
+    {
+        if (!IsEnabled()) return;
+        EventData* desc = stackalloc EventData[8];
+        desc[0] = new EventData { DataPointer = (nint)(&demandAndEnqueueMs), Size = sizeof(double) };
+        desc[1] = new EventData { DataPointer = (nint)(&workerWakeupMs), Size = sizeof(double) };
+        desc[2] = new EventData { DataPointer = (nint)(&httpFirstByteMs), Size = sizeof(double) };
+        desc[3] = new EventData { DataPointer = (nint)(&bodyReadMs), Size = sizeof(double) };
+        desc[4] = new EventData { DataPointer = (nint)(&cfExecuteMs), Size = sizeof(double) };
+        desc[5] = new EventData { DataPointer = (nint)(&traceOverheadMs), Size = sizeof(double) };
+        desc[6] = new EventData { DataPointer = (nint)(&totalMs), Size = sizeof(double) };
+        desc[7] = new EventData { DataPointer = (nint)(&bytesTransferred), Size = sizeof(int) };
+        WriteEventCore(8, 8, desc);
+    }
+
     protected override void Dispose(bool disposing)
     {
         _transferLatencyMs.Dispose();

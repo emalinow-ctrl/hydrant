@@ -4,6 +4,7 @@
     <TargetFramework>net11.0-windows</TargetFramework>
     <AssemblyName>hydrant</AssemblyName>
     <PublishAot>true</PublishAot>
+    <OptimizationPreference>Speed</OptimizationPreference>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>

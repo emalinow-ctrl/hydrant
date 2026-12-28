@@ -5,12 +5,15 @@
 [![CI](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml/badge.svg)](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/emalinow-ctrl/hydrant)](https://github.com/emalinow-ctrl/hydrant/releases)
+[![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/)
 
 ![Hydrant mounting files on Windows 11: placeholders appear instantly, and only the bytes that get read are fetched](docs/demo.gif)
 
 Hydrant puts remote files into a normal Windows folder. A HuggingFace model, a giant `.zip` on a web server, an S3 bucket: they all show up in Explorer right away, at full size, using no disk space. When a program reads 64 KB from the middle of a 40 GB file, Hydrant fetches those 64 KB, and nothing else.
 
 It uses the same part of Windows that OneDrive uses for "Files On-Demand". It's one small `hydrant.exe` with no installer and no dependencies.
+
+Hydrant is written in C# on .NET 11 and compiled ahead of time with NativeAOT. The result is a single native `hydrant.exe` for x64 or Arm64 that runs without .NET installed and calls the Windows Cloud Files API directly, with no reflection and no runtime code generation.
 
 ---
 
@@ -53,6 +56,14 @@ You need Windows 10 (version 1709 or later) or Windows 11, on an NTFS drive.
 4. Press Ctrl+C to stop, then run `.\hydrant.exe unmount <folder>` to clean up.
 
 Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10,000 files, scrubs into the middle of a 2 GB file, frees up space and runs a 64-reader torture test.
+
+---
+
+## How fast is it?
+
+[BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` and with downloading the file first, reading the same 2 GB file the same way, with every byte checked. On GitHub's Windows Server runner, Hydrant makes the file available in 68 to 77 ms, sooner than rclone (157 to 242 ms) and far sooner than downloading it first (8.5 to 16 seconds). It also stores only what was read.
+
+Reads are a different story today: Hydrant's random reads run at about 1.2 to 1.5 MB/s, where rclone manages 11 to 34 MB/s, and its sequential reads are much slower too. Closing that gap is first on the [roadmap](ROADMAP.md#up-next-speed). Windows 11 results are pending, and you can run the same benchmark on your own PC with one command.
 
 ---
 

@@ -24,7 +24,8 @@ public sealed record HydrationRequest(
     long OptionalOffset,
     long OptionalLength,
     bool IsRecovery = false,
-    bool IsExplicitHydration = false);
+    bool IsExplicitHydration = false,
+    long CallbackEnteredTicks = 0);
 
 public sealed record CancelRequest(
     long TransferKey,

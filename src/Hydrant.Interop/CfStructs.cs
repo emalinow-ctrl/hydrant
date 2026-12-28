@@ -282,6 +282,13 @@ public struct CF_OPERATION_PARAMETERS
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public struct CF_FILE_RANGE
+{
+    public long StartingOffset;
+    public long Length;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public struct CF_PLACEHOLDER_STANDARD_INFO
 {
     public long OnDiskDataSize;
@@ -453,6 +460,7 @@ public static unsafe class CfAbi
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.CloseCompletion={Off(&cbp, &cbp.CloseCompletion)}");
         lines.Add($"offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders={Off(&cop, &cop.TransferPlaceholders)}");
 
+        lines.Add($"sizeof.CF_FILE_RANGE={sizeof(CF_FILE_RANGE)}");
         lines.Add($"sizeof.CF_PLACEHOLDER_STANDARD_INFO={sizeof(CF_PLACEHOLDER_STANDARD_INFO)}");
         lines.Add($"offsetof.CF_PLACEHOLDER_STANDARD_INFO.PinState={Off(&psi, &psi.PinState)}");
         lines.Add($"offsetof.CF_PLACEHOLDER_STANDARD_INFO.InSyncState={Off(&psi, &psi.InSyncState)}");

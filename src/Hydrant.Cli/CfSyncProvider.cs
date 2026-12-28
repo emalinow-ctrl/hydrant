@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Hydrant.Core;
@@ -33,7 +34,9 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly CF_HYDRATION_POLICY_PRIMARY _policy;
     private readonly bool _lazyTreeEnabled;
     private readonly bool _validateDataEnabled;
+    private readonly bool _streamingAllowed;
     private readonly Action? _onFileClosed;
+    private readonly HopTimingTracker? _timing;
     private readonly HydrationCoordinator _coordinator;
     private readonly DataValidationVerifier _verifier;
     private readonly ConcurrentDictionary<string, string> _shaToPath = new(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +61,10 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         int workers = 16,
         bool lazyTree = false,
         bool validateData = false,
-        Action? onFileClosed = null)
+        Action? onFileClosed = null,
+        HopTimingTracker? timing = null,
+        bool useDedicatedWorkers = false,
+        bool streamingAllowed = false)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -68,14 +74,20 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _policy = policy;
         _lazyTreeEnabled = lazyTree;
         _validateDataEnabled = validateData;
+        _streamingAllowed = streamingAllowed;
         _onFileClosed = onFileClosed;
+        _timing = timing;
         _verifier = new DataValidationVerifier(_blobStore);
         _coordinator = new HydrationCoordinator(
             _blobStore,
             _executor,
             _trace,
             maxConcurrency: workers,
-            wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile);
+            wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile,
+            timing: _timing,
+            maxSequentialChunkSize: HydrationCoordinator.DefaultMaxSequentialChunkSize,
+            pipelineDepth: HydrationCoordinator.DefaultPipelineDepth,
+            useDedicatedWorkers: useDedicatedWorkers);
     }
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)
@@ -103,16 +115,24 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 ProviderId = ProviderId,
             };
 
+            CF_HYDRATION_POLICY_MODIFIER hydrationMod =
+                CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED;
+            if (_validateDataEnabled)
+            {
+                hydrationMod |= CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_VALIDATION_REQUIRED;
+            }
+            if (_streamingAllowed)
+            {
+                hydrationMod |= CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED;
+            }
+
             var policies = new CF_SYNC_POLICIES
             {
                 StructSize = (uint)sizeof(CF_SYNC_POLICIES),
                 Hydration = new CF_HYDRATION_POLICY
                 {
                     Primary = _policy,
-                    Modifier = _validateDataEnabled
-                        ? CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED |
-                          CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_VALIDATION_REQUIRED
-                        : CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
+                    Modifier = hydrationMod,
                 },
                 Population = new CF_POPULATION_POLICY
                 {
@@ -152,14 +172,19 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             _shaToPath.TryAdd(entry.Sha256Hex, entry.RelativePath);
         }
 
+        // Connect callbacks BEFORE creating placeholders on disk so any reader that opens
+        // a file the microsecond it appears never stalls waiting for CfConnectSyncRoot.
         if (_lazyTreeEnabled)
         {
             _lazyTree = LazyTreeIndex.Build(manifest);
+            Connect();
             Console.WriteLine(
                 $"Registered lazy-tree sync root '{_syncRootPath}' (policy={_policy}, mode={_hydrateMode}); " +
                 $"indexed {_lazyTree.TotalFiles:N0} file(s) across {_lazyTree.TotalDirectories:N0} virtual folder(s) (0 placeholders created upfront).");
             return;
         }
+
+        Connect();
 
         var byDir = new Dictionary<string, List<StoreManifestEntry>>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in manifest.Files)
@@ -271,6 +296,10 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public unsafe void Connect()
     {
+        if (_connected)
+        {
+            return;
+        }
         _selfHandle = GCHandle.Alloc(this);
         var callbacks = stackalloc CF_CALLBACK_REGISTRATION[8];
         int idx = 0;
@@ -518,6 +547,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public unsafe void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_DATA parameters)
     {
+        long callbackTicks = _timing is not null ? Stopwatch.GetTimestamp() : 0;
         if (info.FileIdentity == null || info.FileIdentityLength == 0)
         {
             return;
@@ -551,7 +581,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             parameters.OptionalFileOffset,
             parameters.OptionalLength,
             IsRecovery: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_RECOVERY) != 0,
-            IsExplicitHydration: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0));
+            IsExplicitHydration: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0,
+            CallbackEnteredTicks: callbackTicks));
     }
 
     public unsafe void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters)

@@ -1,6 +1,6 @@
 # The Unofficial `cldflt.sys` Field Guide
 
-*Seven hard-won rules of the Windows Cloud Files Mini-Filter Driver (`cfapi.h` / `cldapi.dll` / `cldflt.sys`), verified against Windows 11 (`10.0.26100+`) and the Windows SDK C++ headers.*
+*Eight hard-won rules of the Windows Cloud Files Mini-Filter Driver (`cfapi.h` / `cldapi.dll` / `cldflt.sys`), verified against Windows 11 (`10.0.26100+`) and the Windows SDK C++ headers.*
 
 Microsoft's `CloudMirror` C++/WinRT sample demonstrates basic whole-file hydration, so several sharp edges of `cldflt.sys` only appear when you build an asynchronous, concurrent, byte-range sync provider and torture it with real `FILE_FLAG_OVERLAPPED` + `CancelIoEx` readers.
 
@@ -119,3 +119,21 @@ On Windows 11, `cldflt.sys` has a sharp kernel quirk when a placeholder is **par
 **Practical guidance:**
 - Use `CF_HYDRATION_POLICY_PARTIAL` when your consumers read 4 KB-aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders) and you want zero background hydration.
 - Use `CF_HYDRATION_POLICY_FULL` (or `PROGRESSIVE` where supported) when arbitrary Win32 callers issue unaligned byte-offset `ReadFile` calls across partially-hydrated files.
+
+---
+
+## Trap 8: `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` Changes `CfExecute` Cost by 6×
+
+By default (`CF_HYDRATION_POLICY_MODIFIER_NONE`), every `CfExecute(TRANSFER_DATA)` call commits hydrated bytes into NTFS sparse extents and updates the placeholder's on-disk hydration bitmap. On Windows 11 (`10.0.26200`, NVMe SSD), that synchronous NTFS write costs **~1.20 ms per `CfExecute`** and caps repeated warm 64 KB random reads at ~145 MB/s.
+
+Adding `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` (`hydrant mount-http --streaming`) allows `cldflt.sys` to satisfy reads directly into the Windows Cache Manager without writing hydrated extents to NTFS:
+
+| Metric (2 GB file, Windows 11) | Persistent NTFS (default) | `STREAMING_ALLOWED` (`--streaming`) |
+|---|---:|---:|
+| `CfExecute(TRANSFER_DATA)` P50 | `1.18–1.20 ms` | **`0.19 ms` (6.2× faster)** |
+| Cold 64 KB random reads | `29.6 MB/s` | **`91.3 MB/s` (3.1× faster)** |
+| Warm 64 KB random reads | `145.7 MB/s` | **`1,354.2 MB/s` (9.3× faster)** |
+| Sequential 256 MB read | `375.9 MB/s` | **`699.4 MB/s` (1.9× faster)** |
+| On-disk NTFS space used | `267 MB` (persists across reboot) | **`0 MB`** (RAM cache only) |
+
+**Trade-off:** Use `STREAMING_ALLOWED` for read-only streaming, media, ML dataset loading, and analytics where zero disk footprint and maximum read speed matter. Omit it when you want hydrated byte ranges to persist on NTFS across cache eviction and remounts (inspectable with `CfGetPlaceholderRangeInfo` / `hydrant status <path> --ranges`).
