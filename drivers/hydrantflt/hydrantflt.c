@@ -245,6 +245,8 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
     PVOID bounceBuf = NULL;
     PVOID callerBuf = NULL;
     LARGE_INTEGER readOffset;
+    FILE_STANDARD_INFORMATION stdInfo;
+    ULONGLONG fileSize;
     ULONG bytesRead = 0;
     ULONG copyLen = 0;
 
@@ -289,6 +291,28 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
     alignedStart = (ULONGLONG)reqOffset & ~HYDRANT_PAGE_MASK;
     headPad = (ULONG)((ULONGLONG)reqOffset - alignedStart);
     alignedEnd = ((ULONGLONG)reqOffset + (ULONGLONG)reqLen + HYDRANT_PAGE_MASK) & ~HYDRANT_PAGE_MASK;
+
+    /* Clamp alignedEnd to EndOfFile: cldflt.sys requires exact EOF length at the tail. */
+    RtlZeroMemory(&stdInfo, sizeof(stdInfo));
+    status = FltQueryInformationFile(
+        FltObjects->Instance,
+        FltObjects->FileObject,
+        &stdInfo,
+        sizeof(stdInfo),
+        FileStandardInformation,
+        NULL);
+    if (NT_SUCCESS(status) && stdInfo.EndOfFile.QuadPart >= 0) {
+        fileSize = (ULONGLONG)stdInfo.EndOfFile.QuadPart;
+        if ((ULONGLONG)reqOffset >= fileSize) {
+            Data->IoStatus.Status = STATUS_END_OF_FILE;
+            Data->IoStatus.Information = 0;
+            return FLT_PREOP_COMPLETE;
+        }
+        if (alignedEnd > fileSize) {
+            alignedEnd = fileSize;
+        }
+    }
+
     alignedSpan = alignedEnd - alignedStart;
     if (alignedSpan == 0 || alignedSpan > (HYDRANT_MAX_BOUNCE_BYTES + (2ULL * HYDRANT_PAGE_SIZE))) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
