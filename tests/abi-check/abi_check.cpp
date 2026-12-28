@@ -79,6 +79,7 @@ int main()
     std::printf("paramsize.AckDehydrate=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(AckDehydrate)));
     std::printf("offsetof.CF_CALLBACK_PARAMETERS.ValidateData=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, ValidateData));
     std::printf("offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, FetchPlaceholders));
+    std::printf("offsetof.CF_CALLBACK_PARAMETERS.CloseCompletion=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, CloseCompletion));
     std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders));
 
     std::printf("sizeof.CF_PLACEHOLDER_STANDARD_INFO=%zu\n", sizeof(CF_PLACEHOLDER_STANDARD_INFO));

@@ -1,4 +1,5 @@
 using System.Runtime.Versioning;
+using System.Text.Json;
 using Hydrant.Core;
 using Hydrant.Interop;
 
@@ -6,7 +7,7 @@ namespace Hydrant.Cli;
 
 internal static class Program
 {
-    public const string VersionString = "0.6.0";
+    public const string VersionString = "0.7.0";
 
     private static int Main(string[] args)
     {
@@ -45,6 +46,10 @@ internal static class Program
             case "sign-manifest": return PqCommands.Sign(args[1..]);
             case "verify": return PqCommands.Verify(args[1..]);
             case "inspect-remote": return RunInspectRemote(args[1..]);
+            case "ctl": return RunControlClient(args[1..]);
+            case "mounts": return RunMountsList(args[1..]);
+            case "mount-add": return RunMountAdd(args[1..]);
+            case "mount-remove": return RunMountRemove(args[1..]);
         }
 
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299))
@@ -55,13 +60,10 @@ internal static class Program
 
         return cmd switch
         {
-            "mount" => RunMount(args[1..]),
-            "mount-http" => RunMountHttp(args[1..]),
-            "mount-hf" => RunMountHuggingFace(args[1..]),
-            "mount-zip" => RunMountZip(args[1..]),
-            "mount-tar" => RunMountTar(args[1..]),
-            "mount-s3" => RunMountS3(args[1..]),
+            "mount" or "mount-http" or "mount-hf" or "mount-zip" or "mount-tar" or "mount-s3" => RunSingleMountCommand(cmd, args[1..]),
             "mount-pq" => PqCommands.MountPq(args[1..]),
+            "daemon" => RunDaemon(args[1..]),
+            "service" => ServiceHost.Run(args[1..]),
             "unmount" => RunUnmount(args[1..]),
             "torture" => RunTorture(args[1..]),
             "status" => RunStatus(args[1..]),
@@ -87,19 +89,23 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--tui]");
-        Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
-        Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--lazy-tree] [--cache-dir DIR]");
-        Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
-        Console.WriteLine("  hydrant mount-tar <file.tar|https-url> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--lazy-tree] [--cache-dir DIR]");
-        Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [--session-token T] [--lazy-tree] [--cache-dir DIR]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--tui]");
+        Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
+        Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
+        Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [mount options...]");
+        Console.WriteLine("  hydrant mount-tar <file.tar|https-url> <syncRootPath> [mount options...]");
+        Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [mount options...]");
+        Console.WriteLine("  hydrant mount-pq <file.hpq|https-url> <syncRootPath> <recipient.pqkey> [mount options...]");
         Console.WriteLine("  hydrant inspect-remote <fileOrHttpUrl> [--token BEARER]");
-        Console.WriteLine("  hydrant keygen-pq <outPrefix>");
-        Console.WriteLine("  hydrant pack-pq <inputFile> <out.hpq> <recipient.pqpub> [--chunk-kb 64]");
-        Console.WriteLine("  hydrant mount-pq <file.hpq|https-url> <syncRootPath> <recipient.pqkey> [--policy ...] [--token BEARER] [--cache-dir DIR]");
+        Console.WriteLine("  hydrant keygen-pq <outPrefix>   |   hydrant pack-pq <in> <out.hpq> <recipient.pqpub> [--chunk-kb 64]");
         Console.WriteLine("  hydrant sign <fileOrStore> <signer.sigkey>   |   hydrant sign-manifest <storeDir> <signer.sigkey>   |   hydrant verify <fileOrStore> <signer.sigpub>");
-        Console.WriteLine("  hydrant unmount <syncRootPath>");
-        Console.WriteLine("  hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin <path> [--recurse]   |   hydrant unpin <path> [--recurse]");
+        Console.WriteLine("  hydrant daemon [--config mounts.json] [--pipe hydrant-ctl]");
+        Console.WriteLine("  hydrant service [--config mounts.json | <mountCommand> <args...>]");
+        Console.WriteLine("  hydrant mounts [--json] [--pipe hydrant-ctl]");
+        Console.WriteLine("  hydrant mount-add <mountCommand> <args...> [--pipe hydrant-ctl]");
+        Console.WriteLine("  hydrant mount-remove <syncRootPath> [--unmount] [--pipe hydrant-ctl]");
+        Console.WriteLine("  hydrant ctl <status|mounts|dehydrate-all|stop> [--pipe hydrant-ctl]");
+        Console.WriteLine("  hydrant unmount <syncRootPath>   |   hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin/unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
         Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
     }
@@ -129,143 +135,482 @@ internal static class Program
     }
 
     [SupportedOSPlatform("windows10.0.16299")]
-    private static int RunMount(string[] args)
+    internal static int RunSingleMountCommand(string mountCmd, string[] args)
     {
-        if (args.Length < 2)
+        if (!ValidateMountArgCount(mountCmd, args))
         {
-            Console.Error.WriteLine("Usage: hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--latency-ms N] [--jitter-ms N] [--fail-rate R] [--workers N]");
             return 1;
         }
 
-        string storePath = args[0];
-        string syncRoot = args[1];
-        if (!PqCommands.EnforceMountSignatureIfRequired(storePath, args))
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        bool useTui = HasFlag(args, "--tui");
+
+        ActiveMountSession session;
+        try
+        {
+            session = CreateMountSession(mountCmd, args, allowTui: true);
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("Signature", StringComparison.OrdinalIgnoreCase))
         {
             return 2;
         }
-        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
-        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
 
-        int latencyMs = GetIntOption(args, "--latency-ms", 0);
-        int jitterMs = GetIntOption(args, "--jitter-ms", 0);
-        double failRate = GetDoubleOption(args, "--fail-rate", 0.0);
-        int workers = GetIntOption(args, "--workers", 16);
+        using var host = new MultiMountHost(pipeName);
+        host.AddSession(session);
 
-        var store = new ContentAddressedStore(storePath);
-        IBlobStore backend = (latencyMs > 0 || jitterMs > 0 || failRate > 0.0)
-            ? new FaultInjectingStore(store, new FaultInjectionOptions(latencyMs, jitterMs, failRate))
-            : store;
-        var manifest = store.LoadManifest();
-        return ServeSyncRoot(syncRoot, backend, manifest, mode, policy, workers, args);
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            host.RequestLocalStop();
+        };
+
+        if (!useTui)
+        {
+            Console.WriteLine($"Hydrant connected (IPC: \\\\.\\pipe\\{pipeName}). Press Ctrl+C to disconnect cleanly.");
+        }
+
+        host.WaitUntilStopped();
+        var summary = session.ToSummary();
+        host.Dispose();
+
+        string cachePart = summary.CacheHits + summary.CacheMisses > 0
+            ? $" cacheHits={summary.CacheHits} cacheMisses={summary.CacheMisses}"
+            : string.Empty;
+        string valPart = summary.ValidateData ? $" validatedChunks={summary.ValidatedChunks}" : string.Empty;
+        string quotaPart = summary.QuotaEvictions > 0 ? $" quotaEvictions={summary.QuotaEvictions}" : string.Empty;
+        Console.WriteLine($"Disconnecting. requested={summary.RequestedBytes}B transferred={summary.TransferredBytes}B skipped={summary.CancelledBytesSkipped}B failures={summary.Failures}{cachePart}{valPart}{quotaPart}");
+        return 0;
     }
 
     [SupportedOSPlatform("windows10.0.16299")]
-    private static int RunMountHttp(string[] args)
+    private static int RunDaemon(string[] args)
     {
-        if (args.Length < 2)
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        string? configPath = FindOptionValue(args, "--config");
+
+        using var host = new MultiMountHost(pipeName);
+        if (!string.IsNullOrWhiteSpace(configPath))
         {
-            Console.Error.WriteLine("Usage: hydrant mount-http <urlOrManifestJsonPath> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
-            return 1;
+            host.LoadConfigFile(configPath);
         }
 
-        string source = args[0];
-        string syncRoot = args[1];
-        if (!PqCommands.EnforceMountSignatureIfRequired(source, args))
+        Console.CancelKeyPress += (_, e) =>
         {
-            return 2;
-        }
-        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
-        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
-        int workers = GetIntOption(args, "--workers", 16);
-        string? token = FindOptionValue(args, "--token");
+            e.Cancel = true;
+            host.RequestLocalStop();
+        };
 
-        HttpRangeBlobStore store;
-        if (File.Exists(source))
-        {
-            string json = File.ReadAllText(source);
-            store = HttpRangeBlobStore.FromManifestJsonAsync(json, bearerToken: token).GetAwaiter().GetResult();
-        }
-        else if (Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) &&
-                 (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-        {
-            store = HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token).GetAwaiter().GetResult();
-        }
-        else
-        {
-            Console.Error.WriteLine($"'{source}' is neither an existing JSON manifest file nor an http(s):// URL.");
-            return 1;
-        }
-
-        using (store)
-        {
-            long totalBytes = store.Manifest.Files.Sum(f => f.Size);
-            Console.WriteLine($"Probed HTTP source: {store.Manifest.Files.Count} file(s), {totalBytes:N0} logical bytes (0 payload bytes downloaded).");
-            return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers, args);
-        }
+        Console.WriteLine($"Hydrant multi-mount daemon running ({host.Count} active mount(s), IPC: \\\\.\\pipe\\{pipeName}). Press Ctrl+C or `hydrant ctl stop` to exit.");
+        host.WaitUntilStopped();
+        return 0;
     }
 
     [SupportedOSPlatform("windows10.0.16299")]
-    private static int RunMountHuggingFace(string[] args)
+    internal static int RunDaemonOrSingleMountUnderService(string[] args, CancellationToken stopToken, Action? onReady = null)
     {
-        if (args.Length < 2)
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        string? configPath = FindOptionValue(args, "--config");
+
+        using var host = new MultiMountHost(pipeName, stopToken);
+        if (!string.IsNullOrWhiteSpace(configPath))
         {
-            Console.Error.WriteLine("Usage: hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--policy partial|progressive|full] [--workers N]");
-            return 1;
+            host.LoadConfigFile(configPath);
+        }
+        else if (args.Length >= 3 && args[0].StartsWith("mount", StringComparison.OrdinalIgnoreCase))
+        {
+            host.AddSession(CreateMountSession(args[0].ToLowerInvariant(), args[1..], allowTui: false));
         }
 
-        string repoId = args[0];
-        string syncRoot = args[1];
-        string repoType = GetStringOption(args, "--type", "model");
-        string revision = GetStringOption(args, "--revision", "main");
-        string? token = FindOptionValue(args, "--token");
-        string? endpointRaw = FindOptionValue(args, "--endpoint");
-        Uri? endpoint = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
-        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
-        int workers = GetIntOption(args, "--workers", 16);
-
-        using var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(
-            repoId,
-            repoType: repoType,
-            revision: revision,
-            bearerToken: token,
-            baseEndpoint: endpoint).GetAwaiter().GetResult();
-
-        long totalBytes = store.Manifest.Files.Sum(f => f.Size);
-        Console.WriteLine($"Resolved HuggingFace {repoType} '{repoId}@{revision}': {store.Manifest.Files.Count} file(s), {totalBytes:N0} logical bytes (0 payload bytes downloaded).");
-        return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers, args);
+        onReady?.Invoke();
+        host.WaitUntilStopped();
+        return 0;
     }
 
     [SupportedOSPlatform("windows10.0.16299")]
-    private static int RunMountZip(string[] args)
+    internal static ActiveMountSession CreateMountSession(string mountCmd, string[] args, bool allowTui)
     {
-        if (args.Length < 2)
+        string cmd = mountCmd.ToLowerInvariant();
+        IBlobStore rawBackend;
+        IDisposable? ownedBackend = null;
+        StoreManifest manifest;
+        string syncRoot;
+        string sourceLabel;
+
+        switch (cmd)
         {
-            Console.Error.WriteLine("Usage: hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
-            return 1;
+            case "mount":
+            {
+                if (args.Length < 2) throw new ArgumentException("Usage: mount <storePath> <syncRootPath>");
+                string storePath = args[0];
+                syncRoot = args[1];
+                sourceLabel = storePath;
+                if (!PqCommands.EnforceMountSignatureIfRequired(storePath, args))
+                {
+                    throw new InvalidOperationException("Signature verification failed.");
+                }
+
+                int latencyMs = GetIntOption(args, "--latency-ms", 0);
+                int jitterMs = GetIntOption(args, "--jitter-ms", 0);
+                double failRate = GetDoubleOption(args, "--fail-rate", 0.0);
+                var cas = new ContentAddressedStore(storePath);
+                rawBackend = (latencyMs > 0 || jitterMs > 0 || failRate > 0.0)
+                    ? new FaultInjectingStore(cas, new FaultInjectionOptions(latencyMs, jitterMs, failRate))
+                    : cas;
+                manifest = cas.LoadManifest();
+                break;
+            }
+
+            case "mount-http":
+            {
+                if (args.Length < 2) throw new ArgumentException("Usage: mount-http <urlOrManifestJson> <syncRootPath>");
+                string source = args[0];
+                syncRoot = args[1];
+                sourceLabel = source;
+                if (!PqCommands.EnforceMountSignatureIfRequired(source, args))
+                {
+                    throw new InvalidOperationException("Signature verification failed.");
+                }
+                string? token = FindOptionValue(args, "--token");
+                HttpRangeBlobStore store = File.Exists(source)
+                    ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token).GetAwaiter().GetResult()
+                    : Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                        ? HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token).GetAwaiter().GetResult()
+                        : throw new ArgumentException($"'{source}' is neither an existing JSON manifest file nor an http(s):// URL.");
+                ownedBackend = store;
+                rawBackend = store;
+                manifest = store.Manifest;
+                Console.WriteLine($"Probed HTTP source: {manifest.Files.Count} file(s), {manifest.Files.Sum(f => f.Size):N0} logical bytes (0 payload bytes downloaded).");
+                break;
+            }
+
+            case "mount-hf":
+            {
+                if (args.Length < 2) throw new ArgumentException("Usage: mount-hf <org/repo> <syncRootPath>");
+                string repoId = args[0];
+                syncRoot = args[1];
+                sourceLabel = repoId;
+                string repoType = GetStringOption(args, "--type", "model");
+                string revision = GetStringOption(args, "--revision", "main");
+                string? token = FindOptionValue(args, "--token");
+                string? endpointRaw = FindOptionValue(args, "--endpoint");
+                Uri? endpoint = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
+                var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(repoId, repoType, revision, token, endpoint).GetAwaiter().GetResult();
+                ownedBackend = store;
+                rawBackend = store;
+                manifest = store.Manifest;
+                Console.WriteLine($"Resolved HuggingFace {repoType} '{repoId}@{revision}': {manifest.Files.Count} file(s), {manifest.Files.Sum(f => f.Size):N0} logical bytes (0 payload bytes downloaded).");
+                break;
+            }
+
+            case "mount-zip":
+            {
+                if (args.Length < 2) throw new ArgumentException("Usage: mount-zip <zipUrl> <syncRootPath>");
+                string zipUrlRaw = args[0];
+                syncRoot = args[1];
+                sourceLabel = zipUrlRaw;
+                if (!Uri.TryCreate(zipUrlRaw, UriKind.Absolute, out Uri? zipUri) ||
+                    (zipUri.Scheme != Uri.UriSchemeHttp && zipUri.Scheme != Uri.UriSchemeHttps))
+                {
+                    throw new ArgumentException($"Expected an http(s):// URL for mount-zip, got '{zipUrlRaw}'.");
+                }
+                var store = RemoteZipBlobStore.OpenAsync(zipUri, bearerToken: FindOptionValue(args, "--token")).GetAwaiter().GetResult();
+                ownedBackend = store;
+                rawBackend = store;
+                manifest = store.Manifest;
+                Console.WriteLine(
+                    $"Mounted remote ZIP Central Directory: {manifest.Files.Count} file(s), " +
+                    $"{manifest.Files.Sum(f => f.Size):N0} logical bytes from {store.ArchiveTotalBytes:N0} B archive " +
+                    $"(fetched only {store.MetadataBytesFetched:N0} B of Central Directory metadata).");
+                break;
+            }
+
+            case "mount-tar":
+            {
+                if (args.Length < 2) throw new ArgumentException("Usage: mount-tar <file.tar|httpsUrl> <syncRootPath>");
+                string target = args[0];
+                syncRoot = args[1];
+                sourceLabel = target;
+                if (!PqCommands.EnforceMountSignatureIfRequired(target, args))
+                {
+                    throw new InvalidOperationException("Signature verification failed.");
+                }
+                IRangeSource source = Uri.TryCreate(target, UriKind.Absolute, out Uri? uri) &&
+                                      (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                    ? HttpRangeSource.OpenAsync(uri, bearerToken: FindOptionValue(args, "--token")).GetAwaiter().GetResult()
+                    : new FileRangeSource(target);
+                var store = RemoteTarBlobStore.OpenAsync(source, target).GetAwaiter().GetResult();
+                ownedBackend = store;
+                rawBackend = store;
+                manifest = store.Manifest;
+                Console.WriteLine($"Mounted TAR: {manifest.Files.Count} file(s), {manifest.Files.Sum(f => f.Size):N0} logical bytes.");
+                break;
+            }
+
+            case "mount-s3":
+            {
+                if (args.Length < 3) throw new ArgumentException("Usage: mount-s3 <endpointUrl> <bucket> <syncRootPath>");
+                var endpoint = new Uri(args[0], UriKind.Absolute);
+                string bucket = args[1];
+                syncRoot = args[2];
+                string prefix = GetStringOption(args, "--prefix", string.Empty);
+                sourceLabel = $"{bucket}/{prefix}";
+                string region = GetStringOption(args, "--region", Environment.GetEnvironmentVariable("AWS_REGION") ?? "us-east-1");
+                string accessKey = FindOptionValue(args, "--access-key") ?? Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID") ?? string.Empty;
+                string secretKey = FindOptionValue(args, "--secret-key") ?? Environment.GetEnvironmentVariable("AWS_SECRET_ACCESS_KEY") ?? string.Empty;
+                string? sessionToken = FindOptionValue(args, "--session-token") ?? Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN");
+                if (string.IsNullOrWhiteSpace(accessKey) || string.IsNullOrWhiteSpace(secretKey))
+                {
+                    throw new ArgumentException("Missing S3 credentials (--access-key/--secret-key or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY).");
+                }
+                var store = S3Mount.OpenAsync(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken).GetAwaiter().GetResult();
+                ownedBackend = store;
+                rawBackend = store;
+                manifest = store.Manifest;
+                Console.WriteLine($"Mounted S3 '{bucket}/{prefix}' ({region}): {manifest.Files.Count} object(s), {manifest.Files.Sum(f => f.Size):N0} logical bytes.");
+                break;
+            }
+
+            case "mount-pq":
+            {
+                var (pqStore, label, root) = PqCommands.OpenPqStore(args);
+                ownedBackend = pqStore;
+                rawBackend = pqStore;
+                manifest = pqStore.Manifest;
+                syncRoot = root;
+                sourceLabel = label;
+                break;
+            }
+
+            default:
+                throw new ArgumentException($"Unsupported mount command '{mountCmd}'.");
         }
 
-        string zipUrlRaw = args[0];
-        string syncRoot = args[1];
-        if (!Uri.TryCreate(zipUrlRaw, UriKind.Absolute, out Uri? zipUri) ||
-            (zipUri.Scheme != Uri.UriSchemeHttp && zipUri.Scheme != Uri.UriSchemeHttps))
+        try
         {
-            Console.Error.WriteLine($"Expected an http(s):// URL for mount-zip, got '{zipUrlRaw}'.");
+            var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+            var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
+            int workers = GetIntOption(args, "--workers", 16);
+            bool lazyTree = HasFlag(args, "--lazy-tree");
+            bool validateData = HasFlag(args, "--validate-data");
+            bool useTui = allowTui && HasFlag(args, "--tui");
+
+            IBlobStore activeBackend = rawBackend;
+            TieredCacheBlobStore? cache = null;
+            AdaptivePrefetchBlobStore? prefetcher = null;
+
+            string? cacheDir = FindOptionValue(args, "--cache-dir");
+            if (!string.IsNullOrWhiteSpace(cacheDir))
+            {
+                double maxGb = GetDoubleOption(args, "--cache-max-gb", 0);
+                long maxBytes = maxGb > 0
+                    ? Math.Max(TieredCacheBlobStore.BlockSize, (long)(maxGb * 1024.0 * 1024.0 * 1024.0))
+                    : Math.Max(1, GetIntOption(args, "--cache-max-mb", 1024)) * 1024L * 1024L;
+                cache = new TieredCacheBlobStore(activeBackend, cacheDir, maxBytes);
+                activeBackend = cache;
+                Console.WriteLine($"Enabled persistent NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
+            }
+
+            int prefetchWindow = GetIntOption(args, "--prefetch", 0);
+            if (prefetchWindow > 0)
+            {
+                prefetcher = new AdaptivePrefetchBlobStore(activeBackend, prefetchWindow);
+                activeBackend = prefetcher;
+                Console.WriteLine($"Enabled adaptive stride prefetcher (window={prefetchWindow} x 64 KB blocks).");
+            }
+
+            double maxLocalGb = GetDoubleOption(args, "--max-local-gb", 0);
+            int maxLocalMb = GetIntOption(args, "--max-local-mb", 0);
+            long quotaBytes = maxLocalGb > 0
+                ? (long)(maxLocalGb * 1024.0 * 1024.0 * 1024.0)
+                : maxLocalMb > 0 ? maxLocalMb * 1024L * 1024L : 0;
+
+            QuotaEvictionWatcher? quota = quotaBytes > 0
+                ? new QuotaEvictionWatcher(syncRoot, quotaBytes)
+                : null;
+            if (quota is not null && !useTui)
+            {
+                Console.WriteLine($"Enabled event-driven disk-quota dehydration on CLOSE_COMPLETION (limit={quotaBytes / (1024 * 1024)} MiB).");
+            }
+
+            LiveTuiRenderer? tuiRenderer = useTui ? new LiveTuiRenderer() : null;
+            var trace = new HydrationTraceLog(
+                consoleSink: useTui ? null : Console.WriteLine,
+                eventSink: tuiRenderer is null ? null : ev => tuiRenderer.Observe(in ev));
+
+            var provider = new CfSyncProvider(
+                syncRoot,
+                activeBackend,
+                trace,
+                mode,
+                policy,
+                workers,
+                lazyTree: lazyTree,
+                validateData: validateData,
+                onFileClosed: quota is null ? null : quota.NotifyFileClosed);
+            provider.RegisterAndPopulate(manifest);
+            provider.Connect();
+
+            LiveTuiDashboard? tui = tuiRenderer is null
+                ? null
+                : new LiveTuiDashboard(tuiRenderer, trace, policy.ToString(), mode.ToString(), cache);
+
+            return new ActiveMountSession
+            {
+                SyncRoot = Path.GetFullPath(syncRoot),
+                Kind = cmd,
+                Source = sourceLabel,
+                Policy = policy,
+                Mode = mode,
+                LazyTree = lazyTree,
+                ValidateData = validateData,
+                Trace = trace,
+                Provider = provider,
+                Cache = cache,
+                Prefetcher = prefetcher,
+                Quota = quota,
+                Tui = tui,
+                OwnedBackend = ownedBackend,
+            };
+        }
+        catch
+        {
+            ownedBackend?.Dispose();
+            throw;
+        }
+    }
+
+    private static bool ValidateMountArgCount(string cmd, string[] args)
+    {
+        int min = cmd == "mount-s3" || cmd == "mount-pq" ? 3 : 2;
+        if (args.Length < min)
+        {
+            Console.Error.WriteLine($"Insufficient arguments for '{cmd}'. Run `hydrant` with no arguments for usage.");
+            return false;
+        }
+        if (cmd == "mount-zip")
+        {
+            if (!Uri.TryCreate(args[0], UriKind.Absolute, out Uri? u) || (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps))
+            {
+                Console.Error.WriteLine($"Expected an http(s):// URL for mount-zip, got '{args[0]}'.");
+                return false;
+            }
+        }
+        if (cmd == "mount-http" && !File.Exists(args[0]))
+        {
+            if (!Uri.TryCreate(args[0], UriKind.Absolute, out Uri? u) || (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps))
+            {
+                Console.Error.WriteLine($"'{args[0]}' is neither an existing JSON manifest file nor an http(s):// URL.");
+                return false;
+            }
+        }
+        if (cmd == "mount-s3")
+        {
+            string ak = FindOptionValue(args, "--access-key") ?? Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID") ?? string.Empty;
+            string sk = FindOptionValue(args, "--secret-key") ?? Environment.GetEnvironmentVariable("AWS_SECRET_ACCESS_KEY") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(ak) || string.IsNullOrWhiteSpace(sk))
+            {
+                Console.Error.WriteLine("Missing S3 credentials. Pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY.");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int RunControlClient(string[] args)
+    {
+        string action = args.Length > 0 && !args[0].StartsWith('-') ? args[0].ToLowerInvariant() : "status";
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        return SendAndPrintIpc(new ControlRequestDto { Action = action }, pipeName);
+    }
+
+    private static int RunMountsList(string[] args)
+    {
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        bool asJson = HasFlag(args, "--json");
+        try
+        {
+            string reply = ControlPlaneServer.SendRequestAsync(new ControlRequestDto { Action = "mounts" }, pipeName).GetAwaiter().GetResult();
+            if (asJson)
+            {
+                Console.WriteLine(reply);
+                return 0;
+            }
+            DaemonStatusDto? dto = JsonSerializer.Deserialize(reply, ControlPlaneJsonContext.Default.DaemonStatusDto);
+            if (dto is null)
+            {
+                Console.WriteLine(reply);
+                return 0;
+            }
+            Console.WriteLine($"Hydrant {dto.Version} daemon (uptime={dto.UptimeSeconds}s, activeMounts={dto.ActiveMountCount}):");
+            foreach (MountSummaryDto m in dto.Mounts)
+            {
+                Console.WriteLine($"  {m.SyncRoot}  [{m.Kind}]  src={m.Source}  xfer={m.TransferredBytes:N0}B  cacheHits={m.CacheHits}  evictions={m.QuotaEvictions}");
+            }
+            return 0;
+        }
+        catch (TimeoutException)
+        {
+            Console.Error.WriteLine($"No running Hydrant daemon answered on '\\\\.\\pipe\\{pipeName}'.");
             return 1;
         }
+    }
 
-        string? token = FindOptionValue(args, "--token");
-        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
-        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
-        int workers = GetIntOption(args, "--workers", 16);
+    private static int RunMountAdd(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("Usage: hydrant mount-add <mountCommand> <args...> [--pipe hydrant-ctl]");
+            return 1;
+        }
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        string[] forwarded = StripPipeOption(args);
+        return SendAndPrintIpc(new ControlRequestDto { Action = "mount-add", Args = forwarded }, pipeName);
+    }
 
-        using var store = RemoteZipBlobStore.OpenAsync(zipUri, bearerToken: token).GetAwaiter().GetResult();
-        long uncompressedTotal = store.Manifest.Files.Sum(f => f.Size);
-        Console.WriteLine(
-            $"Mounted remote ZIP Central Directory: {store.Manifest.Files.Count} file(s), " +
-            $"{uncompressedTotal:N0} logical bytes from {store.ArchiveTotalBytes:N0} B archive " +
-            $"(fetched only {store.MetadataBytesFetched:N0} B of Central Directory metadata).");
-        return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers, args);
+    private static int RunMountRemove(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("Usage: hydrant mount-remove <syncRootPath> [--unmount] [--pipe hydrant-ctl]");
+            return 1;
+        }
+        string pipeName = GetStringOption(args, "--pipe", ControlPlaneServer.DefaultPipeName);
+        bool unregister = HasFlag(args, "--unmount");
+        return SendAndPrintIpc(new ControlRequestDto { Action = "mount-remove", SyncRoot = args[0], Unregister = unregister }, pipeName);
+    }
+
+    private static int SendAndPrintIpc(ControlRequestDto req, string pipeName)
+    {
+        try
+        {
+            string reply = ControlPlaneServer.SendRequestAsync(req, pipeName).GetAwaiter().GetResult();
+            Console.WriteLine(reply);
+            if (reply.Contains("\"ok\":false", StringComparison.OrdinalIgnoreCase))
+            {
+                return 1;
+            }
+            return 0;
+        }
+        catch (TimeoutException)
+        {
+            Console.Error.WriteLine($"No running Hydrant daemon answered on '\\\\.\\pipe\\{pipeName}'.");
+            return 1;
+        }
+    }
+
+    private static string[] StripPipeOption(string[] args)
+    {
+        var list = new List<string>(args.Length);
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--pipe", StringComparison.OrdinalIgnoreCase))
+            {
+                i++;
+                continue;
+            }
+            list.Add(args[i]);
+        }
+        return list.ToArray();
     }
 
     private static int RunInspectRemote(string[] args)
@@ -317,151 +662,6 @@ internal static class Program
 
         Console.Error.WriteLine("Supported extensions: .safetensors, .parquet, .tar");
         return 1;
-    }
-
-    [SupportedOSPlatform("windows10.0.16299")]
-    private static int RunMountTar(string[] args)
-    {
-        if (args.Length < 2)
-        {
-            Console.Error.WriteLine("Usage: hydrant mount-tar <file.tar|httpsUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER]");
-            return 1;
-        }
-
-        string target = args[0];
-        string syncRoot = args[1];
-        if (!PqCommands.EnforceMountSignatureIfRequired(target, args))
-        {
-            return 2;
-        }
-        string? token = FindOptionValue(args, "--token");
-        IRangeSource source = Uri.TryCreate(target, UriKind.Absolute, out Uri? uri) &&
-                              (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-            ? HttpRangeSource.OpenAsync(uri, bearerToken: token).GetAwaiter().GetResult()
-            : new FileRangeSource(target);
-
-        using var store = RemoteTarBlobStore.OpenAsync(source, target).GetAwaiter().GetResult();
-        Console.WriteLine($"Mounted TAR: {store.Manifest.Files.Count} file(s), {store.Manifest.Files.Sum(f => f.Size):N0} logical bytes.");
-        return ServeSyncRootPublic(syncRoot, store, store.Manifest, args);
-    }
-
-    [SupportedOSPlatform("windows10.0.16299")]
-    private static int RunMountS3(string[] args)
-    {
-        if (args.Length < 3)
-        {
-            Console.Error.WriteLine("Usage: hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [--session-token T]");
-            return 1;
-        }
-
-        var endpoint = new Uri(args[0], UriKind.Absolute);
-        string bucket = args[1];
-        string syncRoot = args[2];
-        string prefix = GetStringOption(args, "--prefix", string.Empty);
-        string region = GetStringOption(args, "--region", Environment.GetEnvironmentVariable("AWS_REGION") ?? "us-east-1");
-        string accessKey = FindOptionValue(args, "--access-key") ?? Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID") ?? string.Empty;
-        string secretKey = FindOptionValue(args, "--secret-key") ?? Environment.GetEnvironmentVariable("AWS_SECRET_ACCESS_KEY") ?? string.Empty;
-        string? sessionToken = FindOptionValue(args, "--session-token") ?? Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN");
-
-        if (string.IsNullOrWhiteSpace(accessKey) || string.IsNullOrWhiteSpace(secretKey))
-        {
-            Console.Error.WriteLine("Missing S3 credentials. Pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY.");
-            return 1;
-        }
-
-        using var store = S3Mount.OpenAsync(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken).GetAwaiter().GetResult();
-        Console.WriteLine($"Mounted S3 '{bucket}/{prefix}' ({region}): {store.Manifest.Files.Count} object(s), {store.Manifest.Files.Sum(f => f.Size):N0} logical bytes.");
-        return ServeSyncRootPublic(syncRoot, store, store.Manifest, args);
-    }
-
-    [SupportedOSPlatform("windows10.0.16299")]
-    internal static int ServeSyncRootPublic(string syncRoot, IBlobStore backend, StoreManifest manifest, string[] args)
-        => ServeSyncRoot(
-            syncRoot,
-            backend,
-            manifest,
-            ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range")),
-            ParsePolicy(GetStringOption(args, "--policy", "partial")),
-            GetIntOption(args, "--workers", 16),
-            args);
-
-    [SupportedOSPlatform("windows10.0.16299")]
-    private static int ServeSyncRoot(
-        string syncRoot,
-        IBlobStore backend,
-        StoreManifest manifest,
-        HydrateMode mode,
-        CF_HYDRATION_POLICY_PRIMARY policy,
-        int workers,
-        string[] args)
-    {
-        IBlobStore activeBackend = backend;
-        TieredCacheBlobStore? cache = null;
-        AdaptivePrefetchBlobStore? prefetcher = null;
-
-        string? cacheDir = FindOptionValue(args, "--cache-dir");
-        if (!string.IsNullOrWhiteSpace(cacheDir))
-        {
-            double maxGb = GetDoubleOption(args, "--cache-max-gb", 0);
-            long maxBytes = maxGb > 0
-                ? Math.Max(TieredCacheBlobStore.BlockSize, (long)(maxGb * 1024.0 * 1024.0 * 1024.0))
-                : Math.Max(1, GetIntOption(args, "--cache-max-mb", 1024)) * 1024L * 1024L;
-            cache = new TieredCacheBlobStore(activeBackend, cacheDir, maxBytes);
-            activeBackend = cache;
-            Console.WriteLine($"Enabled persistent NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
-        }
-
-        int prefetchWindow = GetIntOption(args, "--prefetch", 0);
-        if (prefetchWindow > 0)
-        {
-            prefetcher = new AdaptivePrefetchBlobStore(activeBackend, prefetchWindow);
-            activeBackend = prefetcher;
-            Console.WriteLine($"Enabled adaptive stride prefetcher (window={prefetchWindow} x 64 KB blocks).");
-        }
-
-        bool lazyTree = HasFlag(args, "--lazy-tree");
-        bool validateData = HasFlag(args, "--validate-data");
-        bool useTui = HasFlag(args, "--tui");
-        LiveTuiRenderer? tuiRenderer = useTui ? new LiveTuiRenderer() : null;
-        var trace = new HydrationTraceLog(
-            consoleSink: useTui ? null : Console.WriteLine,
-            eventSink: tuiRenderer is null ? null : ev => tuiRenderer.Observe(in ev));
-
-        using var provider = new CfSyncProvider(
-            syncRoot,
-            activeBackend,
-            trace,
-            mode,
-            policy,
-            workers,
-            lazyTree: lazyTree,
-            validateData: validateData);
-        provider.RegisterAndPopulate(manifest);
-        provider.Connect();
-
-        using var tui = tuiRenderer is null
-            ? null
-            : new LiveTuiDashboard(tuiRenderer, trace, policy.ToString(), mode.ToString(), cache);
-
-        using var exitEvent = new ManualResetEventSlim(false);
-        Console.CancelKeyPress += (_, e) =>
-        {
-            e.Cancel = true;
-            exitEvent.Set();
-        };
-
-        if (!useTui)
-        {
-            Console.WriteLine("Hydrant connected. Press Ctrl+C to disconnect cleanly.");
-        }
-        exitEvent.Wait();
-        tui?.Dispose();
-        prefetcher?.Dispose();
-        string cachePart = cache is null ? string.Empty : $" cacheHits={cache.Hits} cacheMisses={cache.Misses} evictions={cache.Evictions}";
-        string lazyPart = lazyTree ? $" lazyDirs={provider.LazyDirectoriesPopulated} lazyPlaceholders={provider.LazyPlaceholdersTransferred}" : string.Empty;
-        string valPart = validateData ? $" validatedChunks={provider.Verifier.VerifiedChunks} valFailures={provider.Verifier.FailedValidations}" : string.Empty;
-        Console.WriteLine($"Disconnecting. requested={trace.TotalRequestedBytes}B transferred={trace.TotalTransferredBytes}B skipped={trace.TotalCancelledBytesSkipped}B failures={trace.TotalFailures}{cachePart}{lazyPart}{valPart}");
-        return 0;
     }
 
     private static CF_HYDRATION_POLICY_PRIMARY ParsePolicy(string policyStr) => policyStr.ToLowerInvariant() switch

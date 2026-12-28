@@ -48,4 +48,47 @@ public static unsafe partial class Advapi32Native
 
     [LibraryImport("advapi32.dll")]
     public static partial int RegCloseKey(nint hKey);
+
+    public const uint SERVICE_WIN32_OWN_PROCESS = 0x00000010;
+    public const uint SERVICE_STOPPED = 0x00000001;
+    public const uint SERVICE_START_PENDING = 0x00000002;
+    public const uint SERVICE_STOP_PENDING = 0x00000003;
+    public const uint SERVICE_RUNNING = 0x00000004;
+    public const uint SERVICE_ACCEPT_STOP = 0x00000001;
+    public const uint SERVICE_ACCEPT_SHUTDOWN = 0x00000004;
+    public const uint SERVICE_CONTROL_STOP = 0x00000001;
+    public const uint SERVICE_CONTROL_SHUTDOWN = 0x00000005;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_TABLE_ENTRYW
+    {
+        public char* ServiceName;
+        public delegate* unmanaged[Stdcall]<uint, char**, void> ServiceProc;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_STATUS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+    }
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool StartServiceCtrlDispatcherW(SERVICE_TABLE_ENTRYW* lpServiceStartTable);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial nint RegisterServiceCtrlHandlerExW(
+        string lpServiceName,
+        delegate* unmanaged[Stdcall]<uint, uint, void*, void*, uint> lpHandlerProc,
+        void* lpContext);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetServiceStatus(nint hServiceStatus, SERVICE_STATUS* lpServiceStatus);
 }
