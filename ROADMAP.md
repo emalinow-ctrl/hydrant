@@ -30,9 +30,9 @@ These are plans, not promises. Order and scope will change as people use Hydrant
 
 ## Up next: Speed
 
-*Goal: Hydrant reads remote files considerably faster than `rclone mount` or any other tool in [BENCHMARKS.md](BENCHMARKS.md), on the same machine and the same workload.*
+*Goal: Hydrant reads remote files considerably faster than `rclone mount` or any other tool in [BENCHMARKS.md](BENCHMARKS.md), on the same machine and the same workload, and stays a .NET 11 project while doing it.*
 
-Today it isn't. The first measured run (GitHub's Windows Server runner, December 28, 2026) shows Hydrant making the file available sooner than rclone, then reading it far more slowly. Each 64 KB read costs Hydrant about 15 to 45 ms, against 2 to 6 ms for rclone, and that gap matters more than anything else on this roadmap.
+Today it isn't. The first measured run (GitHub's Windows Server runner, December 28, 2026) shows Hydrant making the file available sooner than rclone, then reading it far more slowly: about 42 ms per random 64 KB read against rclone's 1.9 ms. That gap matters more than anything else on this roadmap, so this section comes before Phase 1.
 
 | Measure | rclone's best (measured) | Hydrant now (measured) | Goal |
 |---|---:|---:|---:|
@@ -43,22 +43,23 @@ Today it isn't. The first measured run (GitHub's Windows Server runner, December
 | Sequential | 930.6 MB/s | 5.7 MB/s | 1,900 MB/s or more |
 | Disk used after the run | 259 MB | 267 MB | no more than the bytes read |
 
-The goals are about twice rclone's best number for each measure. They're targets, not results. A goal counts as met only when the [Benchmark workflow](.github/workflows/bench.yml) and a Windows 11 run both show it, and BENCHMARKS.md is updated with those runs.
+The goals are about twice rclone's best number for each measure. They're targets, not results. A goal counts as met only when the [Benchmark workflow](.github/workflows/bench.yml) and a Windows 11 run both show it.
 
-| Piece | Size | Moves | How the benchmark shows it |
-|---|---|---|---|
-| Find where the time per read goes: timestamp each step from the kernel callback to the queue, the HTTP request, the first byte back, the transfer to Windows and the acknowledgement, and print the breakdown with `--trace-timing` | M | First 64 KB, every read measure | The breakdown names the slow step. Fixing it should take First 64 KB from 12.5 ms toward 2 ms. **Needs Windows** |
-| Fix warm reads: once a range is on disk, reading it again shouldn't reach Hydrant at all. Check that hydrated ranges are marked in sync and aren't fetched twice | M | Random warm | Warm reads approach local disk speed and beat rclone's 89.5 MB/s. **Needs Windows** |
-| Let one file have several transfers in flight. Today each file has a single worker that moves one chunk at a time, which fixed an ordering bug but serialises everything. Keep the ordering guarantee and the torture tests while allowing parallel chunks | L | Random cold, sequential | Random cold climbs past rclone's 33.6 MB/s. The 64-reader torture run still ends with 0 mismatched files |
-| Adaptive chunk size: keep 64 KB for random reads, grow to 1 to 8 MB when a program reads in order | M | Sequential | Sequential moves from 5.7 MB/s toward rclone's 930 MB/s and past it |
-| Read-ahead on by default for sequential readers, using the existing adaptive prefetcher (today it's opt-in with `--prefetch`) | S | Sequential, First 64 KB after a seek | Sequential improves with no extra flags. Random reads don't get slower. **Good first issue** |
-| Split large chunks into parallel HTTP range requests | M | Sequential on slow links | Sequential holds up in the high-latency benchmark mode below |
-| Connection reuse and HTTP/2: tune the HTTP handler so every range request reuses a warm connection, with HTTP/2 multiplexing where the server supports it | S | First 64 KB, random cold | Per-read time drops, most visibly with the latency mode on. **Good first issue** |
-| Local block cache on by default, so a remount or a dehydrate doesn't fetch the same bytes again | S | A new "warm after remount" step | The new step runs at local disk speed. Disk use stays within the `--max-local-gb` limit |
-| Zero-copy transfers: read HTTP bodies straight into pooled, pinned buffers that go to Windows without extra copies | M | Sequential, CPU per MB | Higher sequential speed and lower CPU time per MB in the benchmark output |
-| Lower callback overhead: measure a 64 KB transfer from an in-memory store, with no network, and cut it down | M | Every read measure | A new microbenchmark shows the cost of the Windows round trip alone, under 0.5 ms per 64 KB |
-| Add a high-latency mode to the benchmark (for example 20 ms added by a small local proxy) and a multi-reader mode | S | Realism | Results that look like a real network, not just localhost. **Good first issue** |
-| Fail CI when a pull request makes the benchmark more than 20% slower than main | S | Keeping the gains | Speed regressions show up in review, like failing tests. **Good first issue** |
+**Every layer is in scope, and it all stays in .NET 11.** Settings alone won't close a 22x gap. The plan goes through each hop of a read, from the `cldflt.sys` callback to the HTTP socket and back, and rewrites whatever costs time using .NET's low-level tools: `unsafe` code, `Span<T>`, pinned and aligned buffers, hardware intrinsics, and P/Invoke to Windows APIs such as the Cloud Filter API, WinHTTP and Registered I/O. There's no C, C++ or Rust fallback. Where a profile shows that .NET itself is the bottleneck, the fix goes into .NET: a pull request to dotnet/runtime with the benchmark that proves it, plus a stopgap in this repository until the fix ships.
+
+[docs/performance-plan.md](docs/performance-plan.md) has the full plan: the path of one read through the code, a latency budget for each step, the work in order of expected impact, the runtime components that might need fixing upstream, and the evidence each one needs.
+
+| Step | Size | What it changes | Target | Proved by |
+|---|---|---|---|---|
+| 0. Measure every hop: per-step timing with `--trace-timing`, `EventSource` events, and a Windows Performance Recorder profile | M | Nothing yet. It decides the order of the rest | A measured latency budget in BENCHMARKS.md | The per-step breakdown in every benchmark run. **Needs Windows** |
+| 1. Take work off the hot path: console tracing, the unbounded event history, per-chunk allocations, the extra queue hop | M | Hydrant's own C# | First 64 KB under 4 ms, random cold 34 MB/s, zero allocations per read | First 64 KB and random cold columns, allocation counters |
+| 2. Keep the pipe full: several chunks in flight per file with in-order transfers, adaptive chunks up to 4 MB, read-ahead on by default, parallel range requests | L | The coordinator | Sequential 930 MB/s then 1,900 MB/s, random cold 70 MB/s | Sequential and random cold columns. The torture run still ends with 0 mismatched files |
+| 3. Make warm reads free: find why warm reads reach Hydrant, fix range acknowledgement, block cache on by default | M | How Hydrant marks data with Windows | Random warm 180 MB/s, warm after remount at disk speed | Random warm column and a new remount step. **Needs Windows** |
+| 4. Go lower inside .NET 11: tuned `SocketsHttpHandler`, a raw-socket HTTP/1.1 range client, WinHTTP and Registered I/O through P/Invoke, aligned pinned buffers with no copies, dedicated threads, static PGO and intrinsics in NativeAOT | L | HTTP, sockets, memory, threads, code generation | First 64 KB under 2 ms, ahead of rclone with latency added | Each experiment runs behind a flag and replaces the default only if the benchmark shows a win |
+| 5. Choose the Windows options by measurement: hydration policy, proactive hydration, ProjFS for small-file trees | M | How Hydrant uses `cldflt.sys` | The fastest measured option becomes the default | The benchmark runs each option. Trade-offs written up in the Field Guide |
+| Fix .NET where .NET is the limit: `SocketsHttpHandler`, sockets and I/O completion, the thread pool, NativeAOT code generation, interop | Varies | dotnet/runtime | Each fix shows up as a measured win in Hydrant's benchmark | ETW traces and BenchmarkDotNet repros attached to each upstream PR, to be tracked in `docs/perf/upstream.md` |
+| Grow the benchmark: high-latency mode, multi-reader mode, warm after remount, CPU and allocations per MB | S | Realism | Results that look like a real network | **Good first issue** |
+| Regression gate: CI fails a pull request that makes any Hydrant number more than 20% worse than main | S | Keeping the gains | | **Good first issue** |
 
 ---
 
