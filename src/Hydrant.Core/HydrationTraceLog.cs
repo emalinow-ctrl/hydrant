@@ -45,6 +45,8 @@ public sealed class HydrationTraceLog
         {
             _consoleSink(FormatEvent(ev));
         }
+
+        HydrantEventSource.Log.Record(in ev);
     }
 
     public static string FormatEvent(HydrationEvent ev)

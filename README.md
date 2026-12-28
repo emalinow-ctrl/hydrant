@@ -3,6 +3,7 @@
 **NativeAOT `.NET 11` Windows Cloud Files API (`cfapi.h` / `cldapi.dll`) placeholder provider that hydrates exact byte ranges on demand under concurrent reads and racing sub-range cancels.**
 
 [![CI](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml/badge.svg)](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <!-- demo GIF: record with docs/demo-script.md, then replace this line with ![Hydrant demo](docs/demo.gif) -->
 
@@ -71,14 +72,40 @@ Most Cloud Files demos hydrate the entire file on first read, ignore the `cldflt
 
 ## What's Verified in CI vs. Locally on Windows 11
 
-- **CI (`ubuntu-latest` & `windows-latest`, on every push):**
-  - Cross-platform unit tests, 1,000-case `RangeMath` property checks, `IntervalSet` tests, sub-range `CANCEL_FETCH_DATA` & 64-reader mock torture tests.
-  - The 64-reader stress suite five times per OS, including injected disk and network errors, with a SHA-256 verify pass.
-  - A live `hydrant torture` run against `cldflt.sys` on `windows-latest`. It runs on every push but doesn't block yet: it currently reports a SHA-256 mismatch and timeouts (see the release notes).
+- **CI (`ubuntu-latest` & `windows-latest`, blocking on every push):**
+  - Cross-platform unit tests, 1,000-case `RangeMath` property checks, `IntervalSet` tests, worker fault tolerance, `TransferKey` reuse, unkeyed multi-reader cancel tests, and `EventSource` counter/event tests.
+  - **64-reader mock stress suite x5** on both Linux and Windows, including injected disk and network errors and SHA-256 verification.
+  - **Live `cldflt.sys` verification on `windows-latest`:**
+    - `dehydrate-between-rounds`: 64 concurrent overlapped readers, 35% `CancelIoEx`, 3 rounds with dehydration between rounds, and SHA-256 + `IN_SYNC` verification (`--policy full --hydrate-mode range`).
+    - `partial-range-exact`: verifies reading 64 KB at 4 MiB of an 8 MiB placeholder under `--policy partial --hydrate-mode range` hydrates strictly `65,536` bytes on disk and dehydrates cleanly back to `0` bytes.
   - Real Windows SDK `<cfapi.h>` C++ vs. NativeAOT `hydrant.exe --dump-abi` byte-for-byte struct/offset/`CF_SIZE_OF_OP_PARAM` proof.
-  - NativeAOT single-file publish for `win-x64` and `win-arm64` (0 warnings).
-- **Local Windows 11 NTFS (required for live minifilter & Explorer UI):**
-  - `cldflt.sys` live mount, Explorer cloud status icons, right-click "Free up space", 2 GB media scrubbing, and live 64-reader `hydrant torture` using `FILE_FLAG_OVERLAPPED` + `CancelIoEx`.
+  - NativeAOT single-file publish for `win-x64` and `win-arm64` (0 warnings, `TreatWarningsAsErrors=true`).
+- **Local Windows 11 NTFS:**
+  - Explorer cloud status icons (sparse MSIX or registry spike), right-click "Free up space", 2 GB media scrubbing, and live `dotnet-counters` / PerfView sessions.
+
+---
+
+## Observability (`dotnet-counters` & PerfView)
+
+Hydrant emits NativeAOT-safe ETW / EventPipe events and live counters from `HydrantEventSource` (`Hydrant-Provider`):
+
+```powershell
+# Monitor live hydration counters while `hydrant mount` is running
+dotnet-counters monitor --process-id <hydrant-pid> --counters Hydrant-Provider
+
+# Capture a trace for PerfView / Visual Studio / Speedscope
+dotnet-trace collect --process-id <hydrant-pid> --providers Hydrant-Provider
+```
+
+Exposed counters: `transfer-latency-ms`, `bytes-requested`, `bytes-transferred`, `bytes-cancelled-skipped`, `transfer-failures`, `total-bytes-requested`, `total-bytes-transferred`, `total-fetches`, `total-cancels`.
+
+---
+
+## Engineering Write-Up & Release Notes
+
+- **Engineering post:** [Debugging Hydrant: Silent Worker Death, Stale Kernel Pointers, and Real `cldflt.sys` Quirks](docs/posts/worker-crash-and-cldflt-lessons.md)
+- **Release notes:** [v0.1.0](docs/release-notes/v0.1.0.md)
+- **License:** [MIT](LICENSE)
 
 ---
 

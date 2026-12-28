@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-nativeaot:
+    name: Build NativeAOT (${{ matrix.rid }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [ win-x64, win-arm64 ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Run Unit & Stress Tests
+        if: matrix.rid == 'win-x64'
+        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --blame-hang-timeout 2m
+
+      - name: Publish NativeAOT (${{ matrix.rid }})
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r ${{ matrix.rid }} -o artifacts/${{ matrix.rid }}
+
+      - name: Optional Authenticode Sign
+        if: env.SIGNING_CERT_PFX_BASE64 != ''
+        shell: pwsh
+        env:
+          SIGNING_CERT_PFX_BASE64: ${{ secrets.SIGNING_CERT_PFX_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_CERT_PFX_BASE64))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:SIGNING_CERT_PASSWORD "artifacts/${{ matrix.rid }}/hydrant.exe"
+          Remove-Item -Force $pfx
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed" }
+
+      - name: Package Release Asset
+        shell: pwsh
+        run: |
+          $tag = if ('${{ inputs.tag }}' -ne '') { '${{ inputs.tag }}' } else { $env:GITHUB_REF_NAME }
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item "artifacts/${{ matrix.rid }}/hydrant.exe" "release-assets/hydrant-${tag}-${{ matrix.rid }}.exe"
+          Compress-Archive -Path "artifacts/${{ matrix.rid }}/hydrant.exe", "LICENSE", "README.md" -DestinationPath "release-assets/hydrant-${tag}-${{ matrix.rid }}.zip" -Force
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/hydrant-*
+
+      - name: Upload Release Assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.rid }}
+          path: release-assets/
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-nativeaot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          sha256sum hydrant-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            gh release create "$TAG" dist/* --title "Hydrant ${TAG}" --notes-file "$NOTES_FILE" --verify-tag
+          else
+            gh release create "$TAG" dist/* --title "Hydrant ${TAG}" --generate-notes --verify-tag
+          fi
