@@ -27,6 +27,16 @@ To also test-sign `hydrantflt.sys` with a local self-signed certificate:
 .\drivers\hydrantflt\build.ps1 -TestSign
 ```
 
+## Live Verification (Windows 11 `10.0.26200`)
+
+With `hydrantflt.sys` attached at altitude `370050` above `CldFlt` (`180451`) on persistent `--policy partial` (no `--streaming`):
+
+```text
+Repro327 (persistent partial, sync odd offset 42905): PASS
+Repro379 (persistent partial, async odd offset 3901): PASS
+Stress200 (200 random odd sync+async reads, 250,007 B persistent partial): PASS (200/200 byte-exact)
+```
+
 ## Testing Safely (VM or Test-Signing Machine)
 
 1. Enable Test Signing (elevated PowerShell, then reboot):
