@@ -35,6 +35,14 @@ internal static class Program
             return RunInitStore(args[1..]);
         }
 
+        switch (cmd)
+        {
+            case "keygen-pq": return PqCommands.KeygenPq(args[1..]);
+            case "pack-pq": return PqCommands.PackPq(args[1..]);
+            case "sign": return PqCommands.Sign(args[1..]);
+            case "verify": return PqCommands.Verify(args[1..]);
+        }
+
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299))
         {
             Console.Error.WriteLine($"Command '{cmd}' requires Windows 10 1709 / Windows 11 with cldflt.sys.");
@@ -47,6 +55,7 @@ internal static class Program
             "mount-http" => RunMountHttp(args[1..]),
             "mount-hf" => RunMountHuggingFace(args[1..]),
             "mount-zip" => RunMountZip(args[1..]),
+            "mount-pq" => PqCommands.MountPq(args[1..]),
             "unmount" => RunUnmount(args[1..]),
             "torture" => RunTorture(args[1..]),
             "status" => RunStatus(args[1..]),
@@ -77,6 +86,10 @@ internal static class Program
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--policy partial|progressive|full] [--workers N]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
         Console.WriteLine("  hydrant unmount <syncRootPath>");
+        Console.WriteLine("  hydrant keygen-pq <outPrefix>");
+        Console.WriteLine("  hydrant pack-pq <inputFile> <out.hpq> <recipient.pqpub> [--chunk-kb 64]");
+        Console.WriteLine("  hydrant mount-pq <file.hpq|https-url> <syncRootPath> <recipient.pqkey> [--policy ...] [--token BEARER]");
+        Console.WriteLine("  hydrant sign <file> <signer.sigkey>   |   hydrant verify <file> <signer.sigpub> [--sig file.sig]");
         Console.WriteLine("  hydrant status <path>");
         Console.WriteLine("  hydrant dehydrate <path>");
         Console.WriteLine("  hydrant pin <path> [--recurse]");
@@ -240,6 +253,16 @@ internal static class Program
             $"(fetched only {store.MetadataBytesFetched:N0} B of Central Directory metadata).");
         return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers);
     }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    internal static int ServeSyncRootPublic(string syncRoot, IBlobStore backend, StoreManifest manifest, string[] args)
+        => ServeSyncRoot(
+            syncRoot,
+            backend,
+            manifest,
+            ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range")),
+            ParsePolicy(GetStringOption(args, "--policy", "partial")),
+            GetIntOption(args, "--workers", 16));
 
     [SupportedOSPlatform("windows10.0.16299")]
     private static int ServeSyncRoot(
