@@ -48,6 +48,10 @@
 #define HYDRANT_CLOUD_ATTR_MASK \
     (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE)
 
+#ifndef STATUS_CLOUD_FILE_NOT_SUPPORTED
+#define STATUS_CLOUD_FILE_NOT_SUPPORTED      ((NTSTATUS)0xC000CF0BL)
+#endif
+
 typedef struct _HYDRANT_STREAM_CONTEXT {
     BOOLEAN IsCloudPlaceholder;
 } HYDRANT_STREAM_CONTEXT, *PHYDRANT_STREAM_CONTEXT;
@@ -228,6 +232,77 @@ static BOOLEAN HydrantIsCloudStream(_In_ PCFLT_RELATED_OBJECTS FltObjects)
     return isCloud;
 }
 
+static NTSTATUS HydrantReadViaSyncHandle(
+    _In_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ PLARGE_INTEGER ReadOffset,
+    _In_ ULONG AlignedLen,
+    _Out_writes_bytes_(AlignedLen) PVOID BounceBuf,
+    _Out_ PULONG BytesRead)
+{
+    NTSTATUS status;
+    PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE syncHandle = NULL;
+    PFILE_OBJECT syncFileObj = NULL;
+
+    *BytesRead = 0;
+
+    status = FltGetFileNameInformation(
+        Data,
+        FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT,
+        &nameInfo);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    InitializeObjectAttributes(
+        &oa,
+        &nameInfo->Name,
+        OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+        NULL,
+        NULL);
+
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    status = FltCreateFileEx(
+        gFilterHandle,
+        FltObjects->Instance,
+        &syncHandle,
+        &syncFileObj,
+        FILE_READ_DATA | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        NULL,
+        0,
+        IO_IGNORE_SHARE_ACCESS_CHECK);
+
+    FltReleaseFileNameInformation(nameInfo);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = FltReadFile(
+        FltObjects->Instance,
+        syncFileObj,
+        ReadOffset,
+        AlignedLen,
+        BounceBuf,
+        FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET,
+        BytesRead,
+        NULL,
+        NULL);
+
+    ObDereferenceObject(syncFileObj);
+    FltClose(syncHandle);
+    return status;
+}
+
 static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
@@ -359,6 +434,23 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
         &bytesRead,
         NULL,
         NULL);
+
+    /*
+     * cldflt.sys can reject hydration on FILE_FLAG_OVERLAPPED (!FO_SYNCHRONOUS_IO)
+     * handles with STATUS_CLOUD_FILE_NOT_SUPPORTED (Win32 379). Retry cleanly via
+     * an internal synchronous kernel handle strictly below our instance.
+     */
+    if (!NT_SUCCESS(status) &&
+        status != STATUS_END_OF_FILE &&
+        !FlagOn(FltObjects->FileObject->Flags, FO_SYNCHRONOUS_IO)) {
+        status = HydrantReadViaSyncHandle(
+            Data,
+            FltObjects,
+            &readOffset,
+            alignedLen,
+            bounceBuf,
+            &bytesRead);
+    }
 
     if (NT_SUCCESS(status)) {
         if (bytesRead > headPad) {
