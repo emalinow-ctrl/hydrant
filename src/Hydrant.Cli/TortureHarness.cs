@@ -86,8 +86,12 @@ internal static class TortureHarness
                         if (outcome.Aborted) Interlocked.Increment(ref totalAborted);
                         if (outcome.UnexpectedError)
                         {
-                            Interlocked.Increment(ref totalIoErrors);
+                            long errNum = Interlocked.Increment(ref totalIoErrors);
                             errorCounts.AddOrUpdate($"{outcome.ErrorWhere} Win32 error {outcome.ErrorCode}", 1, (_, n) => n + 1);
+                            if (errNum <= 10)
+                            {
+                                Console.Error.WriteLine($"  ERR#{errNum}: {entry.RelativePath} size={entry.Size} off={offset} len={len} cancel={shouldCancel} where={outcome.ErrorWhere} code={outcome.ErrorCode}");
+                            }
                         }
                     }
                 });

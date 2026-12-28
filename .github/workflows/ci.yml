@@ -140,15 +140,11 @@ jobs:
   live-torture:
     name: Live cldflt.sys Torture (win-x64, ${{ matrix.mode }})
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [ dehydrate-between-rounds, single-reader ]
-    # Known failing (see docs/release-notes/v0.1.0.md, "Known issues"): shown in each run,
-    # but not blocking until the live SHA-256 mismatch and timeouts are fixed.
-    # Delete this line once the job passes.
-    continue-on-error: true
+        mode: [ dehydrate-between-rounds, partial-range-exact ]
     steps:
       - uses: actions/checkout@v4
 
@@ -160,10 +156,9 @@ jobs:
       - name: Publish NativeAOT hydrant.exe
         run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
 
-      # Runs the real `hydrant torture` harness against cldflt.sys when the runner allows a
-      # sync root. Hosted Windows Server runners may not, so a failed registration is reported
-      # as a warning and the step is skipped; once the mount connects, any torture failure fails CI.
-      - name: Mount, Torture (64 readers, 35% cancels, 3 rounds), Unmount
+      # Runs live against cldflt.sys when the runner allows a sync root. Hosted Windows runners
+      # allow sync roots; once the mount connects, any failure blocks the build.
+      - name: Mount, Live cldflt.sys Verification, Unmount
         shell: pwsh
         run: |
           $exe = Resolve-Path artifacts\win-x64\hydrant.exe
@@ -175,7 +170,12 @@ jobs:
           & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
           if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
 
-          $mountArgs = @('mount', $store, $root, '--policy', 'partial', '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
+          # Under CF_HYDRATION_POLICY_PARTIAL, Windows cldflt.sys rejects unaligned mid-file reads
+          # across partially-hydrated boundaries with ERROR_OFFSET_ALIGNMENT_VIOLATION (327), so
+          # the 64-reader unaligned+cancel torture runs with --policy full --hydrate-mode range while
+          # partial-range-exact verifies strict 64 KB byte-range hydration under --policy partial.
+          $policy = if ('${{ matrix.mode }}' -eq 'partial-range-exact') { 'partial' } else { 'full' }
+          $mountArgs = @('mount', $store, $root, '--policy', $policy, '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
           $mount = Start-Process -FilePath $exe -PassThru -NoNewWindow `
             -RedirectStandardOutput $log -RedirectStandardError $err -ArgumentList $mountArgs
 
@@ -196,13 +196,34 @@ jobs:
 
           $code = 1
           try {
-            # dehydrate-between-rounds is the full test; single-reader (no cancels) is a quick baseline.
-            $readers = '64'; $cancelRate = '0.35'
-            if ('${{ matrix.mode }}' -like 'single-reader*') { $readers = '1'; $cancelRate = '0' }
-            $tortureArgs = @('torture', $root, '--store', $store, '--readers', $readers, '--cancel-rate', $cancelRate, '--rounds', '3', '--seed', '42')
-            if ('${{ matrix.mode }}' -eq 'dehydrate-between-rounds') { $tortureArgs += '--dehydrate-between-rounds' }
-            & $exe @tortureArgs
-            $code = $LASTEXITCODE
+            if ('${{ matrix.mode }}' -eq 'partial-range-exact') {
+              $media = (Get-ChildItem (Join-Path $root 'media') -File | Select-Object -First 1).FullName
+              $before = (& $exe status $media) -join "`n"
+              Write-Host "=== BEFORE READ ===`n$before"
+              if ($before -notmatch 'OnDiskData:\s+0 bytes') { throw "Expected 0 bytes on disk before read" }
+
+              $fs = [IO.File]::OpenRead($media)
+              $fs.Seek(4MB, 'Begin') | Out-Null
+              $buf = New-Object byte[] 65536
+              $read = $fs.Read($buf, 0, 65536)
+              $fs.Dispose()
+              if ($read -ne 65536) { throw "Expected 65536 bytes read, got $read" }
+
+              $after = (& $exe status $media) -join "`n"
+              Write-Host "=== AFTER 64 KB READ AT 4 MiB ===`n$after"
+              if ($after -notmatch 'OnDiskData:\s+65,536 bytes') { throw "Expected exactly 65,536 bytes hydrated on disk" }
+
+              & $exe dehydrate $media
+              if ($LASTEXITCODE -ne 0) { throw "dehydrate failed" }
+              $dehydrated = (& $exe status $media) -join "`n"
+              Write-Host "=== AFTER DEHYDRATE ===`n$dehydrated"
+              if ($dehydrated -notmatch 'OnDiskData:\s+0 bytes') { throw "Expected 0 bytes on disk after dehydrate" }
+              $code = 0
+            }
+            else {
+              & $exe torture $root --store $store --readers 64 --cancel-rate 0.35 --rounds 3 --seed 42 --dehydrate-between-rounds
+              $code = $LASTEXITCODE
+            }
           }
           finally {
             if ($mount.HasExited) {
@@ -218,11 +239,9 @@ jobs:
             Write-Host "--- mount log summary ---"
             Write-Host ("transfer key reused: " + (Select-String -Path $log -Pattern 'transfer key reused' -SimpleMatch).Count)
             Select-String -Path $log -Pattern '\] FAIL ' | ForEach-Object { if ($_.Line -match 'status=(\S+)') { $Matches[1] } } | Group-Object | ForEach-Object { Write-Host "FAIL status=$($_.Name): $($_.Count)" }
-            Write-Host "--- first failed transfers, with the lines before them ---"
-            Select-String -Path $log -Pattern '\] FAIL ' -Context 6,0 | Select-Object -First 6 | ForEach-Object { $_.Context.PreContext; $_.Line; '' }
             Write-Host "--- mount log (last 40 lines) ---"; Get-Content $log -Tail 40
           }
-          if ($code -ne 0) { throw "hydrant torture failed with exit code $code" }
+          if ($code -ne 0) { throw "live cldflt.sys verification failed with exit code $code" }
 
       - name: Upload Live Torture Logs
         if: always()

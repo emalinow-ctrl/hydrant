@@ -172,6 +172,48 @@ public sealed class CoalescedRequestTests
         var failure = Assert.Single(exec.Failures);
         Assert.Equal(11, failure.RequestKey);
     }
+
+    [Fact]
+    public async Task UnkeyedCancelFromOneReaderKeepsBytesAnotherUnkeyedReaderStillNeeds()
+    {
+        var (data, sha) = Blob(65_536);
+        var store = new GatedStore(data);
+        var exec = new KernelLikeExecutor([], data.Length);
+        await using var coordinator = new HydrationCoordinator(store, exec, new HydrationTraceLog(), maxConcurrency: 2, maxChunkSize: 65_536);
+
+        // Real cldflt.sys sends RequestKey == 0 for both FETCH_DATA and CANCEL_FETCH_DATA.
+        var reader1 = new TransferContext(1, 20, RequestKey: 0, 0, data.Length, "shared.bin", sha, 1, 1);
+        var reader2 = new TransferContext(1, 20, RequestKey: 0, 0, data.Length, "shared.bin", sha, 2, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader1, 0, data.Length, 0, data.Length));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.EnqueueFetch(new HydrationRequest(reader2, 0, data.Length, 0, data.Length));
+
+        // Reader 1 cancels; reader 2 still needs every byte.
+        coordinator.Cancel(new CancelRequest(20, 0, data.Length, IsAborted: true, RequestKey: 0, Sha256Hex: sha));
+        store.Release.SetResult();
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.All(exec.Present, Assert.True);
+        Assert.Equal(data, exec.Disk);
+    }
+
+    [Fact]
+    public async Task UnkeyedCancelFromOnlyReaderStillAbortsInFlightRead()
+    {
+        var (data, sha) = Blob(65_536);
+        var store = new GatedStore(data);
+        var exec = new KernelLikeExecutor([], data.Length);
+        await using var coordinator = new HydrationCoordinator(store, exec, new HydrationTraceLog(), maxConcurrency: 2, maxChunkSize: 65_536);
+
+        var reader = new TransferContext(1, 21, RequestKey: 0, 0, data.Length, "solo.bin", sha, 1, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader, 0, data.Length, 0, data.Length));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        coordinator.Cancel(new CancelRequest(21, 0, data.Length, IsAborted: true, RequestKey: 0, Sha256Hex: sha));
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.DoesNotContain(exec.Present, b => b);
+    }
 }
 
 public sealed class PerFileOrderTests

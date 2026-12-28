@@ -158,7 +158,14 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             }
 
             state.LatestContext = ctx;
-            state.LiveRequests[ctx.RequestKey] = new LiveRequest(ctx, aligned);
+            if (ctx.RequestKey != 0)
+            {
+                state.LiveRequests[ctx.RequestKey] = new LiveRequest(ctx, aligned);
+            }
+            else
+            {
+                state.ZeroKeyDemand.Add(aligned);
+            }
             state.FileSize = ctx.FileSize;
             state.ActiveDemand.Add(aligned);
 
@@ -440,6 +447,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         foreach (ByteRange slice in stillDemanded)
                         {
                             state.ActiveDemand.Subtract(slice);
+                            state.ZeroKeyDemand.ClearRange(slice);
                         }
                     }
 
@@ -597,13 +605,28 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     /// The part of a cancelled range that no other live request still needs. CANCEL_FETCH_DATA is
     /// per request, but demand is a union across readers: subtracting the whole cancelled range
     /// used to take away bytes another reader was still waiting for, and that reader timed out.
-    /// A cancel with no RequestKey keeps the old meaning and cancels the whole range.
+    /// Real cldflt.sys sends RequestKey == 0 for FETCH_DATA / CANCEL_FETCH_DATA, so unkeyed
+    /// demand is reference-counted per byte range: one cancel decrements the count by one and
+    /// only abandons bytes whose count drops to zero.
     /// </summary>
     private static IReadOnlyList<ByteRange> AbandonedByCancelLocked(FileHydrationState state, long requestKey, ByteRange snapped)
     {
+        var abandoned = new IntervalSet();
         if (requestKey == 0)
         {
-            return [snapped];
+            if (state.ZeroKeyDemand.IsEmpty)
+            {
+                return [snapped];
+            }
+            foreach (ByteRange dropped in state.ZeroKeyDemand.Decrement(snapped))
+            {
+                abandoned.Add(dropped);
+            }
+            foreach (var live in state.LiveRequests.Values)
+            {
+                abandoned.Subtract(live.Range);
+            }
+            return abandoned.Snapshot();
         }
 
         if (state.LiveRequests.TryGetValue(requestKey, out LiveRequest? cancelled) && snapped.Contains(cancelled.Range))
@@ -611,7 +634,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             state.LiveRequests.Remove(requestKey);
         }
 
-        var abandoned = new IntervalSet();
         abandoned.Add(snapped);
         foreach (var (key, live) in state.LiveRequests)
         {
@@ -620,6 +642,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 abandoned.Subtract(live.Range);
             }
         }
+        state.ZeroKeyDemand.SubtractDemandedFrom(abandoned);
         return abandoned.Snapshot();
     }
 
@@ -653,6 +676,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         state.Retired = true;
         state.ActiveDemand.Clear();
+        state.ZeroKeyDemand.Clear();
         state.LiveRequests.Clear();
         claimsToCancel = state.InFlightClaims.Count == 0 ? null : state.InFlightClaims.ConvertAll(c => c.Cts);
     }
@@ -697,6 +721,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             foreach (ByteRange slice in stillDemanded)
             {
                 state.ActiveDemand.Subtract(slice);
+                state.ZeroKeyDemand.ClearRange(slice);
             }
         }
 
@@ -802,6 +827,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public TransferContext? LatestContext { get; set; } = initialContext;
         public long FileSize { get; set; } = initialContext?.FileSize ?? 0;
         public IntervalSet ActiveDemand { get; } = new();
+        public DemandCounter ZeroKeyDemand { get; } = new();
         public IntervalSet InFlight { get; } = new();
         public List<InFlightClaim> InFlightClaims { get; } = [];
         public HashSet<long> PreCancelledRequestKeys { get; } = [];
@@ -812,5 +838,159 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
         /// <summary>Set when the TransferKey was reused for another file; this state must not transfer anything.</summary>
         public bool Retired { get; set; }
+    }
+
+    /// <summary>
+    /// Sorted disjoint reference-counted byte intervals for unkeyed (RequestKey == 0) FETCH_DATA
+    /// requests. Overlapping fetches increment the count; a CANCEL_FETCH_DATA decrements by one
+    /// and returns only the sub-ranges whose count reaches zero.
+    /// </summary>
+    private sealed class DemandCounter
+    {
+        private readonly record struct Segment(long Start, long End, int Count);
+        private readonly List<Segment> _segments = [];
+
+        public bool IsEmpty => _segments.Count == 0;
+
+        public void Add(ByteRange range)
+        {
+            if (range.IsEmpty)
+            {
+                return;
+            }
+            ApplyDelta(range, +1, dropped: null);
+        }
+
+        public List<ByteRange> Decrement(ByteRange range)
+        {
+            var dropped = new List<ByteRange>();
+            if (range.IsEmpty || _segments.Count == 0)
+            {
+                return dropped;
+            }
+            ApplyDelta(range, -1, dropped);
+            return dropped;
+        }
+
+        public void ClearRange(ByteRange range)
+        {
+            if (range.IsEmpty || _segments.Count == 0)
+            {
+                return;
+            }
+            var next = new List<Segment>(_segments.Count + 1);
+            foreach (var seg in _segments)
+            {
+                if (seg.End <= range.Start || seg.Start >= range.End)
+                {
+                    next.Add(seg);
+                    continue;
+                }
+                if (seg.Start < range.Start)
+                {
+                    next.Add(new Segment(seg.Start, range.Start, seg.Count));
+                }
+                if (seg.End > range.End)
+                {
+                    next.Add(new Segment(range.End, seg.End, seg.Count));
+                }
+            }
+            _segments.Clear();
+            _segments.AddRange(next);
+        }
+
+        public void SubtractDemandedFrom(IntervalSet target)
+        {
+            foreach (var seg in _segments)
+            {
+                target.Subtract(new ByteRange(seg.Start, seg.End));
+            }
+        }
+
+        public void Clear() => _segments.Clear();
+
+        private void ApplyDelta(ByteRange range, int delta, List<ByteRange>? dropped)
+        {
+            var next = new List<Segment>(_segments.Count + 3);
+            long cursor = range.Start;
+
+            foreach (var seg in _segments)
+            {
+                if (seg.End <= range.Start)
+                {
+                    AppendMerged(next, seg);
+                    continue;
+                }
+                if (seg.Start >= range.End)
+                {
+                    if (delta > 0 && cursor < range.End)
+                    {
+                        AppendMerged(next, new Segment(cursor, range.End, delta));
+                        cursor = range.End;
+                    }
+                    AppendMerged(next, seg);
+                    continue;
+                }
+
+                // Gap before this segment inside [cursor, seg.Start)
+                if (delta > 0 && cursor < seg.Start)
+                {
+                    AppendMerged(next, new Segment(cursor, seg.Start, delta));
+                }
+
+                // Left part of seg outside range
+                if (seg.Start < range.Start)
+                {
+                    AppendMerged(next, new Segment(seg.Start, range.Start, seg.Count));
+                }
+
+                // Overlap [ovStart, ovEnd)
+                long ovStart = Math.Max(seg.Start, range.Start);
+                long ovEnd = Math.Min(seg.End, range.End);
+                int newCount = seg.Count + delta;
+                if (newCount > 0)
+                {
+                    AppendMerged(next, new Segment(ovStart, ovEnd, newCount));
+                }
+                else if (dropped is not null && seg.Count > 0)
+                {
+                    dropped.Add(new ByteRange(ovStart, ovEnd));
+                }
+
+                // Right part of seg outside range
+                if (seg.End > range.End)
+                {
+                    AppendMerged(next, new Segment(range.End, seg.End, seg.Count));
+                }
+
+                cursor = Math.Max(cursor, ovEnd);
+            }
+
+            if (delta > 0 && cursor < range.End)
+            {
+                AppendMerged(next, new Segment(cursor, range.End, delta));
+            }
+
+            _segments.Clear();
+            _segments.AddRange(next);
+        }
+
+        private static void AppendMerged(List<Segment> list, Segment seg)
+        {
+            if (seg.Start >= seg.End || seg.Count <= 0)
+            {
+                return;
+            }
+            if (list.Count > 0)
+            {
+                var last = list[^1];
+                if (last.End == seg.Start && last.Count == seg.Count)
+                {
+                    list[^1] = new Segment(last.Start, seg.End, last.Count);
+                    return;
+                }
+            }
+            list.Add(seg);
+        }
     }
 }
