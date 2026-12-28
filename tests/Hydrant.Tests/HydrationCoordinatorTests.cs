@@ -221,6 +221,7 @@ public sealed class HydrationCoordinatorTests
     }
 
     [Fact]
+    [Trait("Category", "Stress")]
     public async Task SixtyFourConcurrentReadersWithRandomCancelsEndWithExactSha256()
     {
         int[] sizes = [0, 1, 4095, 4096, 4097, 131_071, 262_147, 524_293];

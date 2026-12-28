@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ '**' ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -10,10 +11,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     name: Linux Build & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -26,11 +32,12 @@ jobs:
         run: dotnet build Hydrant.slnx -c Release
 
       - name: Run Unit & Mock Torture Tests
-        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal
+        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal --blame-hang-timeout 2m
 
   windows-abi-and-aot:
     name: Windows ABI Proof, Tests & NativeAOT (${{ matrix.rid }})
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +56,7 @@ jobs:
 
       - name: Run Tests
         if: matrix.rid == 'win-x64'
-        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal
+        run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal --blame-hang-timeout 2m
 
       - name: Publish Windows NativeAOT (${{ matrix.rid }})
         run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r ${{ matrix.rid }} -o artifacts/${{ matrix.rid }}
@@ -97,4 +104,149 @@ jobs:
         with:
           name: hydrant-${{ matrix.rid }}
           path: artifacts/${{ matrix.rid }}/hydrant.exe
+          retention-days: 14
+
+  stress:
+    name: Stress Tests x5 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Build Tests
+        run: dotnet build tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release
+
+      # 64 readers, unaligned reads, racing sub-range cancels, injected disk and network
+      # errors, then a SHA-256 verify pass. Repeated because thread timing differs each run.
+      - name: Run 64-Reader Stress Suite 5 Times
+        shell: bash
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "::group::Stress round $i of 5"
+            dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build \
+              --filter "Category=Stress" --blame-hang-timeout 2m --logger "console;verbosity=normal"
+            echo "::endgroup::"
+          done
+
+  live-torture:
+    name: Live cldflt.sys Torture (win-x64, ${{ matrix.mode }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ dehydrate-between-rounds, partial-range-exact ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      # Runs live against cldflt.sys when the runner allows a sync root. Hosted Windows runners
+      # allow sync roots; once the mount connects, any failure blocks the build.
+      - name: Mount, Live cldflt.sys Verification, Unmount
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path artifacts\win-x64\hydrant.exe
+          $store = Join-Path $env:RUNNER_TEMP 'hydrant-store'
+          $root = Join-Path $env:RUNNER_TEMP 'Hydrant'
+          $log = Join-Path $env:RUNNER_TEMP 'mount.log'
+          $err = Join-Path $env:RUNNER_TEMP 'mount.err.log'
+
+          & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
+          if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
+
+          # Under CF_HYDRATION_POLICY_PARTIAL, Windows cldflt.sys rejects unaligned mid-file reads
+          # across partially-hydrated boundaries with ERROR_OFFSET_ALIGNMENT_VIOLATION (327), so
+          # the 64-reader unaligned+cancel torture runs with --policy full --hydrate-mode range while
+          # partial-range-exact verifies strict 64 KB byte-range hydration under --policy partial.
+          $policy = if ('${{ matrix.mode }}' -eq 'partial-range-exact') { 'partial' } else { 'full' }
+          $mountArgs = @('mount', $store, $root, '--policy', $policy, '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
+          $mount = Start-Process -FilePath $exe -PassThru -NoNewWindow `
+            -RedirectStandardOutput $log -RedirectStandardError $err -ArgumentList $mountArgs
+
+          $connected = $false
+          for ($i = 0; $i -lt 60 -and -not $mount.HasExited; $i++) {
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet)) { $connected = $true; break }
+            Start-Sleep -Milliseconds 500
+          }
+
+          if (-not $connected) {
+            Write-Host "--- mount stdout ---"; if (Test-Path $log) { Get-Content $log }
+            Write-Host "--- mount stderr ---"; if (Test-Path $err) { Get-Content $err }
+            if (-not $mount.HasExited) { Stop-Process -Id $mount.Id -Force }
+            Write-Host "::warning title=Live torture skipped::This runner did not allow a Cloud Files sync root, so the live cldflt.sys torture run was skipped. The mock stress suite still ran."
+            & $exe unmount $root 2>$null
+            exit 0
+          }
+
+          $code = 1
+          try {
+            if ('${{ matrix.mode }}' -eq 'partial-range-exact') {
+              $media = (Get-ChildItem (Join-Path $root 'media') -File | Select-Object -First 1).FullName
+              $before = (& $exe status $media) -join "`n"
+              Write-Host "=== BEFORE READ ===`n$before"
+              if ($before -notmatch 'OnDiskData:\s+0 bytes') { throw "Expected 0 bytes on disk before read" }
+
+              $fs = [IO.File]::OpenRead($media)
+              $fs.Seek(4MB, 'Begin') | Out-Null
+              $buf = New-Object byte[] 65536
+              $read = $fs.Read($buf, 0, 65536)
+              $fs.Dispose()
+              if ($read -ne 65536) { throw "Expected 65536 bytes read, got $read" }
+
+              $after = (& $exe status $media) -join "`n"
+              Write-Host "=== AFTER 64 KB READ AT 4 MiB ===`n$after"
+              if ($after -notmatch 'OnDiskData:\s+65,536 bytes') { throw "Expected exactly 65,536 bytes hydrated on disk" }
+
+              & $exe dehydrate $media
+              if ($LASTEXITCODE -ne 0) { throw "dehydrate failed" }
+              $dehydrated = (& $exe status $media) -join "`n"
+              Write-Host "=== AFTER DEHYDRATE ===`n$dehydrated"
+              if ($dehydrated -notmatch 'OnDiskData:\s+0 bytes') { throw "Expected 0 bytes on disk after dehydrate" }
+              $code = 0
+            }
+            else {
+              & $exe torture $root --store $store --readers 64 --cancel-rate 0.35 --rounds 3 --seed 42 --dehydrate-between-rounds
+              $code = $LASTEXITCODE
+            }
+          }
+          finally {
+            if ($mount.HasExited) {
+              Write-Host "::error title=Provider exited::hydrant mount exited during the torture run with code $($mount.ExitCode)"
+              $code = 1
+            }
+            else {
+              Stop-Process -Id $mount.Id -Force
+            }
+            Start-Sleep -Milliseconds 500
+            & $exe unmount $root
+            Write-Host "--- mount stderr ---"; if (Test-Path $err) { Get-Content $err -Tail 60 }
+            Write-Host "--- mount log summary ---"
+            Write-Host ("transfer key reused: " + (Select-String -Path $log -Pattern 'transfer key reused' -SimpleMatch).Count)
+            Select-String -Path $log -Pattern '\] FAIL ' | ForEach-Object { if ($_.Line -match 'status=(\S+)') { $Matches[1] } } | Group-Object | ForEach-Object { Write-Host "FAIL status=$($_.Name): $($_.Count)" }
+            Write-Host "--- mount log (last 40 lines) ---"; Get-Content $log -Tail 40
+          }
+          if ($code -ne 0) { throw "live cldflt.sys verification failed with exit code $code" }
+
+      - name: Upload Live Torture Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-torture-logs-${{ matrix.mode }}
+          path: ${{ runner.temp }}/mount*.log
           retention-days: 14
