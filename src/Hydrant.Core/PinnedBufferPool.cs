@@ -19,12 +19,13 @@ public static class PinnedBufferPool
         262_144,     // 256 KiB
         524_288,     // 512 KiB
         1_048_576,   // 1 MiB
+        2_097_152,   // 2 MiB
         4_194_304,   // 4 MiB
     ];
 
     private static readonly ConcurrentBag<byte[]>[] Buckets =
     [
-        new(), new(), new(), new(), new(),
+        new(), new(), new(), new(), new(), new(),
     ];
 
     public static byte[] Rent(int minimumLength)

@@ -75,6 +75,10 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         _rawClient = rawClient;
         _maxRetries = Math.Max(0, maxRetries);
         _entries = entries.ToFrozenDictionary(e => e.IdHex, StringComparer.OrdinalIgnoreCase);
+        if (_rawClient is not null && entries.Count > 0)
+        {
+            _rawClient.WarmUp(entries[0].Url);
+        }
 
         long nowTicks = DateTime.UtcNow.Ticks;
         Manifest = new StoreManifest
