@@ -89,7 +89,7 @@ function New-SourceFile {
     try {
         for ($done = 0L; $done -lt $want; $done += $buf.Length) {
             $rng.NextBytes($buf)
-            $fs.Write($buf, 0, [Math]::Min($buf.Length, $want - $done))
+            $fs.Write($buf, 0, [int][Math]::Min([int64]$buf.Length, $want - $done))
         }
     } finally { $fs.Dispose() }
     return $path
