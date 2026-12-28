@@ -11,6 +11,19 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        try
+        {
+            return MainCore(args);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error: {FriendlyErrors.FormatException(ex)}");
+            return 1;
+        }
+    }
+
+    private static int MainCore(string[] args)
+    {
         if (args.Length == 0)
         {
             PrintUsage();
@@ -67,6 +80,7 @@ internal static class Program
             "unmount" => RunUnmount(args[1..]),
             "torture" => RunTorture(args[1..]),
             "status" => RunStatus(args[1..]),
+            "doctor" => DoctorCommand.Run(args[1..]),
             "dehydrate" => RunDehydrate(args[1..]),
             "pin" => RunPin(args[1..], CF_PIN_STATE.CF_PIN_STATE_PINNED),
             "unpin" => RunPin(args[1..], CF_PIN_STATE.CF_PIN_STATE_UNPINNED),
@@ -87,6 +101,7 @@ internal static class Program
         Console.WriteLine($"hydrant {VersionString} - NativeAOT .NET 11 Cloud Files API placeholder provider");
         Console.WriteLine();
         Console.WriteLine("Usage:");
+        Console.WriteLine("  hydrant doctor [path]");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
         Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--trace-timing] [--verbose] [--tui]");

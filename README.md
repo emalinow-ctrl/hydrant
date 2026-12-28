@@ -109,6 +109,6 @@ Hydrant is young, and there's room to help at every level, from fixing a sentenc
 - **See what's planned:** the [roadmap](ROADMAP.md) splits big ideas into pieces you can pick up in an evening or a weekend. Pieces marked **good first issue** need no Windows kernel knowledge.
 - **Read the guide:** [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and sending a pull request.
 - **Ask or suggest:** open an [issue](https://github.com/emalinow-ctrl/hydrant/issues). Questions are welcome, especially "why does Windows do that?"
-- **Go deeper:** [How Hydrant works](docs/how-it-works.md) has the architecture, benchmarks and kernel details. The [engineering post](docs/posts/worker-crash-and-cldflt-lessons.md) tells the story of the bugs that taught us the rules.
+- **Go deeper:** [How Hydrant works](docs/how-it-works.md) has the architecture, benchmarks and kernel details. Read the engineering posts: [1,515 MB/s in .NET 11 & fixing `cldflt.sys` Error 327](docs/posts/beating-rclone-and-fixing-cldflt.md) and [worker crash & `cldflt.sys` lessons](docs/posts/worker-crash-and-cldflt-lessons.md).
 
 Release notes for every version are in [docs/release-notes](docs/release-notes). Hydrant is [MIT licensed](LICENSE).

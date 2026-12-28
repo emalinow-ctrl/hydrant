@@ -1,0 +1,41 @@
+using Hydrant.Core;
+using Xunit;
+
+namespace Hydrant.Tests;
+
+public sealed class FriendlyErrorsTests
+{
+    [Theory]
+    [InlineData(unchecked((int)0x80070147), "327", "--streaming")]
+    [InlineData(unchecked((int)0x8007017B), "379", "--streaming")]
+    [InlineData(unchecked((int)0x8007017C), "380", "--dump-abi")]
+    [InlineData(unchecked((int)0x80070178), "376", "ETag")]
+    [InlineData(unchecked((int)0x80070181), "385", "network")]
+    [InlineData(unchecked((int)0x80070188), "392", "--token")]
+    [InlineData(unchecked((int)0x800701AA), "426", "60 seconds")]
+    [InlineData(unchecked((int)0x80070032), "NTFS", "hydrant doctor")]
+    [InlineData(unchecked((int)0x80070005), "Access denied", "USERPROFILE")]
+    public void Explain_KnownCloudFilesHResults_ReturnsActionableHint(int hr, string expectedToken1, string expectedToken2)
+    {
+        string? explanation = FriendlyErrors.Explain(hr);
+        Assert.NotNull(explanation);
+        Assert.Contains(expectedToken1, explanation, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(expectedToken2, explanation, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Explain_UnknownHResult_ReturnsNull()
+    {
+        Assert.Null(FriendlyErrors.Explain(unchecked((int)0x8000FFFF)));
+    }
+
+    [Fact]
+    public void FormatException_AppendsHintWhenHResultMatches()
+    {
+        var ex = new IOException("raw win32 error") { HResult = unchecked((int)0x80070147) };
+        string formatted = FriendlyErrors.FormatException(ex);
+        Assert.Contains("raw win32 error", formatted);
+        Assert.Contains("Hint:", formatted);
+        Assert.Contains("--streaming", formatted);
+    }
+}
