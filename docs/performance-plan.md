@@ -13,14 +13,14 @@ The [roadmap](../ROADMAP.md#up-next-speed) has the short version. This page has 
 
 ## Where things stand
 
-Measured on GitHub's Windows Server runner on December 28, 2026, reading one 2 GB file from a local HTTP server (full table in [BENCHMARKS.md](../BENCHMARKS.md)):
+Measured on GitHub's Windows Server runner on December 28, 2026, reading one 2 GB file from a local HTTP server. rclone's column is its best result across the two runs in [BENCHMARKS.md](../BENCHMARKS.md), and Hydrant's is from the first run:
 
 | Measure | rclone's best | Hydrant | Gap |
 |---|---:|---:|---:|
 | First 64 KB | 3.9 ms | 12.5 ms | 3.2x slower |
 | Random reads, cold | 33.6 MB/s | 1.5 MB/s | 22x slower |
-| Random reads, warm | 89.5 MB/s | 4.0 MB/s | 22x slower |
-| Sequential | 930.6 MB/s | 5.7 MB/s | 163x slower |
+| Random reads, warm | 222.8 MB/s | 4.0 MB/s | 56x slower |
+| Sequential | 1,544.8 MB/s | 5.7 MB/s | 271x slower |
 
 A 64 KB random read costs Hydrant about 42 ms on average (200 reads in 8.6 s). rclone, reading from the same server through the same kernel, takes about 1.9 ms. Since the server and the network are shared, most of the difference has to be inside Hydrant or in how it uses Windows and .NET.
 
@@ -97,7 +97,7 @@ Layer: the coordinator.
 - **Read-ahead by default.** Turn on the existing adaptive prefetcher for sequential readers without a flag, with a budget so it can't flood the disk.
 - **Parallel range requests.** Split each large chunk into several concurrent HTTP ranges on separate connections, so one slow response doesn't stall the rest.
 
-**Target:** sequential at least 930 MB/s (rclone's level), then 1,900 MB/s. Random cold at least 70 MB/s.
+**Target:** sequential at least 1,545 MB/s (rclone's best), then 3,100 MB/s. Random cold at least 70 MB/s.
 
 ### Step 3: Make warm reads free
 
@@ -107,7 +107,7 @@ Layer: how Hydrant marks data with Windows.
 - If ranges are being transferred but not kept, fix how they're acknowledged. If the `PARTIAL` policy itself sends warm reads to the provider, compare it with `PROGRESSIVE` and the hydration policy modifiers, and document the trade-offs in the Field Guide.
 - Turn on the local block cache by default, so a remount or a dehydrate doesn't fetch the same bytes again. Add a "warm after remount" step to the benchmark.
 
-**Target:** random warm at least 180 MB/s, twice rclone's full-cache result. Warm after remount at local disk speed.
+**Target:** random warm at least 450 MB/s, twice rclone's best full-cache result. Warm after remount at local disk speed.
 
 ### Step 4: Go lower, inside .NET 11
 
@@ -185,10 +185,10 @@ All numbers are for the localhost benchmark, against rclone's best measured resu
 | After step | First 64 KB | Random cold | Random warm | Sequential |
 |---|---:|---:|---:|---:|
 | Today (measured) | 12.5 ms | 1.5 MB/s | 4.0 MB/s | 5.7 MB/s |
-| rclone's best (measured) | 3.9 ms | 33.6 MB/s | 89.5 MB/s | 930.6 MB/s |
+| rclone's best (measured) | 3.9 ms | 33.6 MB/s | 222.8 MB/s | 1,544.8 MB/s |
 | 1: off the hot path | under 4 ms | 34 MB/s | | |
-| 2: keep the pipe full | | 70 MB/s | | 930 MB/s, then 1,900 MB/s |
-| 3: warm reads | | | 180 MB/s | |
+| 2: keep the pipe full | | 70 MB/s | | 1,545 MB/s, then 3,100 MB/s |
+| 3: warm reads | | | 450 MB/s | |
 | 4: lower level in .NET 11 | under 2 ms | 70 MB/s with latency on | | |
 
 The goal for the plan as a whole is every column at about twice rclone's best, measured on both the CI runner and a Windows 11 PC.

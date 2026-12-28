@@ -51,6 +51,17 @@ Measured on December 28, 2026, by the [Benchmark workflow](.github/workflows/ben
 | rclone, full cache | 157 | 3.9 | 11.0 | 89.5 | 516.7 | 259 |
 | Download first | 8,523 | 0.3 | 1,286.9 | 5,825.1 | 7,164.4 | 2,048 |
 
+A second run the same day, on another runner of the same type (AMD EPYC 9V74), gave:
+
+| Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hydrant | 68 | 14.3 | 1.2 | 5.4 | 3.8 | 267 |
+| rclone, no cache | 242 | 4.6 | 28.4 | 30.3 | 746.2 | 0 |
+| rclone, full cache | 196 | 3.9 | 14.1 | 222.8 | 1,544.8 | 20 |
+| Download first | 15,881 | 0.2 | 1,088.1 | 3,981.5 | 8,205.4 | 2,048 |
+
+Hosted runners vary from run to run, rclone's full cache most of all, so treat any single runner result as rough. Its low disk figure in the second run is likely because rclone was still writing its cache when the script measured it. Hydrant's numbers were close in both runs.
+
 ### What these numbers say
 
 - **Hydrant is ready the fastest.** The file appears in 77 ms, about three times sooner than either rclone mount, and the download takes over 8 seconds before the first byte.

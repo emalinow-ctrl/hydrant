@@ -61,9 +61,9 @@ Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10
 
 ## How fast is it?
 
-[BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` and with downloading the file first, reading the same 2 GB file the same way, with every byte checked. On GitHub's Windows Server runner, Hydrant makes the file available in 77 ms, sooner than rclone (157 to 223 ms) and far sooner than the 8.5 second download. It also stores only what was read.
+[BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` and with downloading the file first, reading the same 2 GB file the same way, with every byte checked. On GitHub's Windows Server runner, Hydrant makes the file available in 68 to 77 ms, sooner than rclone (157 to 242 ms) and far sooner than downloading it first (8.5 to 16 seconds). It also stores only what was read.
 
-Reads are a different story today: Hydrant's random reads run at about 1.5 MB/s, where rclone manages 11 to 34 MB/s, and its sequential reads are much slower too. Closing that gap is first on the [roadmap](ROADMAP.md#up-next-speed). Windows 11 results are pending, and you can run the same benchmark on your own PC with one command.
+Reads are a different story today: Hydrant's random reads run at about 1.2 to 1.5 MB/s, where rclone manages 11 to 34 MB/s, and its sequential reads are much slower too. Closing that gap is first on the [roadmap](ROADMAP.md#up-next-speed). Windows 11 results are pending, and you can run the same benchmark on your own PC with one command.
 
 ---
 
