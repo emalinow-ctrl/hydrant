@@ -104,35 +104,78 @@ public sealed class ControlPlaneServer : IDisposable
         _loop = Task.Run(() => ServeLoopAsync(_cts.Token));
     }
 
+    private NamedPipeServerStream CreateServerInstance() => new(
+        _pipeName,
+        PipeDirection.InOut,
+        maxNumberOfServerInstances: 4,
+        PipeTransmissionMode.Byte,
+        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
     private async Task ServeLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        // Always have the next instance listening before the current one is disposed. On Linux
+        // and macOS a named pipe is a Unix socket, and disposing the last server instance closes
+        // the listener: a client that connected in that gap got "Connection reset by peer"
+        // (seen in CI as an intermittent ControlPlaneTests failure). On Windows it also removes
+        // the short window where the pipe name doesn't exist.
+        NamedPipeServerStream? next = null;
+        try
         {
-            try
+            next = CreateServerInstance();
+            while (!ct.IsCancellationRequested)
             {
-                await using var server = new NamedPipeServerStream(
-                    _pipeName,
-                    PipeDirection.InOut,
-                    maxNumberOfServerInstances: 4,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                if (next is null)
+                {
+                    break;
+                }
+                NamedPipeServerStream server = next;
+                next = null;
+                try
+                {
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    next = CreateServerInstance();
 
-                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
+                    using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
+                    string? rawLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    string responseJson = DispatchLine(rawLine);
+                    byte[] respBytes = Encoding.UTF8.GetBytes(responseJson + "\n");
+                    await server.WriteAsync(respBytes, ct).ConfigureAwait(false);
+                    await server.FlushAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch
+                {
+                    // Keep pipe server resilient against abrupt client disconnects.
+                }
+                finally
+                {
+                    await server.DisposeAsync().ConfigureAwait(false);
+                }
 
-                string? rawLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                string responseJson = DispatchLine(rawLine);
-                byte[] respBytes = Encoding.UTF8.GetBytes(responseJson + "\n");
-                await server.WriteAsync(respBytes, ct).ConfigureAwait(false);
-                await server.FlushAsync(ct).ConfigureAwait(false);
+                while (next is null && !ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        next = CreateServerInstance();
+                    }
+                    catch (IOException)
+                    {
+                        await Task.Delay(50, ct).ConfigureAwait(false);
+                    }
+                }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (next is not null)
             {
-                break;
-            }
-            catch
-            {
-                // Keep pipe server resilient against abrupt client disconnects.
+                await next.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
