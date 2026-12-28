@@ -15,3 +15,21 @@ artifacts/
 .hydrant-store/
 .hydrant-root/
 TestResults/
+
+# Local editor and assistant settings
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+AGENTS.md
+.agent/
+.agents/
+GEMINI.md
+.gemini/
+.codex/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.continue/
+.aider*
+.github/copilot-instructions.md
