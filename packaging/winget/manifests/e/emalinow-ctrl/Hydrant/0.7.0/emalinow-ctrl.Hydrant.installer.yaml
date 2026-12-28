@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: emalinow-ctrl.Hydrant
+PackageVersion: 0.7.0
+MinimumOSVersion: 10.0.16299.0
+InstallerType: portable
+Commands:
+  - hydrant
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/emalinow-ctrl/hydrant/releases/download/v0.7.0/hydrant-v0.7.0-win-x64.exe
+    InstallerSha256: C4AC5681BD43F28F857C61B6421E945B21E68C0F524A499143C9D28AD62E616F
+  - Architecture: arm64
+    InstallerUrl: https://github.com/emalinow-ctrl/hydrant/releases/download/v0.7.0/hydrant-v0.7.0-win-arm64.exe
+    InstallerSha256: 3DBBE7D466F60AC3B24A675B06E7A99604D63309BC7A4F301F54730F55FED9ED
+ManifestType: installer
+ManifestVersion: 1.6.0

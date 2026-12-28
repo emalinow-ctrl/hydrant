@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: emalinow-ctrl.Hydrant
+PackageVersion: 0.7.0
+PackageLocale: en-US
+Publisher: emalinow-ctrl
+PublisherUrl: https://github.com/emalinow-ctrl
+PackageName: Hydrant
+PackageUrl: https://github.com/emalinow-ctrl/hydrant
+License: MIT
+LicenseUrl: https://github.com/emalinow-ctrl/hydrant/blob/main/LICENSE
+ShortDescription: Mount remote files as a Windows folder and download only the bytes you read.
+Description: Hydrant puts HuggingFace models, remote zip and tar archives, S3 buckets and any range-capable URL into a normal Windows folder using the Cloud Files API, fetching only the byte ranges programs actually read.
+Moniker: hydrant
+Tags:
+  - cloud-files
+  - huggingface
+  - s3
+  - zip
+  - on-demand
+ReleaseNotesUrl: https://github.com/emalinow-ctrl/hydrant/releases/tag/v0.7.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
