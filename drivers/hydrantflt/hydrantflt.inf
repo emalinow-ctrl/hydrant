@@ -61,5 +61,5 @@ ServiceDescription  = "Hydrant Experimental Cloud Files Read-Alignment Minifilte
 ServiceName         = "hydrantflt"
 DiskId1             = "Hydrant Minifilter Installation Disk"
 DefaultInstance     = "HydrantFlt Instance"
-Instance1.Altitude  = "189900"
+Instance1.Altitude  = "180501"
 Instance1.Flags     = 0x0
