@@ -34,6 +34,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly CF_HYDRATION_POLICY_PRIMARY _policy;
     private readonly bool _lazyTreeEnabled;
     private readonly bool _validateDataEnabled;
+    private readonly bool _streamingAllowed;
     private readonly Action? _onFileClosed;
     private readonly HopTimingTracker? _timing;
     private readonly HydrationCoordinator _coordinator;
@@ -62,7 +63,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         bool validateData = false,
         Action? onFileClosed = null,
         HopTimingTracker? timing = null,
-        bool useDedicatedWorkers = false)
+        bool useDedicatedWorkers = false,
+        bool streamingAllowed = false)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -72,6 +74,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _policy = policy;
         _lazyTreeEnabled = lazyTree;
         _validateDataEnabled = validateData;
+        _streamingAllowed = streamingAllowed;
         _onFileClosed = onFileClosed;
         _timing = timing;
         _verifier = new DataValidationVerifier(_blobStore);
@@ -112,16 +115,24 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 ProviderId = ProviderId,
             };
 
+            CF_HYDRATION_POLICY_MODIFIER hydrationMod =
+                CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED;
+            if (_validateDataEnabled)
+            {
+                hydrationMod |= CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_VALIDATION_REQUIRED;
+            }
+            if (_streamingAllowed)
+            {
+                hydrationMod |= CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED;
+            }
+
             var policies = new CF_SYNC_POLICIES
             {
                 StructSize = (uint)sizeof(CF_SYNC_POLICIES),
                 Hydration = new CF_HYDRATION_POLICY
                 {
                     Primary = _policy,
-                    Modifier = _validateDataEnabled
-                        ? CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED |
-                          CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_VALIDATION_REQUIRED
-                        : CF_HYDRATION_POLICY_MODIFIER.CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
+                    Modifier = hydrationMod,
                 },
                 Population = new CF_POPULATION_POLICY
                 {

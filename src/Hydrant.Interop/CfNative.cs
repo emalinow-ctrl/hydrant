@@ -74,6 +74,16 @@ public static unsafe partial class CfNative
         out uint returnedLength);
 
     [LibraryImport(LibraryName)]
+    public static partial int CfGetPlaceholderRangeInfo(
+        nint fileHandle,
+        CF_PLACEHOLDER_RANGE_INFO_CLASS infoClass,
+        long startingOffset,
+        long length,
+        void* infoBuffer,
+        uint infoBufferLength,
+        out uint returnedLength);
+
+    [LibraryImport(LibraryName)]
     public static partial CF_PLACEHOLDER_STATE CfGetPlaceholderStateFromAttributeTag(
         uint fileAttributes,
         uint reparseTag);

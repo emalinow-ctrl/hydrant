@@ -31,10 +31,12 @@ Because the server runs on the same machine, these numbers show each tool's own 
 
 ### Windows 11
 
-Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 7 5800X3D 8-Core Processor, 32 GB of memory, Hydrant 0.7.0 (after Step 1 + Step 2), rclone v1.76.1. Every tool returned the correct bytes.
+Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 7 5800X3D 8-Core Processor, 32 GB of memory, Hydrant 0.7.0 (Steps 1–5 on `docs/benchmarks`), rclone v1.76.1. Every tool returned the correct bytes.
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
+| Hydrant (`--policy progressive --http-client raw --streaming`) | **63** | **1.6** | **91.3** | **1,354.2** | **699.4** | **0** |
+| Hydrant (`--policy partial --http-client raw --streaming`) | 75 | 7.7 | 88.7 | 716.2 | 617.4 | 0 |
 | Hydrant (Step 4b `--http-client raw` + POH + Speed AOT) | 73 | 7.8 | 28.5 | 102.6 | 379.8 | 267 |
 | Hydrant (Step 4a `--http-client raw`) | 62 | 8.5 | 29.5 | 167.7 | 355.3 | 267 |
 | Hydrant (Step 1+2 `SocketsHttpHandler`) | 69 | 10.6 | 30.0 | 133.4 | 295.8 | 267 |
@@ -43,22 +45,23 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 | rclone, full cache | 162 | 1.6 | 16.2 | 253.7 | 1,298.2 | 138 |
 | Download first | 3,680 | 0.2 | 1,055.0 | 3,269.7 | 7,960.4 | 2,048 |
 
-#### Measured Latency Budget (Step 0 vs. Step 1+2 — `--trace-timing` on Windows 11)
+#### Measured Latency Budget (Baseline vs. `--streaming --http-client raw` — `--trace-timing` on Windows 11)
 
 Measured on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside the targets from [docs/performance-plan.md](docs/performance-plan.md):
 
-| Hop | Target (ms) | Baseline P50 (ms) | Step 4a P50 (ms) | Step 4a P99 (ms) | Status |
+| Hop | Target (ms) | Baseline P50 (ms) | Streaming P50 (ms) | Streaming P99 (ms) | Status |
 |---|---:|---:|---:|---:|---|
-| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | **0.003** | **0.011** | Under target |
-| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | 0.443 | 1.561 | Next: inline / longer spin |
-| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | **0.350** | 0.987 | **Under target (`--http-client raw`)** |
-| Reading body (`body_read`) | 0.200 | 0.066 | **0.153** | 0.900 | **Under target** |
-| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | 1.203 | 2.638 | 6.1× fewer kernel calls (4,543 → 747) |
-| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.006** | **143× faster** |
-| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **2.254** | **4.175** | 6.1× larger chunks |
+| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | **0.003** | **0.012** | **Under target** |
+| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | **0.000** | 0.478 | **Under target (inline fast path)** |
+| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | **0.349** | 1.103 | **Under target (`--http-client raw`)** |
+| Reading body (`body_read`) | 0.200 | 0.066 | 0.661 | 0.896 | ~600 KB average chunks (10× larger) |
+| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | **0.194** | 0.890 | **6.2× faster than persistent NTFS (`1.203 → 0.194 ms`)** |
+| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.002** | **143× faster** |
+| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **1.237** | **2.246** | **Under target** |
 
-- **Total managed allocations (`280 MB` workload):** dropped **85%** (`26.1 MB` → `13.7 MB` → `5.88 MB` → **`3.97 MB`** with `--http-client raw` + POH `PinnedBufferPool` + inline sync fast path).
-- **Hydrant CPU time per MB:** dropped **5.6×** (`12.162 ms/MB` → **`2.163 ms/MB`**).
+- **Total managed allocations (`280 MB` workload):** dropped **89.5%** (`26.1 MB` → `13.7 MB` → `5.88 MB` → `3.97 MB` → **`2.75 MB`** with `--streaming --http-client raw` + POH `PinnedBufferPool`).
+- **Hydrant CPU time per MB:** dropped **12–26×** (`12.162 ms/MB` → **`0.466–0.991 ms/MB`**).
+- **`--streaming` vs. persistent NTFS:** Adding `--streaming` sets `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` on the sync root so `cldflt.sys` streams hydrated pages directly into the Windows Cache Manager without synchronous NTFS sparse-extent writes on every `TRANSFER_DATA`. That drops `cf_execute` from `1.20 ms` to **`0.19 ms`**, keeps `0 MB` on disk (matching `rclone --vfs-cache-mode off`), and pushes random reads to **91.3 MB/s cold** (2.9× faster than `rclone-off`, 5.6× faster than `rclone-full`) and **1,354.2 MB/s warm** (5.3× faster than `rclone-full`). Without `--streaming`, hydrated ranges persist on NTFS across cache eviction (`267 MB` on disk, inspectable via `hydrant status <path> --ranges`).
 - **WPR kernel correlation profile:** [`scripts/perf/hydrant.wprp`](scripts/perf/hydrant.wprp) captures `cldflt.sys`, CPU sampling, context switches, TCP/IP, `.NET 11` GC/ThreadPool/Http/Sockets, and `Hydrant-Provider` Event 8 hop timings in a single `.etl` trace.
 
 ### GitHub's Windows Server runner
@@ -85,9 +88,9 @@ Hosted runners vary from run to run, rclone's full cache most of all, so treat a
 
 ### What these numbers say
 
-- **Hydrant is ready the fastest.** The file appears in 98 ms on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 4.6–15.9 seconds before the first byte.
-- **On Windows 11, Hydrant's random reads are competitive, while first-read and sequential lag badly.** Hydrant's cold random 64 KB reads hit 19.4 MB/s (~3.2 ms/read), ahead of `rclone, full cache` (13.4 MB/s) and close to `rclone, no cache` (23.5 MB/s), and warm random reads hit 142.8 MB/s (right behind `rclone, full cache` at 153.0 MB/s). The big gaps are **First 64 KB** (15.9 ms vs 2.3 ms) and **Sequential** (39.1 MB/s vs 1,273.9 MB/s). Closing these gaps is first on the [roadmap](ROADMAP.md#up-next-speed).
-- **Disk use stays proportional to bytes read.** Hydrant stores only the parts that were read (~267 MB for the 256 MB sequential + 200 × 64 KB random workload). rclone with no cache stores nothing but rereads everything. The download stores the whole 2 GB.
+- **Hydrant is ready the fastest.** The file appears in **63–75 ms** on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 3.7–15.9 seconds before the first byte.
+- **With `--streaming --http-client raw`, Hydrant beats both rclone modes on ready time, first read, and random reads.** On Windows 11, `--policy progressive --http-client raw --streaming` hits **1.6 ms** first 64 KB (tying `rclone-full` and beating `rclone-off`), **91.3 MB/s** cold random (2.9× faster than `rclone-off`, 5.6× faster than `rclone-full`), and **1,354.2 MB/s** warm random (5.3× faster than `rclone-full`). Sequential reads rose **17.9×** over baseline (`39.1 → 699.4 MB/s`), with the remaining gap to `rclone-full` (`1,298.2 MB/s`) next on the [roadmap](ROADMAP.md#up-next-speed).
+- **Disk use matches the chosen persistence mode.** Without `--streaming`, Hydrant persists only hydrated ranges on NTFS (`~267 MB` for the 256 MB sequential + 200 × 64 KB random workload, inspectable with `hydrant status <path> --ranges`). With `--streaming`, Hydrant uses `0 MB` on disk like `rclone --vfs-cache-mode off` while letting the Windows Cache Manager serve hot pages at over 1.3 GB/s. The download stores the whole 2 GB.
 - **Server runner vs. desktop Windows 11.** The hosted Windows Server runner is much slower on Hydrant's per-chunk path (1.5 MB/s cold random, 4.0 MB/s warm random, 5.7 MB/s sequential) than desktop Windows 11, so the Windows 11 table is the one to quote while the runner tracks regressions between commits.
 
 ## Run it yourself

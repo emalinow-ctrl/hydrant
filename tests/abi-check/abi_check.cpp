@@ -82,6 +82,7 @@ int main()
     std::printf("offsetof.CF_CALLBACK_PARAMETERS.CloseCompletion=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, CloseCompletion));
     std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders));
 
+    std::printf("sizeof.CF_FILE_RANGE=%zu\n", sizeof(CF_FILE_RANGE));
     std::printf("sizeof.CF_PLACEHOLDER_STANDARD_INFO=%zu\n", sizeof(CF_PLACEHOLDER_STANDARD_INFO));
     std::printf("offsetof.CF_PLACEHOLDER_STANDARD_INFO.PinState=%zu\n", offsetof(CF_PLACEHOLDER_STANDARD_INFO, PinState));
     std::printf("offsetof.CF_PLACEHOLDER_STANDARD_INFO.InSyncState=%zu\n", offsetof(CF_PLACEHOLDER_STANDARD_INFO, InSyncState));

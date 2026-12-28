@@ -398,6 +398,7 @@ internal static class Program
             int workers = GetIntOption(args, "--workers", 16);
             bool lazyTree = HasFlag(args, "--lazy-tree");
             bool validateData = HasFlag(args, "--validate-data");
+            bool streamingAllowed = HasFlag(args, "--streaming");
             bool traceTiming = HasFlag(args, "--trace-timing");
             bool verbose = HasFlag(args, "--verbose");
             bool useDedicatedWorkers = HasFlag(args, "--dedicated-workers") ||
@@ -459,7 +460,8 @@ internal static class Program
                 validateData: validateData,
                 onFileClosed: quota is null ? null : quota.NotifyFileClosed,
                 timing: timingTracker,
-                useDedicatedWorkers: useDedicatedWorkers);
+                useDedicatedWorkers: useDedicatedWorkers,
+                streamingAllowed: streamingAllowed);
             provider.RegisterAndPopulate(manifest);
             provider.Connect();
 
@@ -737,10 +739,10 @@ internal static class Program
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("Usage: hydrant status <path>");
+            Console.Error.WriteLine("Usage: hydrant status <path> [--ranges]");
             return 1;
         }
-        PlaceholderInspector.PrintStatus(args[0]);
+        PlaceholderInspector.PrintStatus(args[0], includeRanges: HasFlag(args, "--ranges"));
         return 0;
     }
 

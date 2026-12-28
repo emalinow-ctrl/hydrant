@@ -44,6 +44,7 @@ param(
     [int]    $Port = 18080,
     [string[]] $DriveLetters = @("R", "S"),
     [string[]] $Tools = @("hydrant", "rclone-off", "rclone-full", "download"),
+    [string] $HydrantPolicy = "partial",
     [string[]] $HydrantExtraArgs = @(),
     [switch] $IncludeWebDav,
     [string] $OutFile = "bench-results.json"
@@ -203,7 +204,7 @@ function Test-Hydrant([int64[]] $offsets) {
     if (Test-Path $root) { Remove-Item $root -Recurse -Force }
     New-Item -ItemType Directory -Force $root | Out-Null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $hydrantArgs = @("mount-http", "$Url/bench.bin", $root, "--policy", "partial", "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) + $HydrantExtraArgs
+    $hydrantArgs = @("mount-http", "$Url/bench.bin", $root, "--policy", $HydrantPolicy, "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) + $HydrantExtraArgs
     $p = Start-Process $HydrantExe -ArgumentList $hydrantArgs `
         -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "hydrant.log") -RedirectStandardError (Join-Path $WorkDir "hydrant.err")
     try {
