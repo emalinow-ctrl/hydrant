@@ -151,6 +151,27 @@ public sealed class IntervalSet
         return false;
     }
 
+    public bool ContainsRange(ByteRange range)
+    {
+        if (range.IsEmpty)
+        {
+            return true;
+        }
+        for (int i = 0; i < _ranges.Count; i++)
+        {
+            ByteRange cur = _ranges[i];
+            if (cur.Start <= range.Start && cur.End >= range.End)
+            {
+                return true;
+            }
+            if (cur.Start > range.Start)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// Returns the first interval present in this set that is NOT covered by <paramref name="excluded"/>.
     /// </summary>

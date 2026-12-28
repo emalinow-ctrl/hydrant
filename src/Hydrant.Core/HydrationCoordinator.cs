@@ -10,20 +10,29 @@ namespace Hydrant.Core;
 /// Tracks active demand per TransferKey as a canonical IntervalSet so overlapping FETCH_DATA
 /// requests coalesce cleanly and strict sub-range CANCEL_FETCH_DATA requests cancel only the
 /// abandoned slices while preserving still-needed sibling ranges and 4 KB / EOF alignment.
+/// Uses direct worker hand-off, pooled CTS reuse, adaptive sequential chunk sizing (64 KB -> 4 MB),
+/// and pipelined parallel store fetches with strict in-order per-file transfers.
 /// </summary>
 public sealed class HydrationCoordinator : IAsyncDisposable
 {
+    public const long DefaultMaxSequentialChunkSize = 4L * 1024 * 1024; // 4 MiB
+    public const int DefaultPipelineDepth = 4;
+
     private readonly IBlobStore _store;
     private readonly ICfExecutor _executor;
     private readonly HydrationTraceLog _trace;
     private readonly HopTimingTracker? _timing;
+    private readonly int _maxConcurrency;
     private readonly long _maxChunkSize;
+    private readonly long _maxSequentialChunkSize;
+    private readonly int _pipelineDepth;
     private readonly bool _wholeFileBaseline;
     private readonly ConcurrentDictionary<long, FileHydrationState> _files = new();
     private readonly Channel<long> _workChannel = Channel.CreateUnbounded<long>(
         new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
     private readonly Task[] _workers;
     private readonly CancellationTokenSource _shutdownCts = new();
+    private int _activeDirectWorkers;
     private int _activeWorkCount;
     private TaskCompletionSource _idleTcs = CreateCompletedTcs();
     private readonly Lock _idleLock = new();
@@ -35,7 +44,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         int maxConcurrency = 16,
         long maxChunkSize = RangeMath.DefaultChunkSize,
         bool wholeFileBaseline = false,
-        HopTimingTracker? timing = null)
+        HopTimingTracker? timing = null,
+        long maxSequentialChunkSize = 0,
+        int pipelineDepth = DefaultPipelineDepth)
     {
         if (maxConcurrency <= 0)
         {
@@ -45,12 +56,19 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(maxChunkSize));
         }
+        if (maxSequentialChunkSize < maxChunkSize || maxSequentialChunkSize % RangeMath.PageSize != 0)
+        {
+            maxSequentialChunkSize = maxChunkSize;
+        }
 
         _store = store;
         _executor = executor;
         _trace = trace;
         _timing = timing;
+        _maxConcurrency = maxConcurrency;
         _maxChunkSize = maxChunkSize;
+        _maxSequentialChunkSize = maxSequentialChunkSize;
+        _pipelineDepth = Math.Clamp(pipelineDepth, 1, 16);
         _wholeFileBaseline = wholeFileBaseline;
 
         _workers = new Task[maxConcurrency];
@@ -100,6 +118,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
 
         bool shouldWake = false;
+        bool directDispatch = false;
         FileHydrationState state;
 
         while (true)
@@ -113,10 +132,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 break; // Keep holding state.Sync; released in the finally below.
             }
 
-            // cldflt.sys reuses TransferKey values once a file's transfers end, so the same key
-            // can arrive for a different file. Everything held under the old file (its demand,
-            // in-flight reads and LatestContext) must be dropped, or its bytes get written into
-            // the new file and the new file's own demand is never served.
             List<CancellationTokenSource>? staleClaims = null;
             string? stalePath = null;
             if (!state.Retired)
@@ -144,10 +159,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             }
         }
 
-        // The loop above exits holding state.Sync for a live state whose file matches ctx.
         try
         {
-            // Check for out-of-order cancel matching this explicit RequestKey.
             if (ctx.RequestKey != 0 && state.PreCancelledRequestKeys.Remove(ctx.RequestKey))
             {
                 _trace.Record(new HydrationEvent(
@@ -181,11 +194,23 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 state.PendingEnqueuedTicks = Stopwatch.GetTimestamp();
             }
 
-            // Schedule work if there is uncovered demand and we haven't already queued enough wakeups.
             if (!state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
             {
-                shouldWake = true;
-                IncrementActiveWork();
+                if (!state.WorkerOwned && Interlocked.Increment(ref _activeDirectWorkers) <= _maxConcurrency)
+                {
+                    state.WorkerOwned = true;
+                    directDispatch = true;
+                    IncrementActiveWork();
+                }
+                else
+                {
+                    if (!state.WorkerOwned)
+                    {
+                        Interlocked.Decrement(ref _activeDirectWorkers);
+                    }
+                    shouldWake = true;
+                    IncrementActiveWork();
+                }
             }
         }
         finally
@@ -193,12 +218,41 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             state.Sync.Exit();
         }
 
-        if (shouldWake)
+        if (directDispatch)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static pair => pair.Coordinator.RunDirectFileWorker(pair.State),
+                (Coordinator: this, State: state),
+                preferLocal: false);
+        }
+        else if (shouldWake)
         {
             if (!_workChannel.Writer.TryWrite(ctx.TransferKey))
             {
                 DecrementActiveWork();
             }
+        }
+    }
+
+    private void RunDirectFileWorker(FileHydrationState state)
+    {
+        _ = RunDirectFileWorkerAsync(state);
+    }
+
+    private async Task RunDirectFileWorkerAsync(FileHydrationState state)
+    {
+        try
+        {
+            await ProcessFileWorkOwnedAsync(state, _shutdownCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!_shutdownCts.IsCancellationRequested)
+        {
+            RecordWorkerFault(state.TransferKey, ex);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeDirectWorkers);
+            DecrementActiveWork();
         }
     }
 
@@ -220,12 +274,10 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 (request.Sha256Hex is not null && state.LatestContext is not null &&
                  !string.Equals(state.LatestContext.Sha256Hex, request.Sha256Hex, StringComparison.OrdinalIgnoreCase)))
             {
-                // A cancel for a file this TransferKey no longer belongs to; nothing of ours to cancel.
                 snapped = ByteRange.Empty;
             }
             else if (state.LatestContext is null)
             {
-                // Out-of-order cancel arrived before the matching FETCH_DATA callback.
                 if (request.RequestKey != 0)
                 {
                     state.PreCancelledRequestKeys.Add(request.RequestKey);
@@ -245,7 +297,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     long after = state.ActiveDemand.TotalLength;
                     removedBytes = Math.Max(0, before - after);
 
-                    // Abort any in-flight store read whose entire chunk is no longer demanded.
                     for (int i = 0; i < state.InFlightClaims.Count; i++)
                     {
                         var claim = state.InFlightClaims[i];
@@ -337,9 +388,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 }
                 catch (Exception ex) when (!shutdownToken.IsCancellationRequested)
                 {
-                    // Last line of defence: a worker must never die. ProcessFileWorkAsync already
-                    // fails the reader for store and CfExecute errors; anything reaching here is a
-                    // bug in planning, so record it and keep serving other files.
                     RecordWorkerFault(transferKey, ex);
                 }
                 finally
@@ -360,152 +408,242 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             return;
         }
 
-        // One worker per file at a time, transferring chunks in file order. The live torture run
-        // left whole pages of zeros that cldflt.sys treated as hydrated in every run with parallel
-        // per-file workers, and none in the run with one worker. Different files still hydrate in parallel.
         lock (state.Sync)
         {
             if (state.WorkerOwned)
             {
-                return; // The owner loops until no demand is left, including what this wake-up was for.
+                return;
             }
             state.WorkerOwned = true;
         }
 
+        await ProcessFileWorkOwnedAsync(state, shutdownToken).ConfigureAwait(false);
+    }
+
+    private async Task ProcessFileWorkOwnedAsync(FileHydrationState state, CancellationToken shutdownToken)
+    {
         bool released = false;
+        var pipeline = new Queue<PipelinedChunk>(_pipelineDepth);
+
         try
         {
             while (!shutdownToken.IsCancellationRequested)
             {
-                InFlightClaim? claim = null;
-                TransferContext? ctx = null;
-                long hopT0 = 0;
-                long hopT1 = 0;
-                long hopT2 = 0;
-
-                lock (state.Sync)
+                // 1. Fill the per-file fetch pipeline (up to _pipelineDepth parallel reads).
+                //    All chunks are still transferred strictly in FIFO ascending order below.
+                while (pipeline.Count < _pipelineDepth && !shutdownToken.IsCancellationRequested)
                 {
-                    ByteRange uncovered = state.ActiveDemand.FindFirstUncovered(state.InFlight);
-                    if (state.Retired || uncovered.IsEmpty || state.LatestContext is null)
-                    {
-                        // Release ownership under the same lock that EnqueueFetch adds demand under,
-                        // so new demand either is seen here or wakes a new owner.
-                        state.WorkerOwned = false;
-                        released = true;
-                        return;
-                    }
+                    InFlightClaim? claim;
+                    TransferContext? ctx;
+                    long hopT0 = 0;
+                    long hopT1 = 0;
+                    long hopT2 = 0;
 
-                    const long WholeFileChunkSize = 1_048_576L; // 1 MiB (4 KB aligned)
-                    long chunkLen = _wholeFileBaseline
-                        ? Math.Min(WholeFileChunkSize, uncovered.Length)
-                        : Math.Min(_maxChunkSize, uncovered.Length);
-
-                    // Ensure planned chunk satisfies 4 KB / EOF rules.
-                    var chunk = new ByteRange(uncovered.Start, uncovered.Start + chunkLen);
-                    RangeMath.ValidateTransferRange(chunk.Start, chunk.Length, state.FileSize);
-
-                    var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-                    claim = new InFlightClaim(chunk, cts);
-                    state.InFlight.Add(chunk);
-                    state.InFlightClaims.Add(claim);
-                    ctx = state.LatestContext;
-                    if (_timing is not null)
-                    {
-                        hopT2 = Stopwatch.GetTimestamp();
-                        hopT0 = state.PendingCallbackTicks;
-                        hopT1 = state.PendingEnqueuedTicks;
-                        state.PendingCallbackTicks = 0;
-                        state.PendingEnqueuedTicks = 0;
-                    }
-                }
-
-                int claimLength = (int)claim.Range.Length;
-                byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(claimLength);
-                var sw = Stopwatch.StartNew();
-                HttpTimingStamp? httpStamp = _timing is not null ? new HttpTimingStamp() : null;
-                long hopT4 = 0;
-                try
-                {
-                    int bytesRead;
-                    try
-                    {
-                        if (httpStamp is not null)
-                        {
-                            HttpTimingStamp.Current = httpStamp;
-                        }
-                        bytesRead = await _store.ReadRangeAsync(
-                            ctx.Sha256Hex,
-                            claim.Range.Start,
-                            rentedBuffer.AsMemory(0, claimLength),
-                            claim.Cts.Token).ConfigureAwait(false);
-                        if (_timing is not null)
-                        {
-                            hopT4 = Stopwatch.GetTimestamp();
-                        }
-                    }
-                    catch (OperationCanceledException) when (claim.Cts.IsCancellationRequested && !shutdownToken.IsCancellationRequested)
-                    {
-                        // Hydrant itself aborted this read because CANCEL_FETCH_DATA removed all its demand.
-                        sw.Stop();
-                        _trace.Record(new HydrationEvent(
-                            DateTimeOffset.UtcNow,
-                            HydrationEventKind.CancelledSkip,
-                            ctx.RelativePath,
-                            ctx.TransferKey,
-                            claim.Range,
-                            ByteRange.Empty,
-                            ctx.ProcessId,
-                            sw.Elapsed.TotalMilliseconds,
-                            CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
-                            "aborted in-flight store read"));
-                        continue;
-                    }
-                    catch (Exception ex) when (!shutdownToken.IsCancellationRequested)
-                    {
-                        // Any other store failure (a cloud error, an ordinary IOException, a timeout the
-                        // store raised on its own) must fail the waiting readers. Before this, only
-                        // CloudStoreException was handled and anything else killed the worker for good.
-                        sw.Stop();
-                        FailStillDemanded(state, ctx, claim.Range, ClassifyStoreFailure(ex), ex, sw.Elapsed.TotalMilliseconds);
-                        continue;
-                    }
-                    finally
-                    {
-                        if (httpStamp is not null)
-                        {
-                            HttpTimingStamp.Current = null;
-                        }
-                    }
-
-                    // Atomically snapshot and consume only the still-demanded sub-ranges right before transfer.
-                    List<ByteRange> stillDemanded;
-                    bool wasTrimmed;
                     lock (state.Sync)
                     {
-                        stillDemanded = state.ActiveDemand.Intersect(claim.Range);
-                        wasTrimmed = stillDemanded.Count > 1 ||
-                            (stillDemanded.Count == 1 && stillDemanded[0] != claim.Range);
-
-                        foreach (ByteRange slice in stillDemanded)
+                        ByteRange uncovered = state.ActiveDemand.FindFirstUncovered(state.InFlight);
+                        if (state.Retired || uncovered.IsEmpty || state.LatestContext is null)
                         {
-                            state.ActiveDemand.Subtract(slice);
-                            state.ZeroKeyDemand.ClearRange(slice);
+                            if (pipeline.Count == 0)
+                            {
+                                state.WorkerOwned = false;
+                                released = true;
+                                return;
+                            }
+                            break;
+                        }
+
+                        long targetChunkSize = ComputeAdaptiveChunkSizeLocked(state, uncovered);
+                        long chunkLen = Math.Min(targetChunkSize, uncovered.Length);
+                        var chunk = new ByteRange(uncovered.Start, uncovered.Start + chunkLen);
+                        RangeMath.ValidateTransferRange(chunk.Start, chunk.Length, state.FileSize);
+
+                        state.LastPlannedEnd = chunk.End;
+                        CancellationTokenSource cts = state.RentCts();
+                        claim = new InFlightClaim(chunk, cts);
+                        state.InFlight.Add(chunk);
+                        state.InFlightClaims.Add(claim);
+                        ctx = state.LatestContext;
+
+                        if (_timing is not null)
+                        {
+                            hopT2 = Stopwatch.GetTimestamp();
+                            hopT0 = state.PendingCallbackTicks;
+                            hopT1 = state.PendingEnqueuedTicks;
+                            state.PendingCallbackTicks = 0;
+                            state.PendingEnqueuedTicks = 0;
                         }
                     }
 
-                    sw.Stop();
+                    int claimLength = (int)claim.Range.Length;
+                    byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(claimLength);
+                    long startTicks = Stopwatch.GetTimestamp();
+                    HttpTimingStamp? httpStamp = _timing is not null ? new HttpTimingStamp() : null;
+                    Task<ChunkReadOutcome> readTask = ExecuteStoreReadAsync(
+                        ctx.Sha256Hex,
+                        claim.Range.Start,
+                        rentedBuffer,
+                        claimLength,
+                        claim.Cts.Token,
+                        httpStamp);
 
-                    if (stillDemanded.Count == 0)
+                    pipeline.Enqueue(new PipelinedChunk(
+                        claim,
+                        ctx,
+                        rentedBuffer,
+                        startTicks,
+                        hopT0,
+                        hopT1,
+                        hopT2,
+                        httpStamp,
+                        readTask));
+                }
+
+                if (pipeline.Count == 0)
+                {
+                    lock (state.Sync)
+                    {
+                        state.WorkerOwned = false;
+                        released = true;
+                    }
+                    return;
+                }
+
+                // 2. Await the head (lowest-offset) pipelined chunk and transfer in strict file order.
+                PipelinedChunk head = pipeline.Dequeue();
+                try
+                {
+                    ChunkReadOutcome outcome = await head.ReadTask.ConfigureAwait(false);
+                    double readElapsedMs = HopTimingTracker.TicksToMs(outcome.EndTicks - head.StartTicks);
+
+                    if (outcome.Exception is not null)
+                    {
+                        if (outcome.Exception is OperationCanceledException &&
+                            head.Claim.Cts.IsCancellationRequested &&
+                            !shutdownToken.IsCancellationRequested)
+                        {
+                            _trace.Record(new HydrationEvent(
+                                DateTimeOffset.UtcNow,
+                                HydrationEventKind.CancelledSkip,
+                                head.Context.RelativePath,
+                                head.Context.TransferKey,
+                                head.Claim.Range,
+                                ByteRange.Empty,
+                                head.Context.ProcessId,
+                                readElapsedMs,
+                                CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                                "aborted in-flight store read"));
+                            continue;
+                        }
+
+                        if (!shutdownToken.IsCancellationRequested)
+                        {
+                            FailStillDemanded(
+                                state,
+                                head.Context,
+                                head.Claim.Range,
+                                ClassifyStoreFailure(outcome.Exception),
+                                outcome.Exception,
+                                readElapsedMs);
+                        }
+                        continue;
+                    }
+
+                    // Fast path: common unkeyed single-reader full-chunk transfer with zero List/IntervalSet allocations!
+                    bool fastPathDelivered = false;
+                    bool fullStillDemanded = false;
+                    List<ByteRange>? stillDemanded = null;
+                    bool wasTrimmed = false;
+
+                    lock (state.Sync)
+                    {
+                        if (state.LiveRequests.Count == 0 && state.ActiveDemand.ContainsRange(head.Claim.Range))
+                        {
+                            state.ActiveDemand.Subtract(head.Claim.Range);
+                            state.ZeroKeyDemand.ClearRange(head.Claim.Range);
+                            fullStillDemanded = true;
+                        }
+                        else
+                        {
+                            stillDemanded = state.ActiveDemand.Intersect(head.Claim.Range);
+                            wasTrimmed = stillDemanded.Count > 1 ||
+                                (stillDemanded.Count == 1 && stillDemanded[0] != head.Claim.Range);
+
+                            for (int i = 0; i < stillDemanded.Count; i++)
+                            {
+                                ByteRange slice = stillDemanded[i];
+                                state.ActiveDemand.Subtract(slice);
+                                state.ZeroKeyDemand.ClearRange(slice);
+                            }
+                        }
+                    }
+
+                    if (fullStillDemanded)
+                    {
+                        int localLength = (int)Math.Min(head.Claim.Range.Length, Math.Max(0, outcome.BytesRead));
+                        if (localLength > 0)
+                        {
+                            try
+                            {
+                                int hr = _executor.TransferData(
+                                    head.Context,
+                                    head.Claim.Range.Start,
+                                    head.Buffer.AsMemory(0, localLength));
+                                long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
+
+                                _trace.Record(new HydrationEvent(
+                                    DateTimeOffset.UtcNow,
+                                    hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
+                                    head.Context.RelativePath,
+                                    head.Context.TransferKey,
+                                    head.Claim.Range,
+                                    new ByteRange(head.Claim.Range.Start, head.Claim.Range.Start + localLength),
+                                    head.Context.ProcessId,
+                                    readElapsedMs,
+                                    hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
+                                    IsRequestGone(hr) ? $"request {head.Context.RequestKey} already gone" : null));
+
+                                if (_timing is not null && hr >= 0)
+                                {
+                                    RecordHopSample(in head, outcome.EndTicks, hopT5, localLength);
+                                }
+                                fastPathDelivered = true;
+                            }
+                            catch (Exception ex)
+                            {
+                                FailSlice(
+                                    state,
+                                    head.Context,
+                                    head.Claim.Range,
+                                    head.Claim.Range,
+                                    CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                                    ex.Message,
+                                    readElapsedMs);
+                                fastPathDelivered = true;
+                            }
+                        }
+                        else
+                        {
+                            fastPathDelivered = true;
+                        }
+                    }
+
+                    if (fastPathDelivered)
+                    {
+                        continue;
+                    }
+
+                    if (stillDemanded is null || stillDemanded.Count == 0)
                     {
                         _trace.Record(new HydrationEvent(
                             DateTimeOffset.UtcNow,
                             HydrationEventKind.CancelledSkip,
-                            ctx.RelativePath,
-                            ctx.TransferKey,
-                            claim.Range,
+                            head.Context.RelativePath,
+                            head.Context.TransferKey,
+                            head.Claim.Range,
                             ByteRange.Empty,
-                            ctx.ProcessId,
-                            sw.Elapsed.TotalMilliseconds,
+                            head.Context.ProcessId,
+                            readElapsedMs,
                             CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
                             "cancelled before CfExecute"));
                         continue;
@@ -516,36 +654,38 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         _trace.Record(new HydrationEvent(
                             DateTimeOffset.UtcNow,
                             HydrationEventKind.PartialCancelTrim,
-                            ctx.RelativePath,
-                            ctx.TransferKey,
-                            claim.Range,
+                            head.Context.RelativePath,
+                            head.Context.TransferKey,
+                            head.Claim.Range,
                             stillDemanded[0],
-                            ctx.ProcessId,
-                            sw.Elapsed.TotalMilliseconds,
+                            head.Context.ProcessId,
+                            readElapsedMs,
                             CloudStatus.STATUS_SUCCESS,
                             $"remainingSlices={stillDemanded.Count}"));
                     }
 
-                    foreach (ByteRange slice in stillDemanded)
+                    for (int sIdx = 0; sIdx < stillDemanded.Count; sIdx++)
                     {
+                        ByteRange slice = stillDemanded[sIdx];
                         List<(TransferContext Target, ByteRange Part)> targets;
                         lock (state.Sync)
                         {
-                            targets = PlanDeliveryLocked(state, ctx, slice);
+                            targets = PlanDeliveryLocked(state, head.Context, slice);
                         }
 
                         try
                         {
-                            foreach (var (target, part) in targets)
+                            for (int tIdx = 0; tIdx < targets.Count; tIdx++)
                             {
-                                int localOffset = (int)(part.Start - claim.Range.Start);
-                                int localLength = (int)Math.Min(part.Length, Math.Max(0, bytesRead - localOffset));
+                                var (target, part) = targets[tIdx];
+                                int localOffset = (int)(part.Start - head.Claim.Range.Start);
+                                int localLength = (int)Math.Min(part.Length, Math.Max(0, outcome.BytesRead - localOffset));
                                 if (localLength <= 0)
                                 {
                                     continue;
                                 }
 
-                                int hr = _executor.TransferData(target, part.Start, rentedBuffer.AsMemory(localOffset, localLength));
+                                int hr = _executor.TransferData(target, part.Start, head.Buffer.AsMemory(localOffset, localLength));
                                 long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
                                 if (IsRequestGone(hr))
                                 {
@@ -558,65 +698,43 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                 _trace.Record(new HydrationEvent(
                                     DateTimeOffset.UtcNow,
                                     hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
-                                    ctx.RelativePath,
-                                    ctx.TransferKey,
-                                    claim.Range,
+                                    head.Context.RelativePath,
+                                    head.Context.TransferKey,
+                                    head.Claim.Range,
                                     new ByteRange(part.Start, part.Start + localLength),
                                     target.ProcessId,
-                                    sw.Elapsed.TotalMilliseconds,
+                                    readElapsedMs,
                                     hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
                                     IsRequestGone(hr) ? $"request {target.RequestKey} already gone" : null));
 
                                 if (_timing is not null && hr >= 0)
                                 {
-                                    long hopT6 = Stopwatch.GetTimestamp();
-                                    long t3 = httpStamp is not null && httpStamp.FirstByteTicks > hopT2
-                                        ? httpStamp.FirstByteTicks
-                                        : hopT2;
-                                    double demandMs = hopT0 > 0 && hopT1 >= hopT0 ? HopTimingTracker.TicksToMs(hopT1 - hopT0) : 0;
-                                    double wakeMs = hopT1 > 0 && hopT2 >= hopT1 ? HopTimingTracker.TicksToMs(hopT2 - hopT1) : 0;
-                                    double ttfbMs = t3 > hopT2 ? HopTimingTracker.TicksToMs(t3 - hopT2) : 0;
-                                    double bodyMs = hopT4 >= t3 ? HopTimingTracker.TicksToMs(hopT4 - t3) : 0;
-                                    double cfExecMs = hopT5 >= hopT4 ? HopTimingTracker.TicksToMs(hopT5 - hopT4) : 0;
-                                    double traceMs = hopT6 >= hopT5 ? HopTimingTracker.TicksToMs(hopT6 - hopT5) : 0;
-                                    long startRef = hopT0 > 0 ? hopT0 : hopT2;
-                                    double totalMs = HopTimingTracker.TicksToMs(hopT6 - startRef);
-
-                                    _timing.Record(new HopTimingSample(
-                                        demandMs,
-                                        wakeMs,
-                                        ttfbMs,
-                                        bodyMs,
-                                        cfExecMs,
-                                        traceMs,
-                                        totalMs,
-                                        localLength));
+                                    RecordHopSample(in head, outcome.EndTicks, hopT5, localLength);
                                 }
                             }
                         }
                         catch (Exception ex)
                         {
-                            // The slice is already out of ActiveDemand, so tell the kernel it failed
-                            // rather than leave the readers waiting, and move on to the next slice.
-                            FailSlice(state, ctx, claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, sw.Elapsed.TotalMilliseconds);
+                            FailSlice(state, head.Context, head.Claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, readElapsedMs);
                         }
                     }
                 }
                 finally
                 {
-                    ArrayPool<byte>.Shared.Return(rentedBuffer);
-                    lock (state.Sync)
-                    {
-                        state.InFlight.Subtract(claim.Range);
-                        state.InFlightClaims.Remove(claim);
-                        PruneServedRequestsLocked(state);
-                    }
-                    claim.Cts.Dispose();
+                    CompleteClaimCleanup(state, in head);
                 }
             }
         }
         finally
         {
+            while (pipeline.Count > 0)
+            {
+                PipelinedChunk orphan = pipeline.Dequeue();
+                try { orphan.Claim.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                try { await orphan.ReadTask.ConfigureAwait(false); } catch { }
+                CompleteClaimCleanup(state, in orphan);
+            }
+
             if (!released)
             {
                 lock (state.Sync)
@@ -627,7 +745,106 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
     }
 
-    // HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_REQUEST_CANCELED / _ABORTED): the RequestKey we sent is gone.
+    private long ComputeAdaptiveChunkSizeLocked(FileHydrationState state, ByteRange uncovered)
+    {
+        if (_wholeFileBaseline)
+        {
+            return 1_048_576L;
+        }
+
+        if (_maxSequentialChunkSize <= _maxChunkSize)
+        {
+            return _maxChunkSize;
+        }
+
+        if (uncovered.Start == state.LastPlannedEnd)
+        {
+            state.SequentialRunCount++;
+        }
+        else
+        {
+            state.SequentialRunCount = 0;
+        }
+
+        long adaptiveCap = state.SequentialRunCount switch
+        {
+            0 => uncovered.Length >= 262_144 ? 262_144L : _maxChunkSize,
+            1 => 262_144L,
+            2 or 3 => 1_048_576L,
+            _ => _maxSequentialChunkSize,
+        };
+
+        return Math.Clamp(adaptiveCap, _maxChunkSize, _maxSequentialChunkSize);
+    }
+
+    private async Task<ChunkReadOutcome> ExecuteStoreReadAsync(
+        string sha256Hex,
+        long offset,
+        byte[] buffer,
+        int length,
+        CancellationToken ct,
+        HttpTimingStamp? httpStamp)
+    {
+        if (httpStamp is not null)
+        {
+            HttpTimingStamp.Current = httpStamp;
+        }
+        try
+        {
+            int bytesRead = await _store.ReadRangeAsync(sha256Hex, offset, buffer.AsMemory(0, length), ct).ConfigureAwait(false);
+            return new ChunkReadOutcome(bytesRead, Stopwatch.GetTimestamp(), null);
+        }
+        catch (Exception ex)
+        {
+            return new ChunkReadOutcome(0, Stopwatch.GetTimestamp(), ex);
+        }
+        finally
+        {
+            if (httpStamp is not null)
+            {
+                HttpTimingStamp.Current = null;
+            }
+        }
+    }
+
+    private void RecordHopSample(in PipelinedChunk head, long hopT4, long hopT5, int localLength)
+    {
+        long hopT6 = Stopwatch.GetTimestamp();
+        long t3 = head.HttpStamp is not null && head.HttpStamp.FirstByteTicks > head.HopT2
+            ? head.HttpStamp.FirstByteTicks
+            : head.HopT2;
+        double demandMs = head.HopT0 > 0 && head.HopT1 >= head.HopT0 ? HopTimingTracker.TicksToMs(head.HopT1 - head.HopT0) : 0;
+        double wakeMs = head.HopT1 > 0 && head.HopT2 >= head.HopT1 ? HopTimingTracker.TicksToMs(head.HopT2 - head.HopT1) : 0;
+        double ttfbMs = t3 > head.HopT2 ? HopTimingTracker.TicksToMs(t3 - head.HopT2) : 0;
+        double bodyMs = hopT4 >= t3 ? HopTimingTracker.TicksToMs(hopT4 - t3) : 0;
+        double cfExecMs = hopT5 >= hopT4 ? HopTimingTracker.TicksToMs(hopT5 - hopT4) : 0;
+        double traceMs = hopT6 >= hopT5 ? HopTimingTracker.TicksToMs(hopT6 - hopT5) : 0;
+        long startRef = head.HopT0 > 0 ? head.HopT0 : head.HopT2;
+        double totalMs = HopTimingTracker.TicksToMs(hopT6 - startRef);
+
+        _timing!.Record(new HopTimingSample(
+            demandMs,
+            wakeMs,
+            ttfbMs,
+            bodyMs,
+            cfExecMs,
+            traceMs,
+            totalMs,
+            localLength));
+    }
+
+    private static void CompleteClaimCleanup(FileHydrationState state, in PipelinedChunk chunk)
+    {
+        ArrayPool<byte>.Shared.Return(chunk.Buffer);
+        lock (state.Sync)
+        {
+            state.InFlight.Subtract(chunk.Claim.Range);
+            state.InFlightClaims.Remove(chunk.Claim);
+            PruneServedRequestsLocked(state);
+            state.ReturnCts(chunk.Claim.Cts);
+        }
+    }
+
     private const int HrRequestCanceled = unchecked((int)0x8007018E);
     private const int HrRequestAborted = unchecked((int)0x8007018B);
 
@@ -635,13 +852,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         hr == HrRequestCanceled || hr == HrRequestAborted ||
         hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED || hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_ABORTED;
 
-    /// <summary>
-    /// Store reads are shared between readers, but each FETCH_DATA request gets its own transfer of
-    /// the bytes it asked for, under its own RequestKey. Sending one reader's bytes under another
-    /// reader's key left the first reader waiting: in the live torture run those readers timed out,
-    /// and the kernel failed others with ERROR_CLOUD_FILE_* and alignment errors. Bytes in the slice
-    /// that no live request covers (a request without a key) go under the claim's context.
-    /// </summary>
     private static List<(TransferContext Target, ByteRange Part)> PlanDeliveryLocked(
         FileHydrationState state,
         TransferContext claimContext,
@@ -671,14 +881,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         return targets;
     }
 
-    /// <summary>
-    /// The part of a cancelled range that no other live request still needs. CANCEL_FETCH_DATA is
-    /// per request, but demand is a union across readers: subtracting the whole cancelled range
-    /// used to take away bytes another reader was still waiting for, and that reader timed out.
-    /// Real cldflt.sys sends RequestKey == 0 for FETCH_DATA / CANCEL_FETCH_DATA, so unkeyed
-    /// demand is reference-counted per byte range: one cancel decrements the count by one and
-    /// only abandons bytes whose count drops to zero.
-    /// </summary>
     private static IReadOnlyList<ByteRange> AbandonedByCancelLocked(FileHydrationState state, long requestKey, ByteRange snapped)
     {
         var abandoned = new IntervalSet();
@@ -716,7 +918,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         return abandoned.Snapshot();
     }
 
-    /// <summary>Forgets requests whose bytes are neither still demanded nor in flight.</summary>
     private static void PruneServedRequestsLocked(FileHydrationState state)
     {
         if (state.LiveRequests.Count == 0)
@@ -862,7 +1063,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
         catch
         {
-            // A failing trace sink must not take the worker down either.
         }
     }
 
@@ -870,12 +1070,28 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         _workChannel.Writer.TryComplete();
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
+        foreach (FileHydrationState state in _files.Values)
+        {
+            List<CancellationTokenSource>? toCancel = null;
+            lock (state.Sync)
+            {
+                if (state.InFlightClaims.Count > 0)
+                {
+                    toCancel = state.InFlightClaims.ConvertAll(c => c.Cts);
+                }
+            }
+            CancelAll(toCancel);
+        }
         try
         {
             await Task.WhenAll(_workers).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+        }
+        foreach (FileHydrationState state in _files.Values)
+        {
+            state.DisposePooledCts();
         }
         _shutdownCts.Dispose();
     }
@@ -887,12 +1103,27 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         return tcs;
     }
 
+    private readonly record struct ChunkReadOutcome(int BytesRead, long EndTicks, Exception? Exception);
+
+    private readonly record struct PipelinedChunk(
+        InFlightClaim Claim,
+        TransferContext Context,
+        byte[] Buffer,
+        long StartTicks,
+        long HopT0,
+        long HopT1,
+        long HopT2,
+        HttpTimingStamp? HttpStamp,
+        Task<ChunkReadOutcome> ReadTask);
+
     private sealed record InFlightClaim(ByteRange Range, CancellationTokenSource Cts);
 
     private sealed record LiveRequest(TransferContext Context, ByteRange Range);
 
     private sealed class FileHydrationState(long transferKey, TransferContext? initialContext)
     {
+        private readonly Stack<CancellationTokenSource> _ctsPool = new(8);
+
         public long TransferKey { get; } = transferKey;
         public Lock Sync { get; } = new();
         public TransferContext? LatestContext { get; set; } = initialContext;
@@ -904,21 +1135,40 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public HashSet<long> PreCancelledRequestKeys { get; } = [];
         public Dictionary<long, LiveRequest> LiveRequests { get; } = [];
 
-        /// <summary>True while a worker is hydrating this file; other wake-ups for it return at once.</summary>
         public bool WorkerOwned { get; set; }
-
-        /// <summary>Set when the TransferKey was reused for another file; this state must not transfer anything.</summary>
         public bool Retired { get; set; }
-
+        public long LastPlannedEnd { get; set; } = -1;
+        public int SequentialRunCount { get; set; }
         public long PendingCallbackTicks { get; set; }
         public long PendingEnqueuedTicks { get; set; }
+
+        public CancellationTokenSource RentCts()
+            => _ctsPool.Count > 0 ? _ctsPool.Pop() : new CancellationTokenSource();
+
+        public void ReturnCts(CancellationTokenSource cts)
+        {
+            if (_ctsPool.Count < 8 && cts.TryReset())
+            {
+                _ctsPool.Push(cts);
+            }
+            else
+            {
+                cts.Dispose();
+            }
+        }
+
+        public void DisposePooledCts()
+        {
+            lock (Sync)
+            {
+                while (_ctsPool.Count > 0)
+                {
+                    _ctsPool.Pop().Dispose();
+                }
+            }
+        }
     }
 
-    /// <summary>
-    /// Sorted disjoint reference-counted byte intervals for unkeyed (RequestKey == 0) FETCH_DATA
-    /// requests. Overlapping fetches increment the count; a CANCEL_FETCH_DATA decrements by one
-    /// and returns only the sub-ranges whose count reaches zero.
-    /// </summary>
     private sealed class DemandCounter
     {
         private readonly record struct Segment(long Start, long End, int Count);
@@ -1006,19 +1256,16 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     continue;
                 }
 
-                // Gap before this segment inside [cursor, seg.Start)
                 if (delta > 0 && cursor < seg.Start)
                 {
                     AppendMerged(next, new Segment(cursor, seg.Start, delta));
                 }
 
-                // Left part of seg outside range
                 if (seg.Start < range.Start)
                 {
                     AppendMerged(next, new Segment(seg.Start, range.Start, seg.Count));
                 }
 
-                // Overlap [ovStart, ovEnd)
                 long ovStart = Math.Max(seg.Start, range.Start);
                 long ovEnd = Math.Min(seg.End, range.End);
                 int newCount = seg.Count + delta;
@@ -1031,7 +1278,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     dropped.Add(new ByteRange(ovStart, ovEnd));
                 }
 
-                // Right part of seg outside range
                 if (seg.End > range.End)
                 {
                     AppendMerged(next, new Segment(range.End, seg.End, seg.Count));

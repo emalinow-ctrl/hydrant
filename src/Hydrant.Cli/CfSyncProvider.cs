@@ -80,7 +80,9 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             _trace,
             maxConcurrency: workers,
             wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile,
-            timing: _timing);
+            timing: _timing,
+            maxSequentialChunkSize: HydrationCoordinator.DefaultMaxSequentialChunkSize,
+            pipelineDepth: HydrationCoordinator.DefaultPipelineDepth);
     }
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)

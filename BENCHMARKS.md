@@ -31,33 +31,32 @@ Because the server runs on the same machine, these numbers show each tool's own 
 
 ### Windows 11
 
-Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 7 5800X3D 8-Core Processor, 32 GB of memory, Hydrant 0.7.0, rclone v1.76.1. Every tool returned the correct bytes.
+Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 7 5800X3D 8-Core Processor, 32 GB of memory, Hydrant 0.7.0 (after Step 1 + Step 2), rclone v1.76.1. Every tool returned the correct bytes.
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Hydrant | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
-| rclone, no cache | 208 | 2.3 | 23.5 | 27.0 | 539.5 | 0 |
-| rclone, full cache | 195 | 3.3 | 13.4 | 153.0 | 1,273.9 | 0 |
-| Download first | 4,649 | 0.1 | 1,138.5 | 4,068.5 | 7,907.8 | 2,048 |
+| Hydrant (Step 1+2) | 60 | 54.9 | 33.2 | 149.9 | 384.3 | 267 |
+| Hydrant (baseline) | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
+| rclone, no cache | 167 | 2.0 | 31.2 | 35.6 | 769.0 | 0 |
+| rclone, full cache | 162 | 1.6 | 16.2 | 253.7 | 1,298.2 | 138 |
+| Download first | 3,680 | 0.2 | 1,055.0 | 3,269.7 | 7,960.4 | 2,048 |
 
-As on the server runner, `rclone, full cache` reported 0 MB on disk because rclone was still flushing its sparse cache directory when the script measured it.
+#### Measured Latency Budget (Step 0 vs. Step 1+2 — `--trace-timing` on Windows 11)
 
-#### Measured Latency Budget (Step 0 — `--trace-timing` on Windows 11)
+Measured on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside the targets from [docs/performance-plan.md](docs/performance-plan.md):
 
-Measured across 4,543 chunks (`280.2 MB` transferred) on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside the targets from [docs/performance-plan.md](docs/performance-plan.md):
-
-| Hop | Target (ms) | Measured P50 (ms) | Measured P99 (ms) | Measured Mean (ms) | Moved by |
+| Hop | Target (ms) | Baseline P50 (ms) | Step 1+2 P50 (ms) | Step 1+2 P99 (ms) | Moved by |
 |---|---:|---:|---:|---:|---|
-| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | 0.394 | 0.045 | Step 1 |
-| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | 1.545 | 0.154 | Step 1 / Step 4 |
-| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | 0.689 | 0.485 | Step 2 / Step 4 |
-| Reading 64 KB body (`body_read`) | 0.200 | 0.066 | 0.287 | 0.070 | Already under budget |
-| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | 1.422 | 0.779 | Step 2 / Step 4 |
-| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | 0.333 | 0.157 | Step 1 |
-| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **3.614** | **1.690** | Steps 1–4 |
+| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | 0.003 | 0.011 | Step 1 (P99 0.394 → 0.011 ms) |
+| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | 0.060 | 1.347 | Step 1 / Step 4 |
+| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | 0.399 | 1.296 | Step 2 / Step 4 |
+| Reading body (`body_read`) | 0.200 | 0.066 | 0.198 | 0.857 | Larger adaptive chunks (64 KB → 4 MB) |
+| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | 1.155 | 3.614 | 5.6× fewer kernel calls (4,543 → 814) |
+| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.003** | Step 1 (143× faster) |
+| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **1.971** | **4.461** | Steps 1–4 |
 
-- **Managed allocations per chunk:** `5,751.5 B/chunk` (`26.1 MB` total; target: `0 B` in steady state — Step 1).
-- **Hydrant CPU time per MB:** `12.162 ms/MB` (`3,250 ms` total).
+- **Total managed allocations (`280 MB` workload):** dropped **40%** (`26.1 MB` → `15.8 MB`), and chunks dropped **5.6×** (`4,543` → `814`).
+- **Hydrant CPU time per MB:** dropped **5.5×** (`12.162 ms/MB` → `2.221 ms/MB`).
 - **WPR kernel correlation profile:** [`scripts/perf/hydrant.wprp`](scripts/perf/hydrant.wprp) captures `cldflt.sys`, CPU sampling, context switches, TCP/IP, `.NET 11` GC/ThreadPool/Http/Sockets, and `Hydrant-Provider` Event 8 hop timings in a single `.etl` trace.
 
 ### GitHub's Windows Server runner

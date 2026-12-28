@@ -89,7 +89,7 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--trace-timing] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--trace-timing] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [mount options...]");
@@ -398,6 +398,7 @@ internal static class Program
             bool lazyTree = HasFlag(args, "--lazy-tree");
             bool validateData = HasFlag(args, "--validate-data");
             bool traceTiming = HasFlag(args, "--trace-timing");
+            bool verbose = HasFlag(args, "--verbose");
             bool useTui = allowTui && HasFlag(args, "--tui");
             HopTimingTracker? timingTracker = traceTiming ? new HopTimingTracker() : null;
 
@@ -441,7 +442,7 @@ internal static class Program
 
             LiveTuiRenderer? tuiRenderer = useTui ? new LiveTuiRenderer() : null;
             var trace = new HydrationTraceLog(
-                consoleSink: useTui ? null : Console.WriteLine,
+                consoleSink: (!useTui && verbose) ? Console.WriteLine : null,
                 eventSink: tuiRenderer is null ? null : ev => tuiRenderer.Observe(in ev));
 
             var provider = new CfSyncProvider(

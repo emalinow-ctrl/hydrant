@@ -53,6 +53,7 @@ internal sealed class ActiveMountSession : IDisposable
         Tui?.Dispose();
         Quota?.Dispose();
         Provider.Dispose();
+        Trace.Dispose();
         Prefetcher?.Dispose();
         OwnedBackend?.Dispose();
     }
