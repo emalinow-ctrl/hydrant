@@ -32,7 +32,8 @@ public sealed record CancelRequest(
     long Length,
     bool IsTimeout = false,
     bool IsAborted = false,
-    long RequestKey = 0);
+    long RequestKey = 0,
+    string? Sha256Hex = null);
 
 public enum HydrationEventKind
 {

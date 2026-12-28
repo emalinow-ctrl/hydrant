@@ -43,6 +43,7 @@ internal static class TortureHarness
         long totalCancelsIssued = 0;
         long totalAborted = 0;
         long totalIoErrors = 0;
+        var errorCounts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         var sw = Stopwatch.StartNew();
 
         for (int round = 1; round <= rounds; round++)
@@ -83,7 +84,15 @@ internal static class TortureHarness
                         Interlocked.Increment(ref totalReads);
                         if (outcome.CancelIssued) Interlocked.Increment(ref totalCancelsIssued);
                         if (outcome.Aborted) Interlocked.Increment(ref totalAborted);
-                        if (outcome.UnexpectedError) Interlocked.Increment(ref totalIoErrors);
+                        if (outcome.UnexpectedError)
+                        {
+                            long errNum = Interlocked.Increment(ref totalIoErrors);
+                            errorCounts.AddOrUpdate($"{outcome.ErrorWhere} Win32 error {outcome.ErrorCode}", 1, (_, n) => n + 1);
+                            if (errNum <= 10)
+                            {
+                                Console.Error.WriteLine($"  ERR#{errNum}: {entry.RelativePath} size={entry.Size} off={offset} len={len} cancel={shouldCancel} where={outcome.ErrorWhere} code={outcome.ErrorCode}");
+                            }
+                        }
                     }
                 });
             }
@@ -122,6 +131,7 @@ internal static class TortureHarness
                 if (!string.Equals(actualSha, entry.Sha256Hex, StringComparison.OrdinalIgnoreCase))
                 {
                     Console.Error.WriteLine($"SHA-256 MISMATCH: {entry.RelativePath} expected={entry.Sha256Hex} actual={actualSha}");
+                    DescribeMismatch(store, entry, fullPath);
                     hashMismatches++;
                 }
 
@@ -147,6 +157,10 @@ internal static class TortureHarness
         }
 
         sw.Stop();
+        foreach (var kv in errorCounts.OrderByDescending(kv => kv.Value))
+        {
+            Console.Error.WriteLine($"UNEXPECTED: {kv.Value} x {kv.Key}");
+        }
         Console.WriteLine(
             $"Torture finished in {sw.Elapsed.TotalSeconds:F2}s: reads={totalReads} cancels={totalCancelsIssued} aborted={totalAborted} " +
             $"ioErrors={totalIoErrors} hashMismatches={hashMismatches} stateErrors={stateErrors}");
@@ -154,7 +168,60 @@ internal static class TortureHarness
         return (totalIoErrors == 0 && hashMismatches == 0 && stateErrors == 0) ? 0 : 1;
     }
 
-    private readonly record struct ReadOutcome(bool CancelIssued, bool Aborted, bool UnexpectedError);
+    /// <summary>Prints which 4 KB pages differ and what they hold, to tell zeros from shifted or foreign bytes.</summary>
+    private static void DescribeMismatch(ContentAddressedStore store, StoreManifestEntry entry, string fullPath)
+    {
+        try
+        {
+            byte[] expected = store.ReadRangeAsync(entry.Sha256Hex, 0, (int)entry.Size, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            byte[] actual = File.ReadAllBytes(fullPath);
+            Console.Error.WriteLine($"  sizes: expected={expected.Length} actual={actual.Length}");
+            int pages = (Math.Max(expected.Length, actual.Length) + 4095) / 4096;
+            int shown = 0;
+            int bad = 0;
+            for (int p = 0; p < pages; p++)
+            {
+                int start = p * 4096;
+                int eLen = Math.Clamp(expected.Length - start, 0, 4096);
+                int aLen = Math.Clamp(actual.Length - start, 0, 4096);
+                var e = expected.AsSpan(start, eLen);
+                var a = actual.AsSpan(start, aLen);
+                if (e.SequenceEqual(a))
+                {
+                    continue;
+                }
+                bad++;
+                if (shown++ >= 8)
+                {
+                    continue;
+                }
+                int firstDiff = 0;
+                while (firstDiff < Math.Min(eLen, aLen) && e[firstDiff] == a[firstDiff]) firstDiff++;
+                bool allZero = !a.ContainsAnyExcept((byte)0);
+                int shift = FindShift(expected, a[firstDiff..]);
+                Console.Error.WriteLine(
+                    $"  page {p} (offset {start}): first diff at +{firstDiff}, actual all zeros={allZero}" +
+                    (shift == int.MinValue ? ", not found elsewhere in the file" : $", actual bytes match expected at offset {shift}"));
+            }
+            Console.Error.WriteLine($"  {bad} of {pages} pages differ");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"  could not describe mismatch: {ex.Message}");
+        }
+    }
+
+    private static int FindShift(byte[] expected, ReadOnlySpan<byte> actualPage)
+    {
+        if (actualPage.Length < 64 || !actualPage.ContainsAnyExcept((byte)0))
+        {
+            return int.MinValue;
+        }
+        int idx = expected.AsSpan().IndexOf(actualPage[..64]);
+        return idx < 0 ? int.MinValue : idx;
+    }
+
+    private readonly record struct ReadOutcome(bool CancelIssued, bool Aborted, bool UnexpectedError, string? ErrorWhere = null, int ErrorCode = 0);
 
     private static unsafe ReadOutcome ExecuteOverlappedRead(
         string fullPath,
@@ -174,19 +241,21 @@ internal static class TortureHarness
 
         if (handle == Kernel32Native.InvalidHandleValue)
         {
-            return new ReadOutcome(false, false, true);
+            return new ReadOutcome(false, false, true, "CreateFileW", Marshal.GetLastPInvokeError());
         }
 
         nint ev = Kernel32Native.CreateEventW(null, true, false, null);
         if (ev == 0)
         {
             Kernel32Native.CloseHandle(handle);
-            return new ReadOutcome(false, false, true);
+            return new ReadOutcome(false, false, true, "CreateEventW", Marshal.GetLastPInvokeError());
         }
 
         bool cancelIssued = false;
         bool aborted = false;
         bool unexpected = false;
+        string? errorWhere = null;
+        int errorCode = 0;
         bool handleClosed = false;
 
         try
@@ -221,6 +290,8 @@ internal static class TortureHarness
                             if (cancelErr != Kernel32Native.ERROR_NOT_FOUND)
                             {
                                 unexpected = true;
+                                errorWhere = "CancelIoEx";
+                                errorCode = cancelErr;
                             }
                         }
                     }
@@ -236,6 +307,8 @@ internal static class TortureHarness
                         else
                         {
                             unexpected = true;
+                            errorWhere = "GetOverlappedResult";
+                            errorCode = waitErr;
                         }
                     }
                 }
@@ -248,6 +321,8 @@ internal static class TortureHarness
                     else
                     {
                         unexpected = true;
+                        errorWhere = "ReadFile";
+                        errorCode = err;
                     }
                 }
             }
@@ -261,6 +336,6 @@ internal static class TortureHarness
             Kernel32Native.CloseHandle(ev);
         }
 
-        return new ReadOutcome(cancelIssued, aborted, unexpected);
+        return new ReadOutcome(cancelIssued, aborted, unexpected, errorWhere, errorCode);
     }
 }

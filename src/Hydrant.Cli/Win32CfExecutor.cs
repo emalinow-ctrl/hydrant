@@ -19,7 +19,9 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
                 Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA,
                 ConnectionKey = context.ConnectionKey,
                 TransferKey = context.TransferKey,
-                CorrelationVector = (void*)context.CorrelationVectorPtr,
+                // Never pass the callback's CorrelationVector here: it points into memory that is
+                // only valid while the callback runs, and transfers happen later on a worker thread.
+                CorrelationVector = null,
                 SyncStatus = null,
                 RequestKey = context.RequestKey,
             };
@@ -50,7 +52,7 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
             Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA,
             ConnectionKey = context.ConnectionKey,
             TransferKey = context.TransferKey,
-            CorrelationVector = (void*)context.CorrelationVectorPtr,
+            CorrelationVector = null,
             SyncStatus = null,
             RequestKey = context.RequestKey,
         };
