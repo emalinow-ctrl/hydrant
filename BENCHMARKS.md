@@ -31,14 +31,16 @@ Because the server runs on the same machine, these numbers show each tool's own 
 
 ### Windows 11
 
-Pending. These results need a run on a Windows 11 PC. See [Run it yourself](#run-it-yourself).
+Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 7 5800X3D 8-Core Processor, 32 GB of memory, Hydrant 0.7.0, rclone v1.76.1. Every tool returned the correct bytes.
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Hydrant | | | | | | |
-| rclone, no cache | | | | | | |
-| rclone, full cache | | | | | | |
-| Download first | | | | | | |
+| Hydrant | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
+| rclone, no cache | 208 | 2.3 | 23.5 | 27.0 | 539.5 | 0 |
+| rclone, full cache | 195 | 3.3 | 13.4 | 153.0 | 1,273.9 | 0 |
+| Download first | 4,649 | 0.1 | 1,138.5 | 4,068.5 | 7,907.8 | 2,048 |
+
+As on the server runner, `rclone, full cache` reported 0 MB on disk because rclone was still flushing its sparse cache directory when the script measured it.
 
 ### GitHub's Windows Server runner
 
@@ -64,12 +66,10 @@ Hosted runners vary from run to run, rclone's full cache most of all, so treat a
 
 ### What these numbers say
 
-- **Hydrant is ready the fastest.** The file appears in 77 ms, about three times sooner than either rclone mount, and the download takes over 8 seconds before the first byte.
-- **Hydrant reads are much slower than rclone's.** Each 64 KB read takes about 15 to 45 ms, where rclone takes 2 to 6 ms. Sequential reads run at about 6 MB/s, against more than 500 MB/s for rclone. The bytes are always correct, but closing this gap is first on the [roadmap](ROADMAP.md#up-next-speed).
-- **Disk use is the same for Hydrant and rclone's full cache.** Both store only the parts that were read, about 260 MB here. rclone with no cache stores nothing but rereads everything. The download stores the whole 2 GB.
-- **Warm reads are where caching pays.** rclone's full cache and the local download are fastest the second time. Once data is on disk, Hydrant's warm reads would be expected to run near local disk speed, so the low warm number points to the same problem.
-
-Runner results are useful for spotting changes between commits. They aren't a stand-in for a desktop PC, so the Windows 11 table is the one to quote.
+- **Hydrant is ready the fastest.** The file appears in 98 ms on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 4.6–15.9 seconds before the first byte.
+- **On Windows 11, Hydrant's random reads are competitive, while first-read and sequential lag badly.** Hydrant's cold random 64 KB reads hit 19.4 MB/s (~3.2 ms/read), ahead of `rclone, full cache` (13.4 MB/s) and close to `rclone, no cache` (23.5 MB/s), and warm random reads hit 142.8 MB/s (right behind `rclone, full cache` at 153.0 MB/s). The big gaps are **First 64 KB** (15.9 ms vs 2.3 ms) and **Sequential** (39.1 MB/s vs 1,273.9 MB/s). Closing these gaps is first on the [roadmap](ROADMAP.md#up-next-speed).
+- **Disk use stays proportional to bytes read.** Hydrant stores only the parts that were read (~267 MB for the 256 MB sequential + 200 × 64 KB random workload). rclone with no cache stores nothing but rereads everything. The download stores the whole 2 GB.
+- **Server runner vs. desktop Windows 11.** The hosted Windows Server runner is much slower on Hydrant's per-chunk path (1.5 MB/s cold random, 4.0 MB/s warm random, 5.7 MB/s sequential) than desktop Windows 11, so the Windows 11 table is the one to quote while the runner tracks regressions between commits.
 
 ## Run it yourself
 
