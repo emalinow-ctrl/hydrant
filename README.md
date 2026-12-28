@@ -97,7 +97,7 @@ Every push runs on Linux and Windows in GitHub Actions:
 
 - **Read-only.** Hydrant hydrates files. It doesn't upload changes or sync both ways.
 - **Windows only** for mounting. The core logic and its tests also run on Linux.
-- **Unaligned reads under the `partial` policy.** Windows can refuse reads at odd offsets while part of a file is still in the cloud (error 327). Use `--policy full` for programs that read at arbitrary offsets. The [Field Guide](docs/cldflt-field-guide.md) explains why.
+- **Unaligned reads under persistent `partial`/`progressive` policies.** When hydrated ranges are persisted directly in NTFS sparse extents, Windows `cldflt.sys` can refuse reads at odd offsets crossing into unhydrated space (Win32 error `327`). Passing `--streaming` (with optional `--cache-dir` for persistent local caching) bypasses this bug cleanly on stock Windows 11, or use `--policy full`. The [Field Guide](docs/cldflt-field-guide.md) explains why.
 - **The cryptography hasn't been independently reviewed.** It uses the standard algorithms built into .NET, but treat the encrypted and signed modes as experimental until someone outside the project has checked them.
 
 ---

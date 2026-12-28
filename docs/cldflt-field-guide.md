@@ -116,9 +116,22 @@ On Windows 11, `cldflt.sys` has a sharp kernel quirk when a placeholder is **par
   5. `cldflt.sys` sends `FETCH_DATA [45056..+8192]`, your provider calls `CfExecute(TRANSFER_DATA)` which returns **`S_OK`**, and **`ReadFile` still fails in the caller with Win32 error `327` (`ERROR_OFFSET_ALIGNMENT_VIOLATION` / `STATUS_INVALID_OFFSET_ALIGNMENT`)**! Reading at `42,904` (`% 4 == 0`) or `45,056` (`% 4096 == 0`) succeeds.
   6. Similarly, overlapped (`FILE_FLAG_OVERLAPPED`) unaligned reads on partially-hydrated files whose logical size is not a multiple of 4 KB (e.g., `4,097` bytes) can fail in the caller with Win32 error `379` (`ERROR_CLOUD_FILE_NOT_SUPPORTED`).
 
+**Live Windows 11 (`10.0.26200`) policy matrix for both repros:**
+
+| Policy & Modifier | Sync odd offset (`42,905`) | Async overlapped odd offset (`3,901`) |
+|---|---|---|
+| `PARTIAL` | FAIL (`Win32 327`) | FAIL (`Win32 327`) |
+| `PROGRESSIVE` | FAIL (`Win32 327`) | FAIL (`Win32 327`) |
+| **`PARTIAL` + `STREAMING_ALLOWED` (`--streaming`)** | **PASS (byte-exact)** | **PASS (byte-exact)** |
+| **`PROGRESSIVE` + `STREAMING_ALLOWED` (`--streaming`)** | **PASS (byte-exact)** | **PASS (byte-exact)** |
+| `FULL` | PASS (byte-exact) | PASS (byte-exact) |
+
+This proves error `327` lives specifically in `cldflt.sys`'s **persistent NTFS sparse-extent stitching path**, not in on-demand hydration itself.
+
 **Practical guidance:**
-- Use `CF_HYDRATION_POLICY_PARTIAL` when your consumers read 4 KB-aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders) and you want zero background hydration.
-- Use `CF_HYDRATION_POLICY_FULL` (or `PROGRESSIVE` where supported) when arbitrary Win32 callers issue unaligned byte-offset `ReadFile` calls across partially-hydrated files.
+- Pass `--streaming` (`CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED`) on `partial` or `progressive` mounts to eliminate Win32 `327` completely in pure user mode on stock Windows 11. Pair it with `--cache-dir <path>` if you still want persistent local disk caching across reboots.
+- Omit `--streaming` under `CF_HYDRATION_POLICY_PARTIAL` only when your consumers read 4 KB-aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders) and you specifically need hydrated extents stored inside the NTFS placeholder itself.
+- Use `CF_HYDRATION_POLICY_FULL` if you need NTFS-native persistence and arbitrary unaligned `ReadFile` calls without `--streaming` or `--cache-dir`.
 
 ---
 
