@@ -2,7 +2,7 @@
  * hydrantflt.c
  *
  * Experimental Windows File System Minifilter layered above cldflt.sys
- * (Altitude 180501 > cldflt.sys 180451).
+ * (Altitude 370050 > cldflt.sys 180451).
  *
  * Purpose:
  *   Work around Microsoft cldflt.sys Win32 Error 327 (STATUS_INVALID_OFFSET_ALIGNMENT)

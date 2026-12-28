@@ -37,7 +37,7 @@ Dependencies   = "FltMgr"
 ServiceType    = 2      ; SERVICE_FILE_SYSTEM_DRIVER
 StartType      = 3      ; SERVICE_DEMAND_START (manual load only)
 ErrorControl   = 1      ; SERVICE_ERROR_NORMAL
-LoadOrderGroup = "FSFilter HSM"
+LoadOrderGroup = "FSFilter Activity Monitor"
 AddReg         = HydrantFlt.AddRegistry
 
 [HydrantFlt.AddRegistry]
@@ -61,5 +61,5 @@ ServiceDescription  = "Hydrant Experimental Cloud Files Read-Alignment Minifilte
 ServiceName         = "hydrantflt"
 DiskId1             = "Hydrant Minifilter Installation Disk"
 DefaultInstance     = "HydrantFlt Instance"
-Instance1.Altitude  = "180501"
+Instance1.Altitude  = "370050"
 Instance1.Flags     = 0x0

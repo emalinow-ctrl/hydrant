@@ -1,6 +1,6 @@
 # `hydrantflt.sys` (Experimental Cloud Files Read-Alignment Minifilter)
 
-`hydrantflt.sys` is an experimental Windows File System Minifilter (`fltmgr.sys`) attached at altitude **`180501`** — strictly above Microsoft's `cldflt.sys` (`180451`) — to eliminate Win32 Error `327` (`STATUS_INVALID_OFFSET_ALIGNMENT`) on persistent `CF_HYDRATION_POLICY_PARTIAL` and `PROGRESSIVE` placeholders.
+`hydrantflt.sys` is an experimental Windows File System Minifilter (`fltmgr.sys`) attached at altitude **`370050`** (`FSFilter Activity Monitor`) — strictly above Microsoft's `cldflt.sys` (`180451`) — to eliminate Win32 Error `327` (`STATUS_INVALID_OFFSET_ALIGNMENT`) on persistent `CF_HYDRATION_POLICY_PARTIAL` and `PROGRESSIVE` placeholders.
 
 > **Note:** For stock Windows 11 machines without Test Signing, you do **not** need this driver: passing `--streaming` (optionally paired with `--cache-dir <path>` for persistent local caching) already eliminates Error `327` in pure user mode. Use `hydrantflt.sys` only when you specifically need **NTFS-native persistent partial hydration** *and* arbitrary odd-offset `ReadFile` calls.
 
@@ -42,7 +42,7 @@ To also test-sign `hydrantflt.sys` with a local self-signed certificate:
    ```powershell
    rundll32.exe setupapi,InstallHinfSection DefaultInstall 132 .\drivers\hydrantflt\bin\x64\hydrantflt.inf
    fltmc load hydrantflt
-   fltmc instances   # verify HydrantFlt Instance at altitude 180501 above cldflt (180451)
+   fltmc instances   # verify HydrantFlt Instance at altitude 370050 above cldflt (180451)
    ```
 5. Unload cleanly when finished:
    ```powershell
