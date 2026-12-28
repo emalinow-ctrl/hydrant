@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How Hydrant works
+    url: https://github.com/emalinow-ctrl/hydrant/blob/main/docs/how-it-works.md
+    about: Architecture, benchmarks and kernel details.
+  - name: The cldflt.sys Field Guide
+    url: https://github.com/emalinow-ctrl/hydrant/blob/main/docs/cldflt-field-guide.md
+    about: Answers to most "why does Windows do that?" questions.

@@ -84,6 +84,9 @@ jobs:
     name: Publish GitHub Release
     needs: build-nativeaot
     runs-on: ubuntu-latest
+    env:
+      # Job-level so the step's `if` can see it; a step's own env isn't visible to its `if`.
+      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -103,8 +106,6 @@ jobs:
       - name: Optional Publish Hydrant.CfApi to NuGet.org
         if: env.NUGET_API_KEY != ''
         shell: bash
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
           dotnet nuget push "dist/Hydrant.CfApi.*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
