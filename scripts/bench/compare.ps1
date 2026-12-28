@@ -221,6 +221,7 @@ function Test-RcloneMount([string] $mode, [int64[]] $offsets) {
     $cache = Join-Path $WorkDir "rclone-cache-$mode"
     if (Test-Path $cache) { Remove-Item $cache -Recurse -Force }
     $drive = "$($DriveLetter):"
+    if (Test-Path "$drive\") { throw "Drive $drive is already in use. Pick another with -DriveLetter." }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process $Rclone -ArgumentList @("mount", ":http:", $drive, "--http-url", $Url, "--read-only",
             "--vfs-cache-mode", $mode, "--cache-dir", $cache, "--dir-cache-time", "1h", "--no-console") `
@@ -228,11 +229,13 @@ function Test-RcloneMount([string] $mode, [int64[]] $offsets) {
     try {
         $file = "$drive\bench.bin"
         $ready = Wait-ForFile $file $sw
+        if ($p.HasExited) { throw "rclone mount exited early; see rclone-$mode.err" }
         $r = Invoke-Workload $file $offsets
         $r | Add-Member ready_ms $ready -PassThru | Add-Member disk_mb (Get-FolderAllocatedMB $cache) -PassThru
     } finally {
         Stop-Quietly $p
-        Start-Sleep -Milliseconds 500
+        $deadline = (Get-Date).AddSeconds(20)
+        while ((Test-Path "$drive\") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
     }
 }
 
@@ -332,3 +335,4 @@ foreach ($k in $results.Keys) {
 }
 Write-Host ""
 Write-Host "Saved $OutFile"
+$global:LASTEXITCODE = 0
