@@ -125,6 +125,8 @@ NTSTATUS DriverEntry(
     NTSTATUS status;
     UNREFERENCED_PARAMETER(RegistryPath);
 
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
     status = FltRegisterFilter(DriverObject, &gFilterRegistration, &gFilterHandle);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -287,6 +289,17 @@ static NTSTATUS HydrantReadViaSyncHandle(
         return status;
     }
 
+    /*
+     * Defense against rename/symlink TOCTOU between Create and Read:
+     * verify the reopened handle resolves to the exact same NTFS stream (FsContext).
+     */
+    if (syncFileObj->FsContext == NULL ||
+        syncFileObj->FsContext != FltObjects->FileObject->FsContext) {
+        ObDereferenceObject(syncFileObj);
+        FltClose(syncHandle);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+
     status = FltReadFile(
         FltObjects->Instance,
         syncFileObj,
@@ -332,16 +345,26 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
+    /* Require read access on the caller's FileObject. */
+    if (FltObjects->FileObject == NULL || !FltObjects->FileObject->ReadAccess) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
     reqLen = iopb->Parameters.Read.Length;
     if (reqLen == 0 || reqLen > HYDRANT_MAX_BOUNCE_BYTES) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     reqOffset = iopb->Parameters.Read.ByteOffset.QuadPart;
-    if (reqOffset < 0 ||
-        (iopb->Parameters.Read.ByteOffset.LowPart == FILE_USE_FILE_POINTER_POSITION &&
-         iopb->Parameters.Read.ByteOffset.HighPart == -1)) {
+    if (iopb->Parameters.Read.ByteOffset.LowPart == FILE_USE_FILE_POINTER_POSITION &&
+        iopb->Parameters.Read.ByteOffset.HighPart == -1) {
         reqOffset = FltObjects->FileObject->CurrentByteOffset.QuadPart;
+    }
+
+    /* Guard against negative offsets and 64-bit integer overflow in alignment rounding. */
+    if (reqOffset < 0 ||
+        (ULONGLONG)reqOffset > ((ULONGLONG)MAXLONGLONG - (ULONGLONG)HYDRANT_MAX_BOUNCE_BYTES - (2ULL * HYDRANT_PAGE_SIZE))) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
     /* Already 4 KB aligned on both offset and length -> pass straight to cldflt.sys. */
@@ -394,20 +417,28 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
     }
     alignedLen = (ULONG)alignedSpan;
 
-    /* Lock caller's buffer before allocating or reading. */
+    /*
+     * Safely resolve caller's destination buffer:
+     *   - If an MDL is already present, map it with MdlMappingNoExecute.
+     *   - If RequestorMode == UserMode, lock the user buffer into an MDL via
+     *     FltLockUserBuffer. NEVER fall back to a raw UserMode ReadBuffer pointer
+     *     (prevents kernel BSOD / arbitrary kernel write / VirtualFree TOCTOU).
+     *   - If RequestorMode == KernelMode with no MDL, ReadBuffer is a kernel pointer.
+     */
     if (iopb->Parameters.Read.MdlAddress != NULL) {
         callerBuf = MmGetSystemAddressForMdlSafe(
             iopb->Parameters.Read.MdlAddress,
             NormalPagePriority | MdlMappingNoExecute);
+    } else if (Data->RequestorMode == KernelMode) {
+        callerBuf = iopb->Parameters.Read.ReadBuffer;
     } else {
         status = FltLockUserBuffer(Data);
-        if (NT_SUCCESS(status) && iopb->Parameters.Read.MdlAddress != NULL) {
-            callerBuf = MmGetSystemAddressForMdlSafe(
-                iopb->Parameters.Read.MdlAddress,
-                NormalPagePriority | MdlMappingNoExecute);
-        } else {
-            callerBuf = iopb->Parameters.Read.ReadBuffer;
+        if (!NT_SUCCESS(status) || iopb->Parameters.Read.MdlAddress == NULL) {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
+        callerBuf = MmGetSystemAddressForMdlSafe(
+            iopb->Parameters.Read.MdlAddress,
+            NormalPagePriority | MdlMappingNoExecute);
     }
 
     if (callerBuf == NULL) {
@@ -422,6 +453,9 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
     if (bounceBuf == NULL) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
+
+    /* Zero pool memory so uninitialized kernel heap bytes can never leak to user mode. */
+    RtlZeroMemory(bounceBuf, alignedLen);
 
     readOffset.QuadPart = (LONGLONG)alignedStart;
 
@@ -453,7 +487,10 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
             &bytesRead);
     }
 
-    if (NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status) && status != STATUS_PENDING) {
+        if (bytesRead > alignedLen) {
+            bytesRead = alignedLen;
+        }
         if (bytesRead > headPad) {
             ULONG avail = bytesRead - headPad;
             copyLen = (avail < reqLen) ? avail : reqLen;
