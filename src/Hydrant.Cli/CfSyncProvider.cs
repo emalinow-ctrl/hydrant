@@ -19,7 +19,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
     public const string ProviderName = "Hydrant";
-    public const string ProviderVersion = "0.6.0";
+    public const string ProviderVersion = "0.7.0";
 
     private const uint FileAttributeDirectory = 0x10;
     private const uint FileAttributeNormal = 0x80;
@@ -33,6 +33,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly CF_HYDRATION_POLICY_PRIMARY _policy;
     private readonly bool _lazyTreeEnabled;
     private readonly bool _validateDataEnabled;
+    private readonly Action? _onFileClosed;
     private readonly HydrationCoordinator _coordinator;
     private readonly DataValidationVerifier _verifier;
     private readonly ConcurrentDictionary<string, string> _shaToPath = new(StringComparer.OrdinalIgnoreCase);
@@ -56,7 +57,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         CF_HYDRATION_POLICY_PRIMARY policy,
         int workers = 16,
         bool lazyTree = false,
-        bool validateData = false)
+        bool validateData = false,
+        Action? onFileClosed = null)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -66,6 +68,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _policy = policy;
         _lazyTreeEnabled = lazyTree;
         _validateDataEnabled = validateData;
+        _onFileClosed = onFileClosed;
         _verifier = new DataValidationVerifier(_blobStore);
         _coordinator = new HydrationCoordinator(
             _blobStore,
@@ -269,7 +272,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     public unsafe void Connect()
     {
         _selfHandle = GCHandle.Alloc(this);
-        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[7];
+        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[8];
         int idx = 0;
         callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
@@ -292,6 +295,14 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             {
                 Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_VALIDATE_DATA,
                 Callback = CfCallbackBridge.ValidateDataPtr,
+            };
+        }
+        if (_onFileClosed is not null)
+        {
+            callbacks[idx++] = new CF_CALLBACK_REGISTRATION
+            {
+                Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+                Callback = CfCallbackBridge.CloseCompletionPtr,
             };
         }
         if (_lazyTreeEnabled)
@@ -566,6 +577,14 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     public void OnDehydrate(in CF_CALLBACK_INFO info, in CF_CALLBACK_DEHYDRATE parameters)
     {
         Win32CfExecutor.AckDehydrate(in info, CloudStatus.STATUS_SUCCESS);
+    }
+
+    public void OnFileCloseCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_CLOSE_COMPLETION parameters)
+    {
+        if ((parameters.Flags & CF_CALLBACK_CLOSE_COMPLETION_FLAGS.CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) == 0)
+        {
+            _onFileClosed?.Invoke();
+        }
     }
 
     public unsafe void OnValidateData(in CF_CALLBACK_INFO info, in CF_CALLBACK_VALIDATE_DATA parameters)

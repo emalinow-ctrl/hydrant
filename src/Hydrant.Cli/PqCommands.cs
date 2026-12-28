@@ -129,9 +129,19 @@ internal static class PqCommands
             Console.Error.WriteLine("Usage: hydrant mount-pq <file.hpq|https://url/file.hpq> <syncRootPath> <recipient.pqkey> [--policy partial|progressive|full] [--token BEARER] [--require-signature signer.sigpub]");
             return 1;
         }
+        return Program.RunSingleMountCommand("mount-pq", args);
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    internal static (PqContainerBlobStore Store, string SourceLabel, string SyncRoot) OpenPqStore(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            throw new ArgumentException("Usage: mount-pq <file.hpq|https://url/file.hpq> <syncRootPath> <recipient.pqkey>");
+        }
         if (!EnforceMountSignatureIfRequired(args[0], args))
         {
-            return 2;
+            throw new InvalidOperationException("Signature verification failed.");
         }
         var key = PqKeyMaterial.Deserialize(File.ReadAllBytes(args[2]));
         IRangeSource source = Uri.TryCreate(args[0], UriKind.Absolute, out Uri? uri) &&
@@ -139,8 +149,8 @@ internal static class PqCommands
             ? HttpRangeSource.OpenAsync(uri, bearerToken: Program.FindOptionValue(args, "--token")).GetAwaiter().GetResult()
             : new FileRangeSource(args[0]);
 
-        using var store = PqContainerBlobStore.OpenAsync(source, key).GetAwaiter().GetResult();
+        var store = PqContainerBlobStore.OpenAsync(source, key).GetAwaiter().GetResult();
         Console.WriteLine($"Opened post-quantum container '{store.FileName}' ({store.PlainSize:N0} bytes); only 64 KB ciphertext pages touched by reads will be fetched.");
-        return Program.ServeSyncRootPublic(args[1], store, store.Manifest, args);
+        return (store, args[0], args[1]);
     }
 }

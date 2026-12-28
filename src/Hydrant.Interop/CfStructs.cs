@@ -167,6 +167,12 @@ public unsafe struct CF_CALLBACK_FETCH_PLACEHOLDERS
     public char* Pattern;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public struct CF_CALLBACK_CLOSE_COMPLETION
+{
+    public CF_CALLBACK_CLOSE_COMPLETION_FLAGS Flags;
+}
+
 [StructLayout(LayoutKind.Explicit)]
 public struct CF_CALLBACK_PARAMETERS
 {
@@ -184,6 +190,9 @@ public struct CF_CALLBACK_PARAMETERS
 
     [FieldOffset(8)]
     public CF_CALLBACK_FETCH_PLACEHOLDERS FetchPlaceholders;
+
+    [FieldOffset(8)]
+    public CF_CALLBACK_CLOSE_COMPLETION CloseCompletion;
 
     [FieldOffset(8)]
     public CF_CALLBACK_DEHYDRATE Dehydrate;
@@ -441,6 +450,7 @@ public static unsafe class CfAbi
         lines.Add($"paramsize.AckDehydrate={AckDehydrateParamSize}");
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.ValidateData={Off(&cbp, &cbp.ValidateData)}");
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders={Off(&cbp, &cbp.FetchPlaceholders)}");
+        lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.CloseCompletion={Off(&cbp, &cbp.CloseCompletion)}");
         lines.Add($"offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders={Off(&cop, &cop.TransferPlaceholders)}");
 
         lines.Add($"sizeof.CF_PLACEHOLDER_STANDARD_INFO={sizeof(CF_PLACEHOLDER_STANDARD_INFO)}");

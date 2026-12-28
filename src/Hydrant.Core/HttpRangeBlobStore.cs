@@ -102,7 +102,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(30),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.6.0 (+https://github.com/emalinow-ctrl/hydrant)");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.7.0 (+https://github.com/emalinow-ctrl/hydrant)");
         if (!string.IsNullOrWhiteSpace(bearerToken))
         {
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken.Trim());

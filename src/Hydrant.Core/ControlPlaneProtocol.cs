@@ -1,0 +1,215 @@
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Hydrant.Core;
+
+public sealed class MountSummaryDto
+{
+    public string SyncRoot { get; set; } = string.Empty;
+    public string Kind { get; set; } = string.Empty;
+    public string Source { get; set; } = string.Empty;
+    public string Policy { get; set; } = string.Empty;
+    public string Mode { get; set; } = string.Empty;
+    public bool LazyTree { get; set; }
+    public bool ValidateData { get; set; }
+    public long RequestedBytes { get; set; }
+    public long TransferredBytes { get; set; }
+    public long CancelledBytesSkipped { get; set; }
+    public long Failures { get; set; }
+    public long CacheHits { get; set; }
+    public long CacheMisses { get; set; }
+    public long QuotaEvictions { get; set; }
+    public long ValidatedChunks { get; set; }
+}
+
+public sealed class DaemonStatusDto
+{
+    public string Version { get; set; } = "0.7.0";
+    public long UptimeSeconds { get; set; }
+    public int ActiveMountCount { get; set; }
+    public List<MountSummaryDto> Mounts { get; set; } = [];
+}
+
+public sealed class ControlRequestDto
+{
+    public string Action { get; set; } = "status";
+    public string[] Args { get; set; } = [];
+    public string? SyncRoot { get; set; }
+    public bool Unregister { get; set; }
+}
+
+public sealed class ControlActionDto
+{
+    public bool Ok { get; set; }
+    public string Action { get; set; } = string.Empty;
+    public string Message { get; set; } = string.Empty;
+}
+
+public sealed class MountEntryConfigDto
+{
+    public string Command { get; set; } = "mount";
+    public string[] Args { get; set; } = [];
+}
+
+public sealed class MountConfigFileDto
+{
+    public List<MountEntryConfigDto> Mounts { get; set; } = [];
+}
+
+[JsonSourceGenerationOptions(
+    WriteIndented = false,
+    PropertyNameCaseInsensitive = true,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(MountSummaryDto))]
+[JsonSerializable(typeof(DaemonStatusDto))]
+[JsonSerializable(typeof(ControlRequestDto))]
+[JsonSerializable(typeof(ControlActionDto))]
+[JsonSerializable(typeof(MountEntryConfigDto))]
+[JsonSerializable(typeof(MountConfigFileDto))]
+public sealed partial class ControlPlaneJsonContext : JsonSerializerContext
+{
+}
+
+public interface IControlPlaneHandler
+{
+    DaemonStatusDto GetStatus();
+    ControlActionDto AddMount(string[] commandAndArgs);
+    ControlActionDto RemoveMount(string syncRoot, bool unregister);
+    ControlActionDto DehydrateAll();
+    ControlActionDto RequestStop();
+}
+
+/// <summary>
+/// Named-pipe IPC control plane (<c>\\.\pipe\hydrant-ctl</c> on Windows, Unix domain socket backed on Linux)
+/// enabling <c>hydrant mounts</c>, <c>hydrant mount-add</c>, <c>hydrant mount-remove</c>, and <c>hydrant ctl</c>
+/// to manage a running multi-mount daemon or Windows Service with zero TCP/HTTP attack surface.
+/// </summary>
+public sealed class ControlPlaneServer : IDisposable
+{
+    public const string DefaultPipeName = "hydrant-ctl";
+
+    private readonly string _pipeName;
+    private readonly IControlPlaneHandler _handler;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _loop;
+
+    public ControlPlaneServer(IControlPlaneHandler handler, string pipeName = DefaultPipeName)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
+        _handler = handler;
+        _pipeName = pipeName;
+        _loop = Task.Run(() => ServeLoopAsync(_cts.Token));
+    }
+
+    private async Task ServeLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await using var server = new NamedPipeServerStream(
+                    _pipeName,
+                    PipeDirection.InOut,
+                    maxNumberOfServerInstances: 4,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
+
+                string? rawLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                string responseJson = DispatchLine(rawLine);
+                byte[] respBytes = Encoding.UTF8.GetBytes(responseJson + "\n");
+                await server.WriteAsync(respBytes, ct).ConfigureAwait(false);
+                await server.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                // Keep pipe server resilient against abrupt client disconnects.
+            }
+        }
+    }
+
+    public string DispatchLine(string? rawLine)
+    {
+        if (string.IsNullOrWhiteSpace(rawLine))
+        {
+            return JsonSerializer.Serialize(
+                new ControlActionDto { Ok = false, Action = string.Empty, Message = "Empty IPC request." },
+                ControlPlaneJsonContext.Default.ControlActionDto);
+        }
+
+        string trimmed = rawLine.Trim();
+        ControlRequestDto req;
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                req = JsonSerializer.Deserialize(trimmed, ControlPlaneJsonContext.Default.ControlRequestDto)
+                    ?? new ControlRequestDto { Action = "unknown" };
+            }
+            catch (JsonException ex)
+            {
+                return JsonSerializer.Serialize(
+                    new ControlActionDto { Ok = false, Action = "invalid-json", Message = ex.Message },
+                    ControlPlaneJsonContext.Default.ControlActionDto);
+            }
+        }
+        else
+        {
+            req = new ControlRequestDto { Action = trimmed.ToLowerInvariant() };
+        }
+
+        string act = req.Action.Trim().ToLowerInvariant();
+        return act switch
+        {
+            "status" or "mounts" => JsonSerializer.Serialize(_handler.GetStatus(), ControlPlaneJsonContext.Default.DaemonStatusDto),
+            "mount-add" => JsonSerializer.Serialize(_handler.AddMount(req.Args), ControlPlaneJsonContext.Default.ControlActionDto),
+            "mount-remove" => JsonSerializer.Serialize(_handler.RemoveMount(req.SyncRoot ?? string.Empty, req.Unregister), ControlPlaneJsonContext.Default.ControlActionDto),
+            "dehydrate-all" => JsonSerializer.Serialize(_handler.DehydrateAll(), ControlPlaneJsonContext.Default.ControlActionDto),
+            "stop" => JsonSerializer.Serialize(_handler.RequestStop(), ControlPlaneJsonContext.Default.ControlActionDto),
+            _ => JsonSerializer.Serialize(
+                new ControlActionDto { Ok = false, Action = act, Message = "Unknown command. Use: status | mounts | mount-add | mount-remove | dehydrate-all | stop" },
+                ControlPlaneJsonContext.Default.ControlActionDto),
+        };
+    }
+
+    public static async Task<string> SendRequestAsync(
+        ControlRequestDto request,
+        string pipeName = DefaultPipeName,
+        int timeoutMs = 3000,
+        CancellationToken cancellationToken = default)
+    {
+        await using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await client.ConnectAsync(timeoutMs, cancellationToken).ConfigureAwait(false);
+
+        string json = JsonSerializer.Serialize(request, ControlPlaneJsonContext.Default.ControlRequestDto);
+        byte[] cmdBytes = Encoding.UTF8.GetBytes(json + "\n");
+        await client.WriteAsync(cmdBytes, cancellationToken).ConfigureAwait(false);
+        await client.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        using var reader = new StreamReader(client, Encoding.UTF8, leaveOpen: true);
+        string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+        return line ?? string.Empty;
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        try
+        {
+            _loop.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+        }
+        _cts.Dispose();
+    }
+}
