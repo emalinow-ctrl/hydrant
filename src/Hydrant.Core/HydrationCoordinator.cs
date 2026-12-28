@@ -774,6 +774,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         try
         {
+            HydrantEventSource.Log.WorkerFault(transferKey, ex.GetType().Name, ex.Message);
             string path = _files.TryGetValue(transferKey, out FileHydrationState? state)
                 ? state.LatestContext?.RelativePath ?? $"tk:{transferKey}"
                 : $"tk:{transferKey}";

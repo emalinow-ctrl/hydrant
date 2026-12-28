@@ -22,7 +22,7 @@ $exe = ".\artifacts\win-x64\hydrant.exe"
 | 22–32 s | Second terminal | Read 64 KB at 1 GiB (snippet below), then `status` again | Only the bytes you read are fetched |
 | 32–38 s | Mount terminal | Point at the `FETCH` and `XFER` lines | 4 KB-aligned, exact ranges |
 | 38–45 s | Explorer | Right-click the file, **Free up space** | Back to a cloud icon |
-| 45–58 s | Second terminal | `& $exe torture C:\Hydrant --store D:\hydrant-store --readers 64 --cancel-rate 0.35 --rounds 1 --seed 42` | 64 readers, random cancels, every SHA-256 matches |
+| 45–58 s | Terminal | Re-mount with `--policy full --hydrate-mode range`, then `& $exe torture C:\Hydrant --store D:\hydrant-store --readers 64 --cancel-rate 0.35 --rounds 1 --seed 42 --dehydrate-between-rounds` | 64 readers, random cancels, every SHA-256 matches |
 | 58–60 s | Terminal | Ctrl+C the mount, `& $exe unmount C:\Hydrant` | Clean unmount |
 
 Read snippet for 22–32 s:
