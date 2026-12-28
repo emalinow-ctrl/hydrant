@@ -147,6 +147,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
         bool shouldWake = false;
         bool directDispatch = false;
+        InFlightClaim? inlineClaim = null;
+        long inlineT1 = 0;
         FileHydrationState state;
 
         while (true)
@@ -226,7 +228,30 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             {
                 if (_useDedicatedWorkers)
                 {
-                    if (!state.WorkerOwned)
+                    if (!state.WorkerOwned &&
+                        state.InFlight.IsEmpty &&
+                        state.LiveRequests.Count <= 1 &&
+                        !_wholeFileBaseline &&
+                        aligned.Length <= Math.Max(_maxChunkSize, _maxSequentialChunkSize) &&
+                        state.ActiveDemand.ContainsRange(aligned))
+                    {
+                        // Zero-alloc inline fast path: serve synchronously right on the cldflt.sys
+                        // callback thread with 0 thread hops and 0 async state-machine allocations.
+                        state.WorkerOwned = true;
+                        state.LastPlannedEnd = aligned.End;
+                        CancellationTokenSource inlineCts = state.RentCts();
+                        inlineClaim = new InFlightClaim(aligned, inlineCts);
+                        state.InFlight.Add(aligned);
+                        state.InFlightClaims.Add(inlineClaim);
+                        if (_timing is not null)
+                        {
+                            inlineT1 = state.PendingEnqueuedTicks;
+                            state.PendingCallbackTicks = 0;
+                            state.PendingEnqueuedTicks = 0;
+                        }
+                        IncrementActiveWork();
+                    }
+                    else if (!state.WorkerOwned)
                     {
                         state.WorkerOwned = true;
                         directDispatch = true;
@@ -255,6 +280,12 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             state.Sync.Exit();
         }
 
+        if (inlineClaim is not null)
+        {
+            ServeSingleChunkInline(state, ctx, inlineClaim, t0, inlineT1);
+            return;
+        }
+
         if (directDispatch)
         {
             if (_useDedicatedWorkers)
@@ -273,6 +304,196 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         else if (shouldWake)
         {
             if (!_workChannel.Writer.TryWrite(ctx.TransferKey))
+            {
+                DecrementActiveWork();
+            }
+        }
+    }
+
+    private void ServeSingleChunkInline(
+        FileHydrationState state,
+        TransferContext ctx,
+        InFlightClaim claim,
+        long hopT0,
+        long hopT1)
+    {
+        long hopT2 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
+        int claimLength = (int)claim.Range.Length;
+        byte[] rentedBuffer = PinnedBufferPool.Rent(claimLength);
+        long startTicks = Stopwatch.GetTimestamp();
+        HttpTimingStamp? httpStamp = _timing is not null ? HttpTimingStamp.AcquireThreadLocal() : null;
+        bool handedOff = false;
+
+        try
+        {
+            int bytesRead;
+            long hopT4;
+            try
+            {
+                ValueTask<int> vt = _store.ReadRangeAsync(
+                    ctx.Sha256Hex,
+                    claim.Range.Start,
+                    rentedBuffer.AsMemory(0, claimLength),
+                    claim.Cts.Token);
+                bytesRead = vt.IsCompleted ? vt.GetAwaiter().GetResult() : vt.AsTask().GetAwaiter().GetResult();
+                hopT4 = Stopwatch.GetTimestamp();
+            }
+            catch (OperationCanceledException) when (claim.Cts.IsCancellationRequested && !_shutdownCts.IsCancellationRequested)
+            {
+                double elapsedMs = HopTimingTracker.TicksToMs(Stopwatch.GetTimestamp() - startTicks);
+                _trace.Record(new HydrationEvent(
+                    DateTimeOffset.UtcNow,
+                    HydrationEventKind.CancelledSkip,
+                    ctx.RelativePath,
+                    ctx.TransferKey,
+                    claim.Range,
+                    ByteRange.Empty,
+                    ctx.ProcessId,
+                    elapsedMs,
+                    CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                    "aborted in-flight store read"));
+                return;
+            }
+            catch (Exception ex) when (!_shutdownCts.IsCancellationRequested)
+            {
+                double elapsedMs = HopTimingTracker.TicksToMs(Stopwatch.GetTimestamp() - startTicks);
+                FailStillDemanded(state, ctx, claim.Range, ClassifyStoreFailure(ex), ex, elapsedMs);
+                return;
+            }
+
+            double readElapsedMs = HopTimingTracker.TicksToMs(hopT4 - startTicks);
+            bool fullStillDemanded = false;
+            List<ByteRange>? stillDemanded = null;
+
+            lock (state.Sync)
+            {
+                if (state.LiveRequests.Count <= 1 && state.ActiveDemand.ContainsRange(claim.Range))
+                {
+                    state.ActiveDemand.Subtract(claim.Range);
+                    state.ZeroKeyDemand.ClearRange(claim.Range);
+                    fullStillDemanded = true;
+                }
+                else
+                {
+                    stillDemanded = state.ActiveDemand.Intersect(claim.Range);
+                    for (int i = 0; i < stillDemanded.Count; i++)
+                    {
+                        ByteRange slice = stillDemanded[i];
+                        state.ActiveDemand.Subtract(slice);
+                        state.ZeroKeyDemand.ClearRange(slice);
+                    }
+                }
+            }
+
+            if (fullStillDemanded)
+            {
+                int localLength = (int)Math.Min(claim.Range.Length, Math.Max(0, bytesRead));
+                if (localLength > 0)
+                {
+                    try
+                    {
+                        int hr = _executor.TransferData(ctx, claim.Range.Start, rentedBuffer.AsMemory(0, localLength));
+                        long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
+
+                        _trace.Record(new HydrationEvent(
+                            DateTimeOffset.UtcNow,
+                            hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
+                            ctx.RelativePath,
+                            ctx.TransferKey,
+                            claim.Range,
+                            new ByteRange(claim.Range.Start, claim.Range.Start + localLength),
+                            ctx.ProcessId,
+                            readElapsedMs,
+                            hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
+                            IsRequestGone(hr) ? $"request {ctx.RequestKey} already gone" : null));
+
+                        if (_timing is not null && hr >= 0)
+                        {
+                            long hopT6 = Stopwatch.GetTimestamp();
+                            long t3 = httpStamp is not null && httpStamp.FirstByteTicks > hopT2 ? httpStamp.FirstByteTicks : hopT2;
+                            double demandMs = hopT0 > 0 && hopT1 >= hopT0 ? HopTimingTracker.TicksToMs(hopT1 - hopT0) : 0;
+                            double wakeMs = hopT1 > 0 && hopT2 >= hopT1 ? HopTimingTracker.TicksToMs(hopT2 - hopT1) : 0;
+                            double ttfbMs = t3 > hopT2 ? HopTimingTracker.TicksToMs(t3 - hopT2) : 0;
+                            double bodyMs = hopT4 >= t3 ? HopTimingTracker.TicksToMs(hopT4 - t3) : 0;
+                            double cfExecMs = hopT5 >= hopT4 ? HopTimingTracker.TicksToMs(hopT5 - hopT4) : 0;
+                            double traceMs = hopT6 >= hopT5 ? HopTimingTracker.TicksToMs(hopT6 - hopT5) : 0;
+                            long startRef = hopT0 > 0 ? hopT0 : hopT2;
+                            _timing.Record(new HopTimingSample(
+                                demandMs, wakeMs, ttfbMs, bodyMs, cfExecMs, traceMs,
+                                HopTimingTracker.TicksToMs(hopT6 - startRef), localLength));
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        FailSlice(state, ctx, claim.Range, claim.Range, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, readElapsedMs);
+                    }
+                }
+            }
+            else if (stillDemanded is { Count: > 0 })
+            {
+                for (int i = 0; i < stillDemanded.Count; i++)
+                {
+                    ByteRange slice = stillDemanded[i];
+                    int localOffset = (int)(slice.Start - claim.Range.Start);
+                    int localLength = (int)Math.Min(slice.Length, Math.Max(0, bytesRead - localOffset));
+                    if (localLength <= 0) continue;
+                    try
+                    {
+                        int hr = _executor.TransferData(ctx, slice.Start, rentedBuffer.AsMemory(localOffset, localLength));
+                        _trace.Record(new HydrationEvent(
+                            DateTimeOffset.UtcNow,
+                            hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
+                            ctx.RelativePath,
+                            ctx.TransferKey,
+                            claim.Range,
+                            new ByteRange(slice.Start, slice.Start + localLength),
+                            ctx.ProcessId,
+                            readElapsedMs,
+                            hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
+                            null));
+                    }
+                    catch (Exception ex)
+                    {
+                        FailSlice(state, ctx, claim.Range, slice, CloudStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL, ex.Message, readElapsedMs);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (!_shutdownCts.IsCancellationRequested)
+        {
+            RecordWorkerFault(state.TransferKey, ex);
+        }
+        finally
+        {
+            if (httpStamp is not null)
+            {
+                HttpTimingStamp.ReleaseThreadLocal();
+            }
+            PinnedBufferPool.Return(rentedBuffer);
+            lock (state.Sync)
+            {
+                state.InFlight.Subtract(claim.Range);
+                state.InFlightClaims.Remove(claim);
+                PruneServedRequestsLocked(state);
+                state.ReturnCts(claim.Cts);
+
+                if (!state.Retired && !state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
+                {
+                    // More demand arrived concurrently while we ran inline; keep WorkerOwned=true and hand off!
+                    handedOff = true;
+                }
+                else
+                {
+                    state.WorkerOwned = false;
+                }
+            }
+
+            if (handedOff)
+            {
+                _dedicatedQueue!.Enqueue(state);
+                _dedicatedWake!.Set();
+            }
+            else
             {
                 DecrementActiveWork();
             }
@@ -559,7 +780,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     }
 
                     int claimLength = (int)claim.Range.Length;
-                    byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(claimLength);
+                    byte[] rentedBuffer = PinnedBufferPool.Rent(claimLength);
                     long startTicks = Stopwatch.GetTimestamp();
                     HttpTimingStamp? httpStamp = _timing is not null ? new HttpTimingStamp() : null;
                     Task<ChunkReadOutcome> readTask = ExecuteStoreReadAsync(
@@ -940,7 +1161,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
     private static void CompleteClaimCleanup(FileHydrationState state, in PipelinedChunk chunk)
     {
-        ArrayPool<byte>.Shared.Return(chunk.Buffer);
+        PinnedBufferPool.Return(chunk.Buffer);
         lock (state.Sync)
         {
             state.InFlight.Subtract(chunk.Claim.Range);

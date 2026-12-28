@@ -35,6 +35,7 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
+| Hydrant (Step 4b `--http-client raw` + POH + Speed AOT) | 73 | 7.8 | 28.5 | 102.6 | 379.8 | 267 |
 | Hydrant (Step 4a `--http-client raw`) | 62 | 8.5 | 29.5 | 167.7 | 355.3 | 267 |
 | Hydrant (Step 1+2 `SocketsHttpHandler`) | 69 | 10.6 | 30.0 | 133.4 | 295.8 | 267 |
 | Hydrant (baseline) | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
@@ -56,8 +57,8 @@ Measured on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside t
 | Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.006** | **143× faster** |
 | **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **2.254** | **4.175** | 6.1× larger chunks |
 
-- **Total managed allocations (`280 MB` workload):** dropped **77.5%** (`26.1 MB` → `13.7 MB` → **`5.88 MB`** with `--http-client raw`).
-- **Hydrant CPU time per MB:** dropped **5.5×** (`12.162 ms/MB` → **`2.222 ms/MB`**).
+- **Total managed allocations (`280 MB` workload):** dropped **85%** (`26.1 MB` → `13.7 MB` → `5.88 MB` → **`3.97 MB`** with `--http-client raw` + POH `PinnedBufferPool` + inline sync fast path).
+- **Hydrant CPU time per MB:** dropped **5.6×** (`12.162 ms/MB` → **`2.163 ms/MB`**).
 - **WPR kernel correlation profile:** [`scripts/perf/hydrant.wprp`](scripts/perf/hydrant.wprp) captures `cldflt.sys`, CPU sampling, context switches, TCP/IP, `.NET 11` GC/ThreadPool/Http/Sockets, and `Hydrant-Provider` Event 8 hop timings in a single `.etl` trace.
 
 ### GitHub's Windows Server runner

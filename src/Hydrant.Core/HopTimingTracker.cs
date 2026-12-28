@@ -45,12 +45,35 @@ public sealed class HttpTimingStamp
 {
     private static readonly AsyncLocal<HttpTimingStamp?> CurrentLocal = new();
 
+    [ThreadStatic]
+    private static HttpTimingStamp? t_inlineStamp;
+
     public long FirstByteTicks;
 
     public static HttpTimingStamp? Current
     {
-        get => CurrentLocal.Value;
+        get => t_inlineStamp ?? CurrentLocal.Value;
         set => CurrentLocal.Value = value;
+    }
+
+    public static HttpTimingStamp AcquireThreadLocal()
+    {
+        HttpTimingStamp? s = t_inlineStamp;
+        if (s is null)
+        {
+            s = new HttpTimingStamp();
+            t_inlineStamp = s;
+        }
+        s.FirstByteTicks = 0;
+        return s;
+    }
+
+    public static void ReleaseThreadLocal()
+    {
+        if (t_inlineStamp is not null)
+        {
+            t_inlineStamp.FirstByteTicks = 0;
+        }
     }
 }
 
