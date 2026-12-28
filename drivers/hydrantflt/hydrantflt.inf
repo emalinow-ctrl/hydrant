@@ -1,0 +1,65 @@
+;;;
+;;; hydrantflt.inf - Experimental Hydrant Cloud Files Alignment Minifilter
+;;;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = "ActivityMonitor"
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ProviderString%
+DriverVer   = 12/28/2026,0.1.0.0
+CatalogFile = hydrantflt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir          = 12
+HydrantFlt.DriverFiles  = 12
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDescription%
+CopyFiles  = HydrantFlt.DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,HydrantFlt.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles        = HydrantFlt.DriverFiles
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x200
+
+[HydrantFlt.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\hydrantflt.sys
+Dependencies   = "FltMgr"
+ServiceType    = 2      ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 3      ; SERVICE_DEMAND_START (manual load only)
+ErrorControl   = 1      ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = "FSFilter Activity Monitor"
+AddReg         = HydrantFlt.AddRegistry
+
+[HydrantFlt.AddRegistry]
+HKR,,"SupportedFeatures",0x00010001,0x3
+HKR,"Instances","DefaultInstance",0x00000000,%DefaultInstance%
+HKR,"Instances\"%DefaultInstance%,"Altitude",0x00000000,%Instance1.Altitude%
+HKR,"Instances\"%DefaultInstance%,"Flags",0x00010001,%Instance1.Flags%
+
+[HydrantFlt.DriverFiles]
+hydrantflt.sys
+
+[SourceDisksFiles]
+hydrantflt.sys = 1,,
+
+[SourceDisksNames]
+1 = %DiskId1%,,,
+
+[Strings]
+ProviderString      = "Hydrant"
+ServiceDescription  = "Hydrant Experimental Cloud Files Read-Alignment Minifilter"
+ServiceName         = "hydrantflt"
+DiskId1             = "Hydrant Minifilter Installation Disk"
+DefaultInstance     = "HydrantFlt Instance"
+Instance1.Altitude  = "370050"
+Instance1.Flags     = 0x0
