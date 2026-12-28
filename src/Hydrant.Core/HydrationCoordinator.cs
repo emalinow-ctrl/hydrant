@@ -178,6 +178,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             }
 
             state.LatestContext = ctx;
+            state.FileSize = ctx.FileSize;
             if (ctx.RequestKey != 0)
             {
                 state.LiveRequests[ctx.RequestKey] = new LiveRequest(ctx, aligned);
@@ -186,7 +187,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             {
                 state.ZeroKeyDemand.Add(aligned);
             }
-            state.FileSize = ctx.FileSize;
             state.ActiveDemand.Add(aligned);
             if (_timing is not null)
             {
@@ -757,24 +757,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             return _maxChunkSize;
         }
 
-        if (uncovered.Start == state.LastPlannedEnd)
-        {
-            state.SequentialRunCount++;
-        }
-        else
-        {
-            state.SequentialRunCount = 0;
-        }
-
-        long adaptiveCap = state.SequentialRunCount switch
-        {
-            0 => uncovered.Length >= 262_144 ? 262_144L : _maxChunkSize,
-            1 => 262_144L,
-            2 or 3 => 1_048_576L,
-            _ => _maxSequentialChunkSize,
-        };
-
-        return Math.Clamp(adaptiveCap, _maxChunkSize, _maxSequentialChunkSize);
+        // Serve whatever cldflt.sys already requested in RequiredLength (up to 4 MiB) in one
+        // HTTP request + one CfExecute call, without over-fetching unread bytes on random 64 KB reads.
+        return Math.Clamp(uncovered.Length, _maxChunkSize, _maxSequentialChunkSize);
     }
 
     private async Task<ChunkReadOutcome> ExecuteStoreReadAsync(

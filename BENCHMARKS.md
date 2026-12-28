@@ -35,7 +35,7 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Hydrant (Step 1+2) | 60 | 54.9 | 33.2 | 149.9 | 384.3 | 267 |
+| Hydrant (Step 1+2) | 69 | 10.6 | 30.0 | 133.4 | 295.8 | 267 |
 | Hydrant (baseline) | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
 | rclone, no cache | 167 | 2.0 | 31.2 | 35.6 | 769.0 | 0 |
 | rclone, full cache | 162 | 1.6 | 16.2 | 253.7 | 1,298.2 | 138 |

@@ -159,14 +159,19 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             _shaToPath.TryAdd(entry.Sha256Hex, entry.RelativePath);
         }
 
+        // Connect callbacks BEFORE creating placeholders on disk so any reader that opens
+        // a file the microsecond it appears never stalls waiting for CfConnectSyncRoot.
         if (_lazyTreeEnabled)
         {
             _lazyTree = LazyTreeIndex.Build(manifest);
+            Connect();
             Console.WriteLine(
                 $"Registered lazy-tree sync root '{_syncRootPath}' (policy={_policy}, mode={_hydrateMode}); " +
                 $"indexed {_lazyTree.TotalFiles:N0} file(s) across {_lazyTree.TotalDirectories:N0} virtual folder(s) (0 placeholders created upfront).");
             return;
         }
+
+        Connect();
 
         var byDir = new Dictionary<string, List<StoreManifestEntry>>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in manifest.Files)
@@ -278,6 +283,10 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public unsafe void Connect()
     {
+        if (_connected)
+        {
+            return;
+        }
         _selfHandle = GCHandle.Alloc(this);
         var callbacks = stackalloc CF_CALLBACK_REGISTRATION[8];
         int idx = 0;
