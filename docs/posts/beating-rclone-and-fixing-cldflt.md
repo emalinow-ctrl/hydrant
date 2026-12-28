@@ -67,25 +67,24 @@ For users who also want **persistent local disk caching across reboots**, rewrit
 
 ---
 
-## Step 4: Solving `cldflt.sys` Win32 Error `327` and `379` — Two Ways
+## Step 4: Isolating & Fixing `cldflt.sys` Win32 Error `327` and `379`
 
-On Windows 11 (`10.0.26200`), partially-hydrated persistent placeholders fail odd-offset reads crossing from hydrated NTFS extents into unhydrated space with **Win32 Error `327`** (`STATUS_INVALID_OFFSET_ALIGNMENT`), even after `CfExecute(TRANSFER_DATA)` returns `S_OK`.
+On Windows 11 (`10.0.26200`), on-demand placeholders (`PARTIAL` and `PROGRESSIVE`) fail cached `ReadFile` calls at non-4-byte-aligned offsets (`offset % 4 != 0`) whenever the read straddles an already-resident 4 KB boundary into unhydrated space — returning **Win32 Error `327`** (`STATUS_INVALID_OFFSET_ALIGNMENT`) *even after `CfExecute(TRANSFER_DATA)` returns `S_OK`*.
 
-Testing all five `cldflt.sys` policy combinations against our deterministic repros (`73,729` B at odd sync offset `42,905`, and `4,097` B at odd overlapped async offset `3,901`) revealed a clean split:
+To rule out any `.NET` runtime involvement before filing a bug to Microsoft, I wrote a zero-dependency C++ reproduction ([`repros/msft-cldflt-327/repro_cldflt_327.cpp`](../../repros/msft-cldflt-327/repro_cldflt_327.cpp), pure `<cfapi.h>` + `cldapi.lib`) testing back-to-back straddling reads across all five policy combinations:
 
-| Policy & Modifier | Sync odd (`42,905`) | Async overlapped odd (`3,901`) |
-|---|---|---|
-| `partial` | FAIL (`Win32 327`) | FAIL (`Win32 327`) |
-| `progressive` | FAIL (`Win32 327`) | FAIL (`Win32 327`) |
-| **`partial --streaming`** | **PASS** | **PASS** |
-| **`progressive --streaming`** | **PASS** | **PASS** |
-| `full` | PASS | PASS |
+| Policy & Modifier | Back-to-back odd `@42905` (`%4==1`) | Control `@42904` (`%4==0`) | With `hydrantflt.sys` (`370050`) |
+|---|---|---|---|
+| `PARTIAL` (persistent) | FAIL (`Win32 327`, `CfExec=S_OK`) | PASS | **PASS** |
+| `PROGRESSIVE` (persistent) | FAIL (`Win32 327`, `CfExec=S_OK`) | PASS | **PASS** |
+| `PARTIAL + STREAMING` | FAIL while resident (`Win32 327`); PASS once evicted (`0 B` on NTFS) | PASS | **PASS** |
+| `PROGRESSIVE + STREAMING` | FAIL while resident (`Win32 327`); PASS once evicted (`0 B` on NTFS) | PASS | **PASS** |
+| `FULL` | PASS | PASS | **PASS** |
 
-### Fix A (User-Mode, Stock Windows 11): `--streaming` (+ optional `--cache-dir`)
-Because Error `327` lives specifically in `cldflt.sys`'s NTFS sparse-extent stitching path, passing `--streaming` eliminates it completely in pure user mode with zero kernel driver and zero Test Signing.
+The C++ probe uncovered a crucial nuance: `--streaming` (`STREAMING_ALLOWED`) avoids permanent on-disk NTFS sparse boundaries (so cold reads after Cache Manager eviction succeed), whereas back-to-back straddling reads while the first page is still resident in Cache Manager RAM hit the exact same 4-byte (`DWORD`) `ByteOffset` alignment bug inside `cldflt.sys`. On stock Windows 11, `--policy full` is the safe choice for arbitrary odd-offset readers.
 
-### Fix B (Kernel-Mode, Persistent NTFS `partial`): `hydrantflt.sys`
-For workloads that specifically want **NTFS-native persistent partial hydration** *and* arbitrary odd-offset reads, I built an experimental Windows File System Minifilter (`drivers/hydrantflt/hydrantflt.c`) attached at altitude **`370050`** (`FSFilter Activity Monitor`, strictly above `CldFlt` at `180451`):
+### Fixing `PARTIAL` & `PROGRESSIVE` in Kernel Mode: `hydrantflt.sys`
+For workloads that want **true on-demand `PARTIAL` hydration** *and* arbitrary 1-byte-unaligned reads, I built an experimental Windows File System Minifilter (`drivers/hydrantflt/hydrantflt.c`) attached at altitude **`370050`** (`FSFilter Activity Monitor`, strictly above `CldFlt` at `180451`):
 
 1. **Zero `PostCreate` overhead:** Lazily queries `FileBasicInformation` on the first unaligned cached read and caches `IsCloudPlaceholder` in `FLT_STREAM_CONTEXT`.
 2. **4 KB bounce read:** Converts Fast I/O via `FLT_PREOP_DISALLOW_FASTIO`, clamps the 4 KB-rounded read to `EndOfFile` (`FileStandardInformation`), calls `FltReadFile` downward into `cldflt.sys`, copies the exact odd slice into the caller's locked MDL, and completes the IRP with `FLT_PREOP_COMPLETE`.

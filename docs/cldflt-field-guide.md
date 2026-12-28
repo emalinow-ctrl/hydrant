@@ -116,22 +116,22 @@ On Windows 11, `cldflt.sys` has a sharp kernel quirk when a placeholder is **par
   5. `cldflt.sys` sends `FETCH_DATA [45056..+8192]`, your provider calls `CfExecute(TRANSFER_DATA)` which returns **`S_OK`**, and **`ReadFile` still fails in the caller with Win32 error `327` (`ERROR_OFFSET_ALIGNMENT_VIOLATION` / `STATUS_INVALID_OFFSET_ALIGNMENT`)**! Reading at `42,904` (`% 4 == 0`) or `45,056` (`% 4096 == 0`) succeeds.
   6. Similarly, overlapped (`FILE_FLAG_OVERLAPPED`) unaligned reads on partially-hydrated files whose logical size is not a multiple of 4 KB (e.g., `4,097` bytes) can fail in the caller with Win32 error `379` (`ERROR_CLOUD_FILE_NOT_SUPPORTED`).
 
-**Live Windows 11 (`10.0.26200`) policy matrix for both repros:**
+**Standalone C++ (`repro_cldflt_327.cpp`) Windows 11 (`10.0.26200`) policy matrix (back-to-back straddling reads while `[28,672..45,056)` is resident):**
 
-| Policy & Modifier | Sync odd offset (`42,905`) | Async overlapped odd offset (`3,901`) |
-|---|---|---|
-| `PARTIAL` | FAIL (`Win32 327`) | FAIL (`Win32 327`) |
-| `PROGRESSIVE` | FAIL (`Win32 327`) | FAIL (`Win32 327`) |
-| **`PARTIAL` + `STREAMING_ALLOWED` (`--streaming`)** | **PASS (byte-exact)** | **PASS (byte-exact)** |
-| **`PROGRESSIVE` + `STREAMING_ALLOWED` (`--streaming`)** | **PASS (byte-exact)** | **PASS (byte-exact)** |
-| `FULL` | PASS (byte-exact) | PASS (byte-exact) |
+| Policy & Modifier | Back-to-back odd `@42905` (`%4==1`) | Control `@42904` (`%4==0`) | With `drivers/hydrantflt` (`370050`) |
+|---|---|---|---|
+| `PARTIAL` | FAIL (`Win32 327`, `CfExec=S_OK`) | PASS | **PASS (byte-exact)** |
+| `PROGRESSIVE` | FAIL (`Win32 327`, `CfExec=S_OK`) | PASS | **PASS (byte-exact)** |
+| `PARTIAL` + `STREAMING_ALLOWED` | FAIL while resident (`Win32 327`); PASS once evicted (`OnDiskData=0`) | PASS | **PASS (byte-exact)** |
+| `PROGRESSIVE` + `STREAMING_ALLOWED` | FAIL while resident (`Win32 327`); PASS once evicted (`OnDiskData=0`) | PASS | **PASS (byte-exact)** |
+| `FULL` | PASS (byte-exact) | PASS | **PASS (byte-exact)** |
 
-This proves error `327` lives specifically in `cldflt.sys`'s **persistent NTFS sparse-extent stitching path**, not in on-demand hydration itself.
+This proves error `327` lives in `cldflt.sys`'s **split-read completion path whenever an `offset % 4 != 0` cached read straddles a resident 4 KB page into a newly-hydrated 4 KB page** (see [`repros/msft-cldflt-327/`](../repros/msft-cldflt-327/)). Because `STREAMING_ALLOWED` commits `0` bytes to NTFS sparse extents, it avoids permanent on-disk sparse boundaries across cache evictions, whereas persistent `PARTIAL`/`PROGRESSIVE` leaves permanent boundaries on disk.
 
 **Practical guidance:**
-- Pass `--streaming` (`CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED`) on `partial` or `progressive` mounts to eliminate Win32 `327` completely in pure user mode on stock Windows 11. Pair it with `--cache-dir <path>` if you still want persistent local disk caching across reboots.
-- Omit `--streaming` under `CF_HYDRATION_POLICY_PARTIAL` only when your consumers read 4 KB-aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders) and you specifically need hydrated extents stored inside the NTFS placeholder itself.
-- Use `CF_HYDRATION_POLICY_FULL` if you need NTFS-native persistence and arbitrary unaligned `ReadFile` calls without `--streaming` or `--cache-dir`.
+- Use `CF_HYDRATION_POLICY_PARTIAL` (with or without `--streaming`) when your consumers read 4-byte / 4-KB aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders).
+- Use `CF_HYDRATION_POLICY_FULL` on stock Windows 11 when arbitrary Win32 callers issue `offset % 4 != 0` `ReadFile` calls across partially-hydrated files.
+- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) when you want true persistent `CF_HYDRATION_POLICY_PARTIAL` *and* 100% arbitrary odd-offset sync/overlapped `ReadFile` support.
 
 ---
 

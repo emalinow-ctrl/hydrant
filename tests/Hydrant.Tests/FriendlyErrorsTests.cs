@@ -6,8 +6,8 @@ namespace Hydrant.Tests;
 public sealed class FriendlyErrorsTests
 {
     [Theory]
-    [InlineData(unchecked((int)0x80070147), "327", "--streaming")]
-    [InlineData(unchecked((int)0x8007017B), "379", "--streaming")]
+    [InlineData(unchecked((int)0x80070147), "327", "--policy full")]
+    [InlineData(unchecked((int)0x8007017B), "379", "--policy full")]
     [InlineData(unchecked((int)0x8007017C), "380", "--dump-abi")]
     [InlineData(unchecked((int)0x80070178), "376", "ETag")]
     [InlineData(unchecked((int)0x80070181), "385", "network")]
@@ -36,6 +36,6 @@ public sealed class FriendlyErrorsTests
         string formatted = FriendlyErrors.FormatException(ex);
         Assert.Contains("raw win32 error", formatted);
         Assert.Contains("Hint:", formatted);
-        Assert.Contains("--streaming", formatted);
+        Assert.Contains("--policy full", formatted);
     }
 }

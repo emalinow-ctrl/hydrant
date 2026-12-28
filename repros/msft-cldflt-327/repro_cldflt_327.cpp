@@ -201,6 +201,63 @@ CaseResult RunSyncReadAtOffset(
     return { true, 0, cfHr };
 }
 
+CaseResult RunSyncPReadWithOverlappedStruct(
+    const std::wstring& path,
+    const std::vector<uint8_t>& expected,
+    LONGLONG hydrateOff,
+    DWORD hydrateLen,
+    LONGLONG testOff,
+    DWORD testLen,
+    ProviderContext& ctx)
+{
+    {
+        HANDLE h1 = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h1 == INVALID_HANDLE_VALUE) {
+            return { false, GetLastError(), S_OK };
+        }
+        OVERLAPPED ov1 = {};
+        ov1.Offset = static_cast<DWORD>(hydrateOff & 0xFFFFFFFFULL);
+        ov1.OffsetHigh = static_cast<DWORD>((static_cast<uint64_t>(hydrateOff) >> 32) & 0xFFFFFFFFULL);
+        std::vector<uint8_t> buf1(hydrateLen);
+        DWORD got1 = 0;
+        BOOL ok1 = ReadFile(h1, buf1.data(), hydrateLen, &got1, &ov1);
+        DWORD err1 = ok1 ? 0 : GetLastError();
+        CloseHandle(h1);
+        if (!ok1 || got1 != hydrateLen) {
+            return { false, err1 ? err1 : ERROR_READ_FAULT, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+        }
+    }
+
+    /* Synchronous handle + explicit OVERLAPPED offset (exact pattern used by .NET FileStream / RandomAccess.Read). */
+    HANDLE h2 = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h2 == INVALID_HANDLE_VALUE) {
+        return { false, GetLastError(), static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+    }
+    OVERLAPPED ov2 = {};
+    ov2.Offset = static_cast<DWORD>(testOff & 0xFFFFFFFFULL);
+    ov2.OffsetHigh = static_cast<DWORD>((static_cast<uint64_t>(testOff) >> 32) & 0xFFFFFFFFULL);
+    std::vector<uint8_t> buf2(testLen);
+    DWORD got2 = 0;
+    BOOL ok2 = ReadFile(h2, buf2.data(), testLen, &got2, &ov2);
+    DWORD err2 = ok2 ? 0 : GetLastError();
+    CloseHandle(h2);
+
+    HRESULT cfHr = static_cast<HRESULT>(ctx.lastCfExecuteHr);
+    if (!ok2) {
+        return { false, err2, cfHr };
+    }
+    size_t want = static_cast<size_t>(testLen);
+    if (static_cast<size_t>(testOff) + want > expected.size()) {
+        want = expected.size() - static_cast<size_t>(testOff);
+    }
+    if (got2 != want || std::memcmp(buf2.data(), expected.data() + testOff, want) != 0) {
+        return { false, ERROR_DATA_CHECKSUM_ERROR, cfHr };
+    }
+    return { true, 0, cfHr };
+}
+
 CaseResult RunOverlappedOddRead(
     const std::wstring& path,
     const std::vector<uint8_t>& expected,
@@ -272,11 +329,48 @@ CaseResult RunOverlappedOddRead(
     return { true, 0, cfHr };
 }
 
+CaseResult SpawnReaderChild(
+    const wchar_t* mode,
+    const std::wstring& path,
+    LONGLONG hydrateOff,
+    DWORD hydrateLen,
+    LONGLONG testOff,
+    DWORD testLen,
+    uint32_t seed,
+    size_t fileSize,
+    ProviderContext& ctx)
+{
+    wchar_t selfExe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
+
+    wchar_t cmdLine[1024] = {};
+    std::swprintf(cmdLine, 1024,
+                  L"\"%s\" --reader %s \"%s\" %lld %lu %lld %lu %u %zu",
+                  selfExe, mode, path.c_str(),
+                  hydrateOff, static_cast<unsigned long>(hydrateLen),
+                  testOff, static_cast<unsigned long>(testLen),
+                  seed, fileSize);
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(selfExe, cmdLine, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return { false, GetLastError(), static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+    }
+    WaitForSingleObject(pi.hProcess, 30000);
+    DWORD exitCode = ERROR_GEN_FAILURE;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    HRESULT cfHr = static_cast<HRESULT>(ctx.lastCfExecuteHr);
+    return { exitCode == 0, exitCode, cfHr };
+}
 void FormatCell(const CaseResult& r, char* out, size_t outCap) {
     if (r.passed) {
-        std::snprintf(out, outCap, "PASS (CfExec=0x%08lX)", static_cast<unsigned long>(r.lastCfExecHr));
+        std::snprintf(out, outCap, "PASS (0x%08lX)", static_cast<unsigned long>(r.lastCfExecHr));
     } else {
-        std::snprintf(out, outCap, "FAIL Win32=%lu (CfExec=0x%08lX)",
+        std::snprintf(out, outCap, "FAIL=%lu (0x%08lX)",
                       static_cast<unsigned long>(r.win32Err),
                       static_cast<unsigned long>(r.lastCfExecHr));
     }
@@ -297,10 +391,11 @@ void RunPolicyMatrixRow(
     CreateDirectoryW(rootDir, nullptr);
 
     ProviderContext ctx;
-    ctx.files.push_back({ L"repro327_odd.bin",  MakeDeterministicBytes(73729,  327u) });
-    ctx.files.push_back({ L"repro327_even.bin", MakeDeterministicBytes(73729,  328u) });
-    ctx.files.push_back({ L"repro379_tail.bin", MakeDeterministicBytes(4097,   379u) });
-    ctx.files.push_back({ L"repro379_mid.bin",  MakeDeterministicBytes(250007, 380u) });
+    ctx.files.push_back({ L"repro327_odd.bin",   MakeDeterministicBytes(73729,  327u) });
+    ctx.files.push_back({ L"repro327_pread.bin", MakeDeterministicBytes(73729,  329u) });
+    ctx.files.push_back({ L"repro327_even.bin",  MakeDeterministicBytes(73729,  328u) });
+    ctx.files.push_back({ L"repro379_tail.bin",  MakeDeterministicBytes(4097,   379u) });
+    ctx.files.push_back({ L"repro379_mid.bin",   MakeDeterministicBytes(250007, 380u) });
 
     /* Unique ProviderId per run so concurrent/stale registrations never collide. */
     GUID providerId = { 0x91B23270u + static_cast<uint32_t>(rowIndex), 0x4C11, 0x4E8A,
@@ -354,9 +449,9 @@ void RunPolicyMatrixRow(
     liTime.LowPart = ft.dwLowDateTime;
     liTime.HighPart = static_cast<LONG>(ft.dwHighDateTime);
 
-    uint32_t ids[4] = { 0, 1, 2, 3 };
-    CF_PLACEHOLDER_CREATE_INFO creates[4] = {};
-    for (int i = 0; i < 4; ++i) {
+    uint32_t ids[5] = { 0, 1, 2, 3, 4 };
+    CF_PLACEHOLDER_CREATE_INFO creates[5] = {};
+    for (int i = 0; i < 5; ++i) {
         creates[i].RelativeFileName = ctx.files[i].name;
         creates[i].FsMetadata.BasicInfo.CreationTime = liTime;
         creates[i].FsMetadata.BasicInfo.LastAccessTime = liTime;
@@ -370,7 +465,7 @@ void RunPolicyMatrixRow(
     }
 
     DWORD processed = 0;
-    hr = CfCreatePlaceholders(rootDir, creates, 4, CF_CREATE_FLAG_NONE, &processed);
+    hr = CfCreatePlaceholders(rootDir, creates, 5, CF_CREATE_FLAG_NONE, &processed);
     if (FAILED(hr)) {
         std::printf("| %-30s | CfCreatePlaceholders FAILED (0x%08lX) |\n",
                     label, static_cast<unsigned long>(hr));
@@ -380,24 +475,27 @@ void RunPolicyMatrixRow(
         return;
     }
 
-    std::wstring fOdd  = std::wstring(rootDir) + L"\\repro327_odd.bin";
-    std::wstring fEven = std::wstring(rootDir) + L"\\repro327_even.bin";
-    std::wstring fTail = std::wstring(rootDir) + L"\\repro379_tail.bin";
-    std::wstring fMid  = std::wstring(rootDir) + L"\\repro379_mid.bin";
+    std::wstring fOdd   = std::wstring(rootDir) + L"\\repro327_odd.bin";
+    std::wstring fPRead = std::wstring(rootDir) + L"\\repro327_pread.bin";
+    std::wstring fEven  = std::wstring(rootDir) + L"\\repro327_even.bin";
+    std::wstring fTail  = std::wstring(rootDir) + L"\\repro379_tail.bin";
+    std::wstring fMid   = std::wstring(rootDir) + L"\\repro379_mid.bin";
 
-    CaseResult rOdd  = RunSyncReadAtOffset(fOdd,  ctx.files[0].bytes, 28672, 16384, 42905, 6622, ctx);
-    CaseResult rEven = RunSyncReadAtOffset(fEven, ctx.files[1].bytes, 28672, 16384, 42904, 6622, ctx);
-    CaseResult rTail = RunOverlappedOddRead(fTail, ctx.files[2].bytes, 0,     4096,  3901,  200,  ctx);
-    CaseResult rMid  = RunOverlappedOddRead(fMid,  ctx.files[3].bytes, 0,     36864, 37391, 2921, ctx);
+    CaseResult rOdd   = SpawnReaderChild(L"sync",  fOdd,   28672, 16384, 42905, 6622, 327u, 73729,  ctx);
+    CaseResult rPRead = SpawnReaderChild(L"pread", fPRead, 28672, 16384, 42905, 6622, 329u, 73729,  ctx);
+    CaseResult rEven  = SpawnReaderChild(L"sync",  fEven,  28672, 16384, 42904, 6622, 328u, 73729,  ctx);
+    CaseResult rTail  = SpawnReaderChild(L"async", fTail,  0,     4096,  3901,  200,  379u, 4097,   ctx);
+    CaseResult rMid   = SpawnReaderChild(L"async", fMid,   0,     36864, 37391, 2921, 380u, 250007, ctx);
 
-    char cOdd[64], cEven[64], cTail[64], cMid[64];
-    FormatCell(rOdd,  cOdd,  sizeof(cOdd));
-    FormatCell(rEven, cEven, sizeof(cEven));
-    FormatCell(rTail, cTail, sizeof(cTail));
-    FormatCell(rMid,  cMid,  sizeof(cMid));
+    char cOdd[64], cPRead[64], cEven[64], cTail[64], cMid[64];
+    FormatCell(rOdd,   cOdd,   sizeof(cOdd));
+    FormatCell(rPRead, cPRead, sizeof(cPRead));
+    FormatCell(rEven,  cEven,  sizeof(cEven));
+    FormatCell(rTail,  cTail,  sizeof(cTail));
+    FormatCell(rMid,   cMid,   sizeof(cMid));
 
-    std::printf("| %-26s | %-32s | %-25s | %-32s | %-32s |\n",
-                label, cOdd, cEven, cTail, cMid);
+    std::printf("| %-24s | %-22s | %-22s | %-15s | %-22s | %-22s |\n",
+                label, cOdd, cPRead, cEven, cTail, cMid);
 
     CfDisconnectSyncRoot(connKey);
     CfUnregisterSyncRoot(rootDir);
@@ -406,7 +504,29 @@ void RunPolicyMatrixRow(
 
 } // namespace
 
-int main() {
+int wmain(int argc, wchar_t* argv[]) {
+    if (argc == 10 && std::wcscmp(argv[1], L"--reader") == 0) {
+        const wchar_t* mode = argv[2];
+        std::wstring path = argv[3];
+        LONGLONG hydOff = _wtoi64(argv[4]);
+        DWORD hydLen = static_cast<DWORD>(_wtoi(argv[5]));
+        LONGLONG testOff = _wtoi64(argv[6]);
+        DWORD testLen = static_cast<DWORD>(_wtoi(argv[7]));
+        uint32_t seed = static_cast<uint32_t>(_wtoi(argv[8]));
+        size_t fileSize = static_cast<size_t>(_wtoi64(argv[9]));
+
+        std::vector<uint8_t> expected = MakeDeterministicBytes(fileSize, seed);
+        ProviderContext dummy;
+        CaseResult res;
+        if (std::wcscmp(mode, L"async") == 0) {
+            res = RunOverlappedOddRead(path, expected, hydOff, hydLen, testOff, testLen, dummy);
+        } else if (std::wcscmp(mode, L"pread") == 0) {
+            res = RunSyncPReadWithOverlappedStruct(path, expected, hydOff, hydLen, testOff, testLen, dummy);
+        } else {
+            res = RunSyncReadAtOffset(path, expected, hydOff, hydLen, testOff, testLen, dummy);
+        }
+        return res.passed ? 0 : static_cast<int>(res.win32Err ? res.win32Err : ERROR_GEN_FAILURE);
+    }
     OSVERSIONINFOEXW osvi = {};
     osvi.dwOSVersionInfoSize = sizeof(osvi);
     typedef LONG(WINAPI* RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
@@ -422,13 +542,14 @@ int main() {
     std::printf("Windows Kernel Version: %lu.%lu.%lu\n\n",
                 osvi.dwMajorVersion, osvi.dwMinorVersion, osvi.dwBuildNumber);
 
-    std::printf("| %-26s | %-32s | %-25s | %-32s | %-32s |\n",
+    std::printf("| %-24s | %-22s | %-22s | %-15s | %-22s | %-22s |\n",
                 "Hydration Policy",
-                "Sync Odd @42905 (%4==1)",
-                "Control @42904 (%4==0)",
-                "Overlapped Tail @3901 (4097 B)",
-                "Overlapped Mid @37391 (250007 B)");
-    std::printf("|----------------------------|----------------------------------|---------------------------|----------------------------------|----------------------------------|\n");
+                "Sync Seek @42905",
+                "Sync &ov @42905",
+                "Ctrl @42904",
+                "Async Tail @3901",
+                "Async Mid @37391");
+    std::printf("|--------------------------|------------------------|------------------------|-----------------|------------------------|------------------------|\n");
 
     RunPolicyMatrixRow(
         "PARTIAL (persistent)",

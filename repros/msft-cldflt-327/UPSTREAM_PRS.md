@@ -30,9 +30,9 @@ Add to `-description` / `-remarks`:
 >
 > For `CF_OPERATION_TYPE_TRANSFER_DATA`, both `TransferData.Offset` and `TransferData.Length` must be aligned to 4 KB (`4096` bytes), except when `Offset + Length` equals the logical end of the file, even when `TransferData.CompletionStatus` indicates failure (`!= STATUS_SUCCESS`).
 
-### 2. `ne-cfapi-cf_hydration_policy_primary.md` & `ne-cfapi-cf_hydration_policy_modifier.md`
+### 2. `ne-cfapi-cf_hydration_policy_primary.md`
 Add to `-remarks`:
-> Under `CF_HYDRATION_POLICY_PARTIAL` and `CF_HYDRATION_POLICY_PROGRESSIVE` without `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED`, hydrated ranges are committed to NTFS sparse extents; cached unaligned reads straddling a hydrated-to-unhydrated boundary can fail with `ERROR_OFFSET_ALIGNMENT_VIOLATION` (`327`), and overlapped (`FILE_FLAG_OVERLAPPED`) unaligned hydration reads can fail with `ERROR_CLOUD_FILE_NOT_SUPPORTED` (`379`). Providers serving callers that issue arbitrary unaligned byte-offset reads should combine `PARTIAL` or `PROGRESSIVE` with `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` or use `CF_HYDRATION_POLICY_FULL`.
+> Under on-demand hydration policies (`CF_HYDRATION_POLICY_PARTIAL` and `CF_HYDRATION_POLICY_PROGRESSIVE`), cached `ReadFile` calls at non-4-byte-aligned offsets (`offset % 4 != 0`) that straddle an already-hydrated 4 KB boundary into an unhydrated range can fail with `ERROR_OFFSET_ALIGNMENT_VIOLATION` (`327`), even after `CfExecute` succeeds, and overlapped (`FILE_FLAG_OVERLAPPED`) unaligned hydration reads can fail with `ERROR_CLOUD_FILE_NOT_SUPPORTED` (`379`). Providers serving callers that issue arbitrary unaligned byte-offset reads should use `CF_HYDRATION_POLICY_FULL` (or align reads to 4 KB boundaries).
 
 - **PR Title:** `docs(cfapi): clarify CF_OPERATION_PARAMETERS.ParamSize, failed-transfer 4 KB alignment, and STREAMING_ALLOWED behavior`
 - **PR Body proof:** Attach the 5-row output from `repro_cldflt_327.cpp` and `abi_check.cpp`.
