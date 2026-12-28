@@ -11,6 +11,34 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        try
+        {
+            return Run(args);
+        }
+        catch (Exception ex)
+        {
+            // One plain sentence instead of a stack trace. HYDRANT_DEBUG=1 shows the full exception.
+            string? plain = ErrorExplainer.Explain(ex);
+            Console.Error.WriteLine(plain is null ? $"Error: {ex.Message}" : $"Error: {plain}");
+            if (Environment.GetEnvironmentVariable("HYDRANT_DEBUG") is "1" or "true")
+            {
+                Console.Error.WriteLine();
+                Console.Error.WriteLine(ex.ToString());
+            }
+            else
+            {
+                if (plain is not null)
+                {
+                    Console.Error.WriteLine($"Details: {ex.Message}");
+                }
+                Console.Error.WriteLine("Run `hydrant doctor` to check this machine, or set HYDRANT_DEBUG=1 for the full error.");
+            }
+            return 1;
+        }
+    }
+
+    private static int Run(string[] args)
+    {
         if (args.Length == 0)
         {
             PrintUsage();
@@ -40,6 +68,7 @@ internal static class Program
 
         switch (cmd)
         {
+            case "doctor": return Doctor.Run(args[1..]);
             case "keygen-pq": return PqCommands.KeygenPq(args[1..]);
             case "pack-pq": return PqCommands.PackPq(args[1..]);
             case "sign":
@@ -108,6 +137,7 @@ internal static class Program
         Console.WriteLine("  hydrant unmount <syncRootPath>   |   hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin/unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
         Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
+        Console.WriteLine("  hydrant doctor [folder] [--url https://...]   checks this machine (and optionally a URL) and says what to fix");
     }
 
     private static int RunInitStore(string[] args)
