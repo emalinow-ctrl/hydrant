@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Force "$work\src", "$work\m327", "$work\m379" | Ou
 $rng = [Random]::new(327)
 $b327 = [byte[]]::new(73729); $rng.NextBytes($b327); [IO.File]::WriteAllBytes("$work\src\repro327.bin", $b327)
 $b379 = [byte[]]::new(4097);  $rng.NextBytes($b379); [IO.File]::WriteAllBytes("$work\src\repro379.bin", $b379)
+$blob200 = [byte[]]::new(250007); $rng.NextBytes($blob200); [IO.File]::WriteAllBytes("$work\src\odd200.bin", $blob200)
 
 $srv = Start-Process $Rclone -ArgumentList @("serve","http","$work\src","--addr","127.0.0.1:$Port","--read-only") -PassThru -WindowStyle Hidden
 Start-Sleep -Milliseconds 400
@@ -50,7 +51,6 @@ try {
     Write-Host "Repro379 (persistent partial, async odd offset 3901): $(if ($ok379) { 'PASS' } else { 'FAIL' })"
 
     # Stress: 200 random odd-offset sync + overlapped async reads on a 250,007-byte file
-    $blob200 = [byte[]]::new(250007); $rng.NextBytes($blob200); [IO.File]::WriteAllBytes("$work\src\odd200.bin", $blob200)
     New-Item -ItemType Directory -Force "$work\m200" | Out-Null
     $p3 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/odd200.bin","$work\m200","--policy","partial","--http-client","raw") -PassThru -WindowStyle Hidden
     $ok200 = $false

@@ -50,7 +50,7 @@ Stress200 (200 random odd sync+async reads, 250,007 B persistent partial): PASS 
    ```
 4. Install and start on demand (`StartType = 3`, never auto-loads at boot):
    ```powershell
-   rundll32.exe setupapi,InstallHinfSection DefaultInstall 132 .\drivers\hydrantflt\bin\x64\hydrantflt.inf
+   Start-Process rundll32.exe -ArgumentList "setupapi,InstallHinfSection DefaultInstall 132 `"$PWD\drivers\hydrantflt\bin\x64\hydrantflt.inf`"" -Wait
    fltmc load hydrantflt
    fltmc instances   # verify HydrantFlt Instance at altitude 370050 above cldflt (180451)
    ```
