@@ -80,4 +80,24 @@ public interface IBlobStore
         long offset,
         int length,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Zero-allocation range read filling caller-owned <paramref name="destination"/> (commonly rented from ArrayPool)
+    /// and returning the number of bytes read.
+    /// </summary>
+    async ValueTask<int> ReadRangeAsync(
+        string sha256Hex,
+        long offset,
+        Memory<byte> destination,
+        CancellationToken cancellationToken)
+    {
+        if (destination.IsEmpty)
+        {
+            return 0;
+        }
+        byte[] bytes = await ReadRangeAsync(sha256Hex, offset, destination.Length, cancellationToken).ConfigureAwait(false);
+        int count = Math.Min(bytes.Length, destination.Length);
+        bytes.AsSpan(0, count).CopyTo(destination.Span);
+        return count;
+    }
 }

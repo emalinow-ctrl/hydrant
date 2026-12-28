@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading.Channels;
@@ -396,16 +397,18 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     ctx = state.LatestContext;
                 }
 
+                int claimLength = (int)claim.Range.Length;
+                byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(claimLength);
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    byte[] buffer;
+                    int bytesRead;
                     try
                     {
-                        buffer = await _store.ReadRangeAsync(
+                        bytesRead = await _store.ReadRangeAsync(
                             ctx.Sha256Hex,
                             claim.Range.Start,
-                            (int)claim.Range.Length,
+                            rentedBuffer.AsMemory(0, claimLength),
                             claim.Cts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (claim.Cts.IsCancellationRequested && !shutdownToken.IsCancellationRequested)
@@ -497,13 +500,13 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                             foreach (var (target, part) in targets)
                             {
                                 int localOffset = (int)(part.Start - claim.Range.Start);
-                                int localLength = (int)Math.Min(part.Length, Math.Max(0, buffer.Length - localOffset));
+                                int localLength = (int)Math.Min(part.Length, Math.Max(0, bytesRead - localOffset));
                                 if (localLength <= 0)
                                 {
                                     continue;
                                 }
 
-                                int hr = _executor.TransferData(target, part.Start, buffer.AsMemory(localOffset, localLength));
+                                int hr = _executor.TransferData(target, part.Start, rentedBuffer.AsMemory(localOffset, localLength));
                                 if (IsRequestGone(hr))
                                 {
                                     lock (state.Sync)
@@ -535,6 +538,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 }
                 finally
                 {
+                    ArrayPool<byte>.Shared.Return(rentedBuffer);
                     lock (state.Sync)
                     {
                         state.InFlight.Subtract(claim.Range);

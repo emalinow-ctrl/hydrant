@@ -63,4 +63,44 @@ public sealed class FaultInjectingStore : IBlobStore
 
         return await _inner.ReadRangeAsync(sha256Hex, offset, length, cancellationToken).ConfigureAwait(false);
     }
+
+    public async ValueTask<int> ReadRangeAsync(
+        string sha256Hex,
+        long offset,
+        Memory<byte> destination,
+        CancellationToken cancellationToken)
+    {
+        int delayMs = 0;
+        bool shouldFail = false;
+
+        lock (_rngLock)
+        {
+            if (_options.LatencyMs > 0 || _options.JitterMs > 0)
+            {
+                int jitter = _options.JitterMs > 0 ? _rng.Next(0, _options.JitterMs + 1) : 0;
+                delayMs = Math.Max(0, _options.LatencyMs + jitter);
+            }
+
+            if (_options.FailRate > 0.0)
+            {
+                shouldFail = _rng.NextDouble() < _options.FailRate;
+            }
+        }
+
+        if (delayMs > 0)
+        {
+            await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (shouldFail)
+        {
+            throw new CloudStoreException(
+                _options.FailStatus,
+                $"Injected cloud failure ({CloudStatus.Format(_options.FailStatus)}) at offset={offset}, len={destination.Length}.");
+        }
+
+        return await _inner.ReadRangeAsync(sha256Hex, offset, destination, cancellationToken).ConfigureAwait(false);
+    }
 }

@@ -18,10 +18,9 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
     public const string ProviderName = "Hydrant";
-    public const string ProviderVersion = "0.1.0";
+    public const string ProviderVersion = "0.2.0";
 
     private readonly string _syncRootPath;
-    private readonly ContentAddressedStore _store;
     private readonly IBlobStore _blobStore;
     private readonly Win32CfExecutor _executor;
     private readonly HydrationTraceLog _trace;
@@ -36,7 +35,6 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public CfSyncProvider(
         string syncRootPath,
-        ContentAddressedStore store,
         IBlobStore blobStore,
         HydrationTraceLog trace,
         HydrateMode hydrateMode,
@@ -44,7 +42,6 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         int workers = 16)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
-        _store = store;
         _blobStore = blobStore;
         _executor = new Win32CfExecutor();
         _trace = trace;

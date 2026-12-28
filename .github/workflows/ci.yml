@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [ dehydrate-between-rounds, partial-range-exact ]
+        mode: [ dehydrate-between-rounds, partial-range-exact, remote-zip-http ]
     steps:
       - uses: actions/checkout@v4
 
@@ -166,16 +166,44 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'Hydrant'
           $log = Join-Path $env:RUNNER_TEMP 'mount.log'
           $err = Join-Path $env:RUNNER_TEMP 'mount.err.log'
+          $srv = $null
 
-          & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
-          if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
+          if ('${{ matrix.mode }}' -eq 'remote-zip-http') {
+            $zipPath = Join-Path $env:RUNNER_TEMP 'archive.zip'
+            $srvPy = Join-Path $env:RUNNER_TEMP 'range_srv.py'
+            @'
+          import http.server, socketserver, sys, zipfile
+          zip_path, port = sys.argv[1], int(sys.argv[2])
+          payload = bytes((i * 31 + 7) & 0xFF for i in range(8 * 1024 * 1024))
+          with zipfile.ZipFile(zip_path, 'w') as zf:
+              zf.writestr(zipfile.ZipInfo('models/weights.safetensors'), payload, compress_type=zipfile.ZIP_STORED)
+              zf.writestr('README.md', '# Hydrant Remote ZIP\n' * 64, compress_type=zipfile.ZIP_DEFLATED)
+          data = open(zip_path, 'rb').read()
+          class H(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args): pass
+              def do_HEAD(self):
+                  self.send_response(200); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"ci-zip-v1"'); self.send_header('Content-Length', str(len(data))); self.end_headers()
+              def do_GET(self):
+                  rng = self.headers.get('Range')
+                  if rng and rng.startswith('bytes='):
+                      s, e = rng[6:].split('-'); st, en = int(s), min(len(data)-1, int(e)); ch = data[st:en+1]
+                      self.send_response(206); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"ci-zip-v1"'); self.send_header('Content-Range', f'bytes {st}-{en}/{len(data)}'); self.send_header('Content-Length', str(len(ch))); self.end_headers(); self.wfile.write(ch)
+                  else:
+                      self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+          with socketserver.ThreadingTCPServer(('127.0.0.1', port), H) as httpd:
+              httpd.serve_forever()
+          '@ -replace '(?m)^          ', '' | Set-Content -Path $srvPy
+            $srv = Start-Process -FilePath python -ArgumentList @($srvPy, $zipPath, '18942') -PassThru -NoNewWindow
+            Start-Sleep -Seconds 2
+            $mountArgs = @('mount-zip', 'http://127.0.0.1:18942/archive.zip', $root, '--policy', 'partial')
+          }
+          else {
+            & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
+            if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
+            $policy = if ('${{ matrix.mode }}' -eq 'partial-range-exact') { 'partial' } else { 'full' }
+            $mountArgs = @('mount', $store, $root, '--policy', $policy, '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
+          }
 
-          # Under CF_HYDRATION_POLICY_PARTIAL, Windows cldflt.sys rejects unaligned mid-file reads
-          # across partially-hydrated boundaries with ERROR_OFFSET_ALIGNMENT_VIOLATION (327), so
-          # the 64-reader unaligned+cancel torture runs with --policy full --hydrate-mode range while
-          # partial-range-exact verifies strict 64 KB byte-range hydration under --policy partial.
-          $policy = if ('${{ matrix.mode }}' -eq 'partial-range-exact') { 'partial' } else { 'full' }
-          $mountArgs = @('mount', $store, $root, '--policy', $policy, '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
           $mount = Start-Process -FilePath $exe -PassThru -NoNewWindow `
             -RedirectStandardOutput $log -RedirectStandardError $err -ArgumentList $mountArgs
 
@@ -189,6 +217,7 @@ jobs:
             Write-Host "--- mount stdout ---"; if (Test-Path $log) { Get-Content $log }
             Write-Host "--- mount stderr ---"; if (Test-Path $err) { Get-Content $err }
             if (-not $mount.HasExited) { Stop-Process -Id $mount.Id -Force }
+            if ($srv -and -not $srv.HasExited) { Stop-Process -Id $srv.Id -Force }
             Write-Host "::warning title=Live torture skipped::This runner did not allow a Cloud Files sync root, so the live cldflt.sys torture run was skipped. The mock stress suite still ran."
             & $exe unmount $root 2>$null
             exit 0
@@ -196,7 +225,31 @@ jobs:
 
           $code = 1
           try {
-            if ('${{ matrix.mode }}' -eq 'partial-range-exact') {
+            if ('${{ matrix.mode }}' -eq 'remote-zip-http') {
+              $tensor = Join-Path $root 'models\weights.safetensors'
+              $readme = Join-Path $root 'README.md'
+              $before = (& $exe status $tensor) -join "`n"
+              Write-Host "=== BEFORE READ ===`n$before"
+              if ($before -notmatch 'OnDiskData:\s+0 bytes') { throw "Expected 0 bytes on disk before ZIP scrub" }
+
+              $fs = [IO.File]::OpenRead($tensor)
+              $fs.Seek(4MB, 'Begin') | Out-Null
+              $buf = New-Object byte[] 65536
+              $read = $fs.Read($buf, 0, 65536)
+              $fs.Dispose()
+              if ($read -ne 65536) { throw "Expected 65536 bytes read, got $read" }
+              $expectedByte = ((4MB * 31 + 7) -band 0xFF)
+              if ($buf[0] -ne $expectedByte) { throw "Expected byte $expectedByte at 4 MiB, got $($buf[0])" }
+
+              $firstLine = Get-Content $readme -TotalCount 1
+              if ($firstLine -ne '# Hydrant Remote ZIP') { throw "Unexpected DEFLATE README content: $firstLine" }
+
+              $after = (& $exe status $tensor) -join "`n"
+              Write-Host "=== AFTER 64 KB ZIP SCRUB ===`n$after"
+              if ($after -notmatch 'OnDiskData:\s+65,536 bytes') { throw "Expected strictly 65,536 bytes on disk after ZIP scrub" }
+              $code = 0
+            }
+            elseif ('${{ matrix.mode }}' -eq 'partial-range-exact') {
               $media = (Get-ChildItem (Join-Path $root 'media') -File | Select-Object -First 1).FullName
               $before = (& $exe status $media) -join "`n"
               Write-Host "=== BEFORE READ ===`n$before"
@@ -232,6 +285,9 @@ jobs:
             }
             else {
               Stop-Process -Id $mount.Id -Force
+            }
+            if ($srv -and -not $srv.HasExited) {
+              Stop-Process -Id $srv.Id -Force
             }
             Start-Sleep -Milliseconds 500
             & $exe unmount $root

@@ -26,7 +26,7 @@ internal static class Program
 
         if (cmd is "version" or "--version" or "-v")
         {
-            Console.WriteLine("hydrant 0.1.0 (.NET 11 NativeAOT Cloud Files API provider)");
+            Console.WriteLine("hydrant 0.2.0 (.NET 11 NativeAOT Cloud Files API provider)");
             return 0;
         }
 
@@ -44,6 +44,9 @@ internal static class Program
         return cmd switch
         {
             "mount" => RunMount(args[1..]),
+            "mount-http" => RunMountHttp(args[1..]),
+            "mount-hf" => RunMountHuggingFace(args[1..]),
+            "mount-zip" => RunMountZip(args[1..]),
             "unmount" => RunUnmount(args[1..]),
             "torture" => RunTorture(args[1..]),
             "status" => RunStatus(args[1..]),
@@ -64,12 +67,15 @@ internal static class Program
 
     private static void PrintUsage()
     {
-        Console.WriteLine("hydrant 0.1.0 - NativeAOT .NET 11 Cloud Files API placeholder provider");
+        Console.WriteLine("hydrant 0.2.0 - NativeAOT .NET 11 Cloud Files API placeholder provider");
         Console.WriteLine();
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
         Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--latency-ms N] [--jitter-ms N] [--fail-rate R] [--workers N]");
+        Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
+        Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--policy partial|progressive|full] [--workers N]");
+        Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
         Console.WriteLine("  hydrant unmount <syncRootPath>");
         Console.WriteLine("  hydrant status <path>");
         Console.WriteLine("  hydrant dehydrate <path>");
@@ -114,21 +120,8 @@ internal static class Program
 
         string storePath = args[0];
         string syncRoot = args[1];
-        string policyStr = GetStringOption(args, "--policy", "partial");
-        string modeStr = GetStringOption(args, "--hydrate-mode", "range");
-
-        var policy = policyStr.ToLowerInvariant() switch
-        {
-            "partial" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PARTIAL,
-            "progressive" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PROGRESSIVE,
-            "full" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
-            _ => throw new ArgumentException($"Unknown policy: {policyStr}"),
-        };
-        var mode = modeStr.ToLowerInvariant() switch
-        {
-            "whole-file" => HydrateMode.WholeFile,
-            _ => HydrateMode.Range,
-        };
+        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
 
         int latencyMs = GetIntOption(args, "--latency-ms", 0);
         int jitterMs = GetIntOption(args, "--jitter-ms", 0);
@@ -140,9 +133,126 @@ internal static class Program
             ? new FaultInjectingStore(store, new FaultInjectionOptions(latencyMs, jitterMs, failRate))
             : store;
         var manifest = store.LoadManifest();
+        return ServeSyncRoot(syncRoot, backend, manifest, mode, policy, workers);
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunMountHttp(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: hydrant mount-http <urlOrManifestJsonPath> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
+            return 1;
+        }
+
+        string source = args[0];
+        string syncRoot = args[1];
+        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
+        int workers = GetIntOption(args, "--workers", 16);
+        string? token = FindOptionValue(args, "--token");
+
+        HttpRangeBlobStore store;
+        if (File.Exists(source))
+        {
+            string json = File.ReadAllText(source);
+            store = HttpRangeBlobStore.FromManifestJsonAsync(json, bearerToken: token).GetAwaiter().GetResult();
+        }
+        else if (Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) &&
+                 (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            store = HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token).GetAwaiter().GetResult();
+        }
+        else
+        {
+            Console.Error.WriteLine($"'{source}' is neither an existing JSON manifest file nor an http(s):// URL.");
+            return 1;
+        }
+
+        using (store)
+        {
+            long totalBytes = store.Manifest.Files.Sum(f => f.Size);
+            Console.WriteLine($"Probed HTTP source: {store.Manifest.Files.Count} file(s), {totalBytes:N0} logical bytes (0 payload bytes downloaded).");
+            return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers);
+        }
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunMountHuggingFace(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [--policy partial|progressive|full] [--workers N]");
+            return 1;
+        }
+
+        string repoId = args[0];
+        string syncRoot = args[1];
+        string repoType = GetStringOption(args, "--type", "model");
+        string revision = GetStringOption(args, "--revision", "main");
+        string? token = FindOptionValue(args, "--token");
+        string? endpointRaw = FindOptionValue(args, "--endpoint");
+        Uri? endpoint = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
+        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
+        int workers = GetIntOption(args, "--workers", 16);
+
+        using var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(
+            repoId,
+            repoType: repoType,
+            revision: revision,
+            bearerToken: token,
+            baseEndpoint: endpoint).GetAwaiter().GetResult();
+
+        long totalBytes = store.Manifest.Files.Sum(f => f.Size);
+        Console.WriteLine($"Resolved HuggingFace {repoType} '{repoId}@{revision}': {store.Manifest.Files.Count} file(s), {totalBytes:N0} logical bytes (0 payload bytes downloaded).");
+        return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers);
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int RunMountZip(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("Usage: hydrant mount-zip <zipUrl> <syncRootPath> [--policy partial|progressive|full] [--token BEARER] [--workers N]");
+            return 1;
+        }
+
+        string zipUrlRaw = args[0];
+        string syncRoot = args[1];
+        if (!Uri.TryCreate(zipUrlRaw, UriKind.Absolute, out Uri? zipUri) ||
+            (zipUri.Scheme != Uri.UriSchemeHttp && zipUri.Scheme != Uri.UriSchemeHttps))
+        {
+            Console.Error.WriteLine($"Expected an http(s):// URL for mount-zip, got '{zipUrlRaw}'.");
+            return 1;
+        }
+
+        string? token = FindOptionValue(args, "--token");
+        var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+        var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
+        int workers = GetIntOption(args, "--workers", 16);
+
+        using var store = RemoteZipBlobStore.OpenAsync(zipUri, bearerToken: token).GetAwaiter().GetResult();
+        long uncompressedTotal = store.Manifest.Files.Sum(f => f.Size);
+        Console.WriteLine(
+            $"Mounted remote ZIP Central Directory: {store.Manifest.Files.Count} file(s), " +
+            $"{uncompressedTotal:N0} logical bytes from {store.ArchiveTotalBytes:N0} B archive " +
+            $"(fetched only {store.MetadataBytesFetched:N0} B of Central Directory metadata).");
+        return ServeSyncRoot(syncRoot, store, store.Manifest, mode, policy, workers);
+    }
+
+    [SupportedOSPlatform("windows10.0.16299")]
+    private static int ServeSyncRoot(
+        string syncRoot,
+        IBlobStore backend,
+        StoreManifest manifest,
+        HydrateMode mode,
+        CF_HYDRATION_POLICY_PRIMARY policy,
+        int workers)
+    {
         var trace = new HydrationTraceLog(Console.WriteLine);
 
-        using var provider = new CfSyncProvider(syncRoot, store, backend, trace, mode, policy, workers);
+        using var provider = new CfSyncProvider(syncRoot, backend, trace, mode, policy, workers);
         provider.RegisterAndPopulate(manifest);
         provider.Connect();
 
@@ -158,6 +268,20 @@ internal static class Program
         Console.WriteLine($"Disconnecting. requested={trace.TotalRequestedBytes}B transferred={trace.TotalTransferredBytes}B skipped={trace.TotalCancelledBytesSkipped}B failures={trace.TotalFailures}");
         return 0;
     }
+
+    private static CF_HYDRATION_POLICY_PRIMARY ParsePolicy(string policyStr) => policyStr.ToLowerInvariant() switch
+    {
+        "partial" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PARTIAL,
+        "progressive" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PROGRESSIVE,
+        "full" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
+        _ => throw new ArgumentException($"Unknown policy: {policyStr}"),
+    };
+
+    private static HydrateMode ParseHydrateMode(string modeStr) => modeStr.ToLowerInvariant() switch
+    {
+        "whole-file" => HydrateMode.WholeFile,
+        _ => HydrateMode.Range,
+    };
 
     [SupportedOSPlatform("windows10.0.16299")]
     private static int RunUnmount(string[] args)

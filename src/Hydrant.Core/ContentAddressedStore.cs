@@ -114,47 +114,78 @@ public sealed class ContentAddressedStore : IBlobStore
             return [];
         }
 
-        string blobPath = GetBlobPath(sha256Hex);
-        if (!File.Exists(blobPath))
-        {
-            throw new CloudStoreException(
-                CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
-                $"Blob {sha256Hex} is missing from CAS store at {blobPath}.");
-        }
-
-        await using var stream = new FileStream(
-            blobPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: 4096,
-            useAsync: true);
-
-        if (offset >= stream.Length)
+        var buffer = new byte[length];
+        int totalRead = await ReadRangeAsync(sha256Hex, offset, buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+        if (totalRead == 0)
         {
             return [];
         }
-
-        int toRead = (int)Math.Min(length, stream.Length - offset);
-        var buffer = new byte[toRead];
-        stream.Seek(offset, SeekOrigin.Begin);
-        int totalRead = 0;
-        while (totalRead < toRead)
-        {
-            int n = await stream.ReadAsync(buffer.AsMemory(totalRead, toRead - totalRead), cancellationToken)
-                .ConfigureAwait(false);
-            if (n == 0)
-            {
-                break;
-            }
-            totalRead += n;
-        }
-
         if (totalRead != buffer.Length)
         {
             Array.Resize(ref buffer, totalRead);
         }
         return buffer;
+    }
+
+    public ValueTask<int> ReadRangeAsync(
+        string sha256Hex,
+        long offset,
+        Memory<byte> destination,
+        CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (destination.IsEmpty)
+        {
+            return ValueTask.FromResult(0);
+        }
+
+        string blobPath = GetBlobPath(sha256Hex);
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle;
+        try
+        {
+            // Synchronous RandomAccess.Read on a non-overlapped handle avoids binding and tearing down
+            // a 30 KB Windows IOCP ThreadPoolBoundHandle on every 64 KB chunk while allocating zero chunk buffers.
+            handle = File.OpenHandle(
+                blobPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete,
+                FileOptions.RandomAccess);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new CloudStoreException(
+                CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                $"Blob {sha256Hex} is missing from CAS store at {blobPath}.",
+                ex);
+        }
+
+        using (handle)
+        {
+            long fileLen = RandomAccess.GetLength(handle);
+            if (offset >= fileLen)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            int toRead = (int)Math.Min(destination.Length, fileLen - offset);
+            Span<byte> span = destination.Span[..toRead];
+            int totalRead = 0;
+            while (totalRead < toRead)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int n = RandomAccess.Read(handle, span[totalRead..], offset + totalRead);
+                if (n == 0)
+                {
+                    break;
+                }
+                totalRead += n;
+            }
+
+            return ValueTask.FromResult(totalRead);
+        }
     }
 
     public StoreManifest InitializeSyntheticStore(InitStoreOptions options)
