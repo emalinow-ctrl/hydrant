@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="Hydrant" Team="Hydrant" Comments="Focused kernel + cldflt.sys + fltmgr.sys trace for reproducing Win32 Error 327 (STATUS_INVALID_OFFSET_ALIGNMENT) and Win32 Error 379 (STATUS_CLOUD_FILE_NOT_SUPPORTED) on persistent partial Cloud Files placeholders.">
+  <Profiles>
+    <SystemCollector Id="SystemCollector_CldFltRepro" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </SystemCollector>
+
+    <EventCollector Id="EventCollector_CldFltRepro" Name="CldFlt Event Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </EventCollector>
+
+    <SystemProvider Id="SystemProvider_CldFltRepro">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="DiskIO" />
+        <Keyword Value="FileIO" />
+        <Keyword Value="FileIOInit" />
+        <Keyword Value="Filename" />
+        <Keyword Value="FilterIO" />
+        <Keyword Value="FilterIOFailure" />
+        <Keyword Value="FilterIOFastIO" />
+        <Keyword Value="FilterIOInit" />
+        <Keyword Value="Loader" />
+        <Keyword Value="ProcessThread" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="FileRead" />
+        <Stack Value="FileCreate" />
+        <Stack Value="FileOpEnd" />
+        <Stack Value="MiniFilterPreOpInit" />
+        <Stack Value="MiniFilterPostOpInit" />
+      </Stacks>
+    </SystemProvider>
+
+    <!-- Microsoft-Windows-CloudFiles-Filter (cldflt.sys) -->
+    <EventProvider Id="EventProvider_CloudFilesFilter" Name="4580BB06-BAED-5B62-A4D5-92FA7156E7DB" Level="5">
+      <Keywords>
+        <Keyword Value="0xC000000000000000" />
+      </Keywords>
+    </EventProvider>
+
+    <!-- Microsoft-Windows-FilterManager (fltmgr.sys) -->
+    <EventProvider Id="EventProvider_FilterManager" Name="F3C5E28E-63F6-49C7-A204-E48A1BC4B09D" Level="5" />
+
+    <!-- Microsoft-Windows-CloudStore -->
+    <EventProvider Id="EventProvider_CloudStore" Name="741BB90C-A7A3-49D6-BD82-1E6B858403F7" Level="5" />
+
+    <!-- Legacy cldapi WPP provider -->
+    <EventProvider Id="EventProvider_CldApiLegacy" Name="0C87C504-37D9-4807-99A8-281E1C1A6838" Level="5" />
+
+    <Profile Id="CldFltRepro.Verbose.File" Name="CldFltRepro" Description="cldflt.sys + fltmgr.sys + FileIO stack trace for Error 327/379" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector_CldFltRepro">
+          <SystemProviderId Value="SystemProvider_CldFltRepro" />
+        </SystemCollectorId>
+        <EventCollectorId Value="EventCollector_CldFltRepro">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_CloudFilesFilter" />
+            <EventProviderId Value="EventProvider_FilterManager" />
+            <EventProviderId Value="EventProvider_CloudStore" />
+            <EventProviderId Value="EventProvider_CldApiLegacy" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="CldFltRepro.Verbose.Memory" Name="CldFltRepro" Description="cldflt.sys + fltmgr.sys + FileIO stack trace (memory)" Base="CldFltRepro.Verbose.File" LoggingMode="Memory" DetailLevel="Verbose" />
+  </Profiles>
+</WindowsPerformanceRecorder>

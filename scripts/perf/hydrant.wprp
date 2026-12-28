@@ -31,8 +31,16 @@
       </Stacks>
     </SystemProvider>
 
-    <!-- Windows Cloud Files Filter Driver (cldflt.sys) -->
-    <EventProvider Id="EventProvider_CloudFiles" Name="0C87C504-37D9-4807-99A8-281E1C1A6838" Level="5" />
+    <!-- Windows Cloud Files Filter Driver (Microsoft-Windows-CloudFiles-Filter / cldflt.sys) -->
+    <EventProvider Id="EventProvider_CloudFilesFilter" Name="4580BB06-BAED-5B62-A4D5-92FA7156E7DB" Level="5">
+      <Keywords>
+        <Keyword Value="0xC000000000000000" />
+      </Keywords>
+    </EventProvider>
+    <!-- Windows Filter Manager (Microsoft-Windows-FilterManager / fltmgr.sys) -->
+    <EventProvider Id="EventProvider_FilterManager" Name="F3C5E28E-63F6-49C7-A204-E48A1BC4B09D" Level="5" />
+    <!-- Legacy cldapi user-mode trace GUID -->
+    <EventProvider Id="EventProvider_CloudFilesLegacy" Name="0C87C504-37D9-4807-99A8-281E1C1A6838" Level="5" />
 
     <!-- .NET Runtime: GC (0x1), ThreadPool (0x10000), Contention (0x4000), Exception (0x8000), Threading (0x10000) -->
     <EventProvider Id="EventProvider_DotNetRuntime" Name="E13C0D23-CCEC-4E57-B5E3-CECCACC780D1" Level="5">
@@ -55,7 +63,9 @@
         </SystemCollectorId>
         <EventCollectorId Value="EventCollector_Hydrant">
           <EventProviders>
-            <EventProviderId Value="EventProvider_CloudFiles" />
+            <EventProviderId Value="EventProvider_CloudFilesFilter" />
+            <EventProviderId Value="EventProvider_FilterManager" />
+            <EventProviderId Value="EventProvider_CloudFilesLegacy" />
             <EventProviderId Value="EventProvider_DotNetRuntime" />
             <EventProviderId Value="EventProvider_SystemNetHttp" />
             <EventProviderId Value="EventProvider_SystemNetSockets" />
