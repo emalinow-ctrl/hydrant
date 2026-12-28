@@ -74,7 +74,7 @@ public sealed class ControlPlaneTests
 
         public DaemonStatusDto GetStatus() => new()
         {
-            Version = "0.7.0",
+            Version = "0.8.0",
             UptimeSeconds = 12,
             ActiveMountCount = _mounts.Count,
             Mounts = _mounts.ToList(),

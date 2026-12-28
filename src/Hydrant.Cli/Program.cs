@@ -7,7 +7,7 @@ namespace Hydrant.Cli;
 
 internal static class Program
 {
-    public const string VersionString = "0.7.0";
+    public const string VersionString = "0.8.0";
 
     private static int Main(string[] args)
     {

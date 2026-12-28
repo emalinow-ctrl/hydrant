@@ -26,7 +26,7 @@ public sealed class MountSummaryDto
 
 public sealed class DaemonStatusDto
 {
-    public string Version { get; set; } = "0.7.0";
+    public string Version { get; set; } = "0.8.0";
     public long UptimeSeconds { get; set; }
     public int ActiveMountCount { get; set; }
     public List<MountSummaryDto> Mounts { get; set; } = [];

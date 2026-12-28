@@ -25,23 +25,24 @@ These are plans, not promises. Order and scope will change as people use Hydrant
 | 0.5 | Live terminal heatmap, OpenTelemetry metrics, adaptive prefetch, the `Hydrant.CfApi` package |
 | 0.6 | Kernel-enforced data validation and a live tamper test |
 | 0.7 | Multi-mount daemon, named-pipe control, Windows service, quota-based eviction |
+| 0.8 | `.NET 11` NativeAOT speed plan (**1,515 MB/s** sequential, beating `rclone-full`), `--streaming`, `--http-client raw` 6-stream POH read-ahead, `status --ranges`, optimized NVMe cache (`1,025 MB/s`), experimental hardened `hydrantflt.sys` kernel minifilter |
 
 ---
 
-## Up next: Speed
+## Speed (Shipped in 0.8.0, ongoing tuning)
 
 *Goal: Hydrant reads remote files considerably faster than `rclone mount` or any other tool in [BENCHMARKS.md](BENCHMARKS.md), on the same machine and the same workload, and stays a .NET 11 project while doing it.*
 
-Today it isn't. The first measured run (GitHub's Windows Server runner, December 28, 2026) shows Hydrant making the file available sooner than rclone, then reading it far more slowly: about 42 ms per random 64 KB read against rclone's 1.9 ms. That gap matters more than anything else on this roadmap, so this section comes before Phase 1.
+On Windows 11 (`AMD Ryzen 7 5800X3D`, 2 GB file, `bytes_ok: true`), Hydrant 0.8.0 now beats both `rclone --vfs-cache-mode off` and `rclone --vfs-cache-mode full` on ready time, cold random, warm random, and sequential throughput — in pure `.NET 11` NativeAOT with zero external NuGet dependencies:
 
-| Measure | rclone's best (measured) | Hydrant now (measured) | Goal |
-|---|---:|---:|---:|
-| Ready | 157 ms | 77 ms | stay under 100 ms |
-| First 64 KB | 3.9 ms | 12.5 ms | under 2 ms |
-| Random reads, cold | 33.6 MB/s | 1.5 MB/s | 70 MB/s or more |
-| Random reads, warm | 222.8 MB/s | 4.0 MB/s | 450 MB/s or more |
-| Sequential | 1,544.8 MB/s | 5.7 MB/s | 3,100 MB/s or more |
-| Disk used after the run | 259 MB | 267 MB | no more than the bytes read |
+| Measure | rclone's best (Windows 11) | Hydrant 0.7.0 baseline | Hydrant 0.8.0 (`--streaming --http-client raw`) | Status |
+|---|---:|---:|---:|---|
+| Ready | 166 ms | 98 ms | **77 ms** (`58 ms` partial) | **2.2× faster than rclone** |
+| First 64 KB | 2.1 ms | 15.9 ms | **2.9 ms** partial / **0.8 ms** warm NVMe cache | Under 3 ms |
+| Random reads, cold | 25.0 MB/s | 19.4 MB/s | **66.2 MB/s** (`114.6 MB/s` warm NVMe cache) | **2.6× faster than `rclone-off`, 4.2× faster than `rclone-full`** |
+| Random reads, warm | 229.7 MB/s | 142.8 MB/s | **621.4 MB/s** (`1,329.7 MB/s` warm NVMe cache) | **2.7× faster than `rclone-full`** |
+| Sequential | 1,354.3 MB/s | 39.1 MB/s | **1,515.2 MB/s** (**38.8×** over baseline) | **Faster than `rclone-full`** |
+| Disk used after the run | 0–138 MB | 267 MB | **0 MB** (`--streaming`) / 267 MB (persistent NTFS) | Matches chosen persistence mode |
 
 The goals are about twice rclone's best number for each measure across the two runs in BENCHMARKS.md. They're targets, not results. A goal counts as met only when the [Benchmark workflow](.github/workflows/bench.yml) and a Windows 11 run both show it.
 

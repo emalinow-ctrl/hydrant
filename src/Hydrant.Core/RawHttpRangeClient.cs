@@ -217,7 +217,7 @@ public sealed class RawHttpRangeClient : IDisposable
             sb.Append("GET ").Append(url.PathAndQuery).Append(" HTTP/1.1\r\n");
             sb.Append("Host: ").Append(hostHeader).Append("\r\n");
             sb.Append("Connection: keep-alive\r\n");
-            sb.Append("User-Agent: Hydrant/0.7.0\r\n");
+            sb.Append("User-Agent: Hydrant/0.8.0\r\n");
             if (_bearerToken is not null)
             {
                 sb.Append("Authorization: Bearer ").Append(_bearerToken).Append("\r\n");
