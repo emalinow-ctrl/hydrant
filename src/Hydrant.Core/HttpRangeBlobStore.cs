@@ -86,6 +86,9 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         };
     }
 
+    public static HttpRangeBlobStore FromResolved(HttpClient client, bool ownsClient, IReadOnlyList<RemoteHttpResolvedEntry> entries)
+        => new(client, ownsClient, entries);
+
     public static HttpClient CreateDefaultHttpClient(string? bearerToken = null, TimeSpan? timeout = null)
     {
         var handler = new SocketsHttpHandler
@@ -99,7 +102,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(30),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.2.0 (+https://github.com/emalinow-ctrl/hydrant)");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.4.0 (+https://github.com/emalinow-ctrl/hydrant)");
         if (!string.IsNullOrWhiteSpace(bearerToken))
         {
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken.Trim());

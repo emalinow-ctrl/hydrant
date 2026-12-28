@@ -18,7 +18,11 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
     public const string ProviderName = "Hydrant";
-    public const string ProviderVersion = "0.2.0";
+    public const string ProviderVersion = "0.4.0";
+
+    private const uint FileAttributeDirectory = 0x10;
+    private const uint FileAttributeNormal = 0x80;
+    private const int PlaceholderTransferBatchSize = 1024;
 
     private readonly string _syncRootPath;
     private readonly IBlobStore _blobStore;
@@ -26,12 +30,19 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly HydrationTraceLog _trace;
     private readonly HydrateMode _hydrateMode;
     private readonly CF_HYDRATION_POLICY_PRIMARY _policy;
+    private readonly bool _lazyTreeEnabled;
     private readonly HydrationCoordinator _coordinator;
     private readonly ConcurrentDictionary<string, string> _shaToPath = new(StringComparer.OrdinalIgnoreCase);
 
+    private LazyTreeIndex? _lazyTree;
+    private long _lazyDirectoriesPopulated;
+    private long _lazyPlaceholdersTransferred;
     private GCHandle _selfHandle;
     private long _connectionKey;
     private bool _connected;
+
+    public long LazyDirectoriesPopulated => Interlocked.Read(ref _lazyDirectoriesPopulated);
+    public long LazyPlaceholdersTransferred => Interlocked.Read(ref _lazyPlaceholdersTransferred);
 
     public CfSyncProvider(
         string syncRootPath,
@@ -39,7 +50,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         HydrationTraceLog trace,
         HydrateMode hydrateMode,
         CF_HYDRATION_POLICY_PRIMARY policy,
-        int workers = 16)
+        int workers = 16,
+        bool lazyTree = false)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -47,6 +59,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _trace = trace;
         _hydrateMode = hydrateMode;
         _policy = policy;
+        _lazyTreeEnabled = lazyTree;
         _coordinator = new HydrationCoordinator(
             _blobStore,
             _executor,
@@ -61,10 +74,12 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
         string idText = $"hydrant:{_syncRootPath}";
         byte[] syncRootId = System.Text.Encoding.UTF8.GetBytes(idText);
+        byte[] rootDirId = _lazyTreeEnabled ? LazyTreeIndex.EncodeDirectoryIdentity(string.Empty) : [];
 
         fixed (char* namePtr = ProviderName)
         fixed (char* verPtr = ProviderVersion)
         fixed (byte* idPtr = syncRootId)
+        fixed (byte* rootFileIdPtr = rootDirId)
         {
             var reg = new CF_SYNC_REGISTRATION
             {
@@ -73,8 +88,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 ProviderVersion = verPtr,
                 SyncRootIdentity = idPtr,
                 SyncRootIdentityLength = (uint)syncRootId.Length,
-                FileIdentity = null,
-                FileIdentityLength = 0,
+                FileIdentity = _lazyTreeEnabled ? rootFileIdPtr : null,
+                FileIdentityLength = _lazyTreeEnabled ? (uint)rootDirId.Length : 0,
                 ProviderId = ProviderId,
             };
 
@@ -88,7 +103,9 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 },
                 Population = new CF_POPULATION_POLICY
                 {
-                    Primary = CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_ALWAYS_FULL,
+                    Primary = _lazyTreeEnabled
+                        ? CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_FULL
+                        : CF_POPULATION_POLICY_PRIMARY.CF_POPULATION_POLICY_ALWAYS_FULL,
                     Modifier = CF_POPULATION_POLICY_MODIFIER.CF_POPULATION_POLICY_MODIFIER_NONE,
                 },
                 InSync = CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
@@ -96,9 +113,10 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY.CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
             };
 
-            CF_REGISTER_FLAGS flags =
-                CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT |
-                CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT;
+            CF_REGISTER_FLAGS flags = _lazyTreeEnabled
+                ? CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+                : CF_REGISTER_FLAGS.CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT |
+                  CF_REGISTER_FLAGS.CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT;
 
             int hr = CfNative.CfRegisterSyncRoot(_syncRootPath, &reg, &policies, flags);
             if (hr < 0)
@@ -116,10 +134,23 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             }
         }
 
-        var byDir = new Dictionary<string, List<StoreManifestEntry>>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in manifest.Files)
         {
             _shaToPath.TryAdd(entry.Sha256Hex, entry.RelativePath);
+        }
+
+        if (_lazyTreeEnabled)
+        {
+            _lazyTree = LazyTreeIndex.Build(manifest);
+            Console.WriteLine(
+                $"Registered lazy-tree sync root '{_syncRootPath}' (policy={_policy}, mode={_hydrateMode}); " +
+                $"indexed {_lazyTree.TotalFiles:N0} file(s) across {_lazyTree.TotalDirectories:N0} virtual folder(s) (0 placeholders created upfront).");
+            return;
+        }
+
+        var byDir = new Dictionary<string, List<StoreManifestEntry>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in manifest.Files)
+        {
             string normalized = entry.RelativePath.Replace('/', Path.DirectorySeparatorChar);
             string fullPath = Path.Combine(_syncRootPath, normalized);
             string dir = Path.GetDirectoryName(fullPath) ?? _syncRootPath;
@@ -160,7 +191,6 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     private static unsafe int CreatePlaceholderBatch(string baseDir, List<StoreManifestEntry> entries)
     {
-        const uint FileAttributeNormal = 0x80;
         int count = entries.Count;
         var infos = new CF_PLACEHOLDER_CREATE_INFO[count];
         var nameHandles = new GCHandle[count];
@@ -229,23 +259,37 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     public unsafe void Connect()
     {
         _selfHandle = GCHandle.Alloc(this);
-        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[4];
-        callbacks[0] = new CF_CALLBACK_REGISTRATION
+        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[6];
+        int idx = 0;
+        callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
             Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_DATA,
             Callback = CfCallbackBridge.FetchDataPtr,
         };
-        callbacks[1] = new CF_CALLBACK_REGISTRATION
+        callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
             Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
             Callback = CfCallbackBridge.CancelFetchDataPtr,
         };
-        callbacks[2] = new CF_CALLBACK_REGISTRATION
+        callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
             Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
             Callback = CfCallbackBridge.DehydratePtr,
         };
-        callbacks[3] = CF_CALLBACK_REGISTRATION.End;
+        if (_lazyTreeEnabled)
+        {
+            callbacks[idx++] = new CF_CALLBACK_REGISTRATION
+            {
+                Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+                Callback = CfCallbackBridge.FetchPlaceholdersPtr,
+            };
+            callbacks[idx++] = new CF_CALLBACK_REGISTRATION
+            {
+                Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_CANCEL_FETCH_PLACEHOLDERS,
+                Callback = CfCallbackBridge.CancelFetchPlaceholdersPtr,
+            };
+        }
+        callbacks[idx] = CF_CALLBACK_REGISTRATION.End;
 
         CF_CONNECT_FLAGS connectFlags =
             CF_CONNECT_FLAGS.CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH |
@@ -265,6 +309,182 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         }
 
         _connected = true;
+    }
+
+    public unsafe void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_PLACEHOLDERS parameters)
+    {
+        if (_lazyTree is null)
+        {
+            Win32CfExecutor.TransferPlaceholders(
+                in info,
+                null,
+                0,
+                0,
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                CloudStatus.STATUS_SUCCESS,
+                out _);
+            return;
+        }
+
+        string relDir = string.Empty;
+        bool resolved = false;
+        if (info.FileIdentity != null && info.FileIdentityLength > 0)
+        {
+            var span = new ReadOnlySpan<byte>(info.FileIdentity, (int)info.FileIdentityLength);
+            resolved = LazyTreeIndex.TryDecodeDirectoryIdentity(span, out relDir);
+        }
+
+        if (!resolved)
+        {
+            string? volDos = info.VolumeDosName != null ? Marshal.PtrToStringUni((nint)info.VolumeDosName) : null;
+            string? normPath = info.NormalizedPath != null ? Marshal.PtrToStringUni((nint)info.NormalizedPath) : null;
+            resolved = LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, normPath, out relDir);
+        }
+
+        if (!resolved || !_lazyTree.TryGetDirectory(relDir, out VirtualDirectoryNode node))
+        {
+            Win32CfExecutor.TransferPlaceholders(
+                in info,
+                null,
+                0,
+                0,
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                CloudStatus.STATUS_SUCCESS,
+                out _);
+            return;
+        }
+
+        int dirCount = node.Directories.Count;
+        int fileCount = node.Files.Count;
+        int total = dirCount + fileCount;
+        Interlocked.Increment(ref _lazyDirectoriesPopulated);
+
+        if (total == 0)
+        {
+            Win32CfExecutor.TransferPlaceholders(
+                in info,
+                null,
+                0,
+                0,
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                CloudStatus.STATUS_SUCCESS,
+                out _);
+            return;
+        }
+
+        long nowFt = DateTime.UtcNow.ToFileTimeUtc();
+        for (int start = 0; start < total; start += PlaceholderTransferBatchSize)
+        {
+            int count = Math.Min(PlaceholderTransferBatchSize, total - start);
+            bool isFinalBatch = (start + count) >= total;
+            var infos = new CF_PLACEHOLDER_CREATE_INFO[count];
+            var nameHandles = new GCHandle[count];
+            var idHandles = new GCHandle[count];
+
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    int globalIdx = start + i;
+                    if (globalIdx < dirCount)
+                    {
+                        VirtualChildDirectory childDir = node.Directories[globalIdx];
+                        byte[] dirId = LazyTreeIndex.EncodeDirectoryIdentity(childDir.RelativePath);
+                        nameHandles[i] = GCHandle.Alloc(childDir.Name, GCHandleType.Pinned);
+                        idHandles[i] = GCHandle.Alloc(dirId, GCHandleType.Pinned);
+
+                        infos[i] = new CF_PLACEHOLDER_CREATE_INFO
+                        {
+                            RelativeFileName = (char*)nameHandles[i].AddrOfPinnedObject(),
+                            FsMetadata = new CF_FS_METADATA
+                            {
+                                BasicInfo = new FILE_BASIC_INFO
+                                {
+                                    CreationTime = nowFt,
+                                    LastAccessTime = nowFt,
+                                    LastWriteTime = nowFt,
+                                    ChangeTime = nowFt,
+                                    FileAttributes = FileAttributeDirectory,
+                                },
+                                FileSize = 0,
+                            },
+                            FileIdentity = (void*)idHandles[i].AddrOfPinnedObject(),
+                            FileIdentityLength = (uint)dirId.Length,
+                            // Leave DISABLE_ON_DEMAND_POPULATION unset so child folders populate lazily when entered.
+                            Flags = CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+                        };
+                    }
+                    else
+                    {
+                        StoreManifestEntry entry = node.Files[globalIdx - dirCount];
+                        string fileName = Path.GetFileName(entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                        byte[] shaBytes = Convert.FromHexString(entry.Sha256Hex);
+                        byte[] idBlob = FileIdentityCodec.Encode(entry.Size, shaBytes);
+                        long fileTime = entry.LastWriteUtcTicks > 0
+                            ? new DateTime(entry.LastWriteUtcTicks, DateTimeKind.Utc).ToFileTimeUtc()
+                            : nowFt;
+
+                        nameHandles[i] = GCHandle.Alloc(fileName, GCHandleType.Pinned);
+                        idHandles[i] = GCHandle.Alloc(idBlob, GCHandleType.Pinned);
+
+                        infos[i] = new CF_PLACEHOLDER_CREATE_INFO
+                        {
+                            RelativeFileName = (char*)nameHandles[i].AddrOfPinnedObject(),
+                            FsMetadata = new CF_FS_METADATA
+                            {
+                                BasicInfo = new FILE_BASIC_INFO
+                                {
+                                    CreationTime = fileTime,
+                                    LastAccessTime = fileTime,
+                                    LastWriteTime = fileTime,
+                                    ChangeTime = fileTime,
+                                    FileAttributes = FileAttributeNormal,
+                                },
+                                FileSize = entry.Size,
+                            },
+                            FileIdentity = (void*)idHandles[i].AddrOfPinnedObject(),
+                            FileIdentityLength = (uint)idBlob.Length,
+                            Flags = CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+                        };
+                    }
+                }
+
+                CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS opFlags = isFinalBatch
+                    ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+                    : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS.CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE;
+
+                fixed (CF_PLACEHOLDER_CREATE_INFO* infosPtr = infos)
+                {
+                    int hr = Win32CfExecutor.TransferPlaceholders(
+                        in info,
+                        infosPtr,
+                        (uint)count,
+                        total,
+                        opFlags,
+                        CloudStatus.STATUS_SUCCESS,
+                        out uint processed);
+                    Interlocked.Add(ref _lazyPlaceholdersTransferred, processed);
+                    if (hr < 0)
+                    {
+                        Console.Error.WriteLine($"Warning: TransferPlaceholders for '{relDir}' returned 0x{unchecked((uint)hr):X8} (processed {processed}/{count})");
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (nameHandles[i].IsAllocated) nameHandles[i].Free();
+                    if (idHandles[i].IsAllocated) idHandles[i].Free();
+                }
+            }
+        }
+    }
+
+    public void OnCancelFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters)
+    {
+        // Directory population is satisfied from the in-memory LazyTreeIndex synchronously without network waits.
     }
 
     public unsafe void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_DATA parameters)
