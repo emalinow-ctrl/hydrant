@@ -424,25 +424,26 @@ static FLT_PREOP_CALLBACK_STATUS HydrantPreRead(
     }
 
     readOffset.QuadPart = (LONGLONG)alignedStart;
-    status = FltReadFile(
-        FltObjects->Instance,
-        FltObjects->FileObject,
-        &readOffset,
-        alignedLen,
-        bounceBuf,
-        FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET,
-        &bytesRead,
-        NULL,
-        NULL);
 
     /*
-     * cldflt.sys can reject hydration on FILE_FLAG_OVERLAPPED (!FO_SYNCHRONOUS_IO)
-     * handles with STATUS_CLOUD_FILE_NOT_SUPPORTED (Win32 379). Retry cleanly via
-     * an internal synchronous kernel handle strictly below our instance.
+     * Only issue synchronous FltReadFile directly on FO_SYNCHRONOUS_IO file objects.
+     * On FILE_FLAG_OVERLAPPED (!FO_SYNCHRONOUS_IO) handles, cldflt.sys can either fail
+     * with STATUS_CLOUD_FILE_NOT_SUPPORTED (Win32 379) or pend the read asynchronously
+     * (and NT_SUCCESS(STATUS_PENDING) is TRUE). Use an internal synchronous kernel handle
+     * strictly below our instance so the bounce read is guaranteed synchronous and complete.
      */
-    if (!NT_SUCCESS(status) &&
-        status != STATUS_END_OF_FILE &&
-        !FlagOn(FltObjects->FileObject->Flags, FO_SYNCHRONOUS_IO)) {
+    if (FlagOn(FltObjects->FileObject->Flags, FO_SYNCHRONOUS_IO)) {
+        status = FltReadFile(
+            FltObjects->Instance,
+            FltObjects->FileObject,
+            &readOffset,
+            alignedLen,
+            bounceBuf,
+            FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET,
+            &bytesRead,
+            NULL,
+            NULL);
+    } else {
         status = HydrantReadViaSyncHandle(
             Data,
             FltObjects,
