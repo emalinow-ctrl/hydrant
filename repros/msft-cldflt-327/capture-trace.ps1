@@ -24,8 +24,8 @@ if (-not (Test-Path $Exe)) {
 # Unload hydrantflt if present so raw cldflt.sys behavior is recorded
 fltmc unload hydrantflt 2>$null | Out-Null
 
-Write-Host "== Starting WPR trace ($Wprp!CldFltRepro.Verbose.File)..." -ForegroundColor Cyan
-wpr.exe -start "$Wprp!CldFltRepro.Verbose.File" -filemode
+Write-Host "== Starting WPR trace ($Wprp!CldFltRepro)..." -ForegroundColor Cyan
+wpr.exe -start "$Wprp!CldFltRepro" -filemode
 if ($LASTEXITCODE -ne 0) { throw "wpr.exe -start failed (run from an elevated PowerShell 7 prompt)." }
 
 try {
