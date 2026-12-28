@@ -68,6 +68,8 @@ public sealed class MountConfigFileDto
 [JsonSerializable(typeof(ControlActionDto))]
 [JsonSerializable(typeof(MountEntryConfigDto))]
 [JsonSerializable(typeof(MountConfigFileDto))]
+[JsonSerializable(typeof(HopStatDto))]
+[JsonSerializable(typeof(TimingReportDto))]
 public sealed partial class ControlPlaneJsonContext : JsonSerializerContext
 {
 }
@@ -79,6 +81,7 @@ public interface IControlPlaneHandler
     ControlActionDto RemoveMount(string syncRoot, bool unregister);
     ControlActionDto DehydrateAll();
     ControlActionDto RequestStop();
+    TimingReportDto GetTiming() => new() { Enabled = false };
 }
 
 /// <summary>
@@ -217,9 +220,10 @@ public sealed class ControlPlaneServer : IDisposable
             "mount-add" => JsonSerializer.Serialize(_handler.AddMount(req.Args), ControlPlaneJsonContext.Default.ControlActionDto),
             "mount-remove" => JsonSerializer.Serialize(_handler.RemoveMount(req.SyncRoot ?? string.Empty, req.Unregister), ControlPlaneJsonContext.Default.ControlActionDto),
             "dehydrate-all" => JsonSerializer.Serialize(_handler.DehydrateAll(), ControlPlaneJsonContext.Default.ControlActionDto),
+            "timing" => JsonSerializer.Serialize(_handler.GetTiming(), ControlPlaneJsonContext.Default.TimingReportDto),
             "stop" => JsonSerializer.Serialize(_handler.RequestStop(), ControlPlaneJsonContext.Default.ControlActionDto),
             _ => JsonSerializer.Serialize(
-                new ControlActionDto { Ok = false, Action = act, Message = "Unknown command. Use: status | mounts | mount-add | mount-remove | dehydrate-all | stop" },
+                new ControlActionDto { Ok = false, Action = act, Message = "Unknown command. Use: status | mounts | timing | mount-add | mount-remove | dehydrate-all | stop" },
                 ControlPlaneJsonContext.Default.ControlActionDto),
         };
     }

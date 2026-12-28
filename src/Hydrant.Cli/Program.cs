@@ -89,7 +89,7 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--trace-timing] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [mount options...]");
@@ -104,7 +104,7 @@ internal static class Program
         Console.WriteLine("  hydrant mounts [--json] [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant mount-add <mountCommand> <args...> [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant mount-remove <syncRootPath> [--unmount] [--pipe hydrant-ctl]");
-        Console.WriteLine("  hydrant ctl <status|mounts|dehydrate-all|stop> [--pipe hydrant-ctl]");
+        Console.WriteLine("  hydrant ctl <status|mounts|timing|dehydrate-all|stop> [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant unmount <syncRootPath>   |   hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin/unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
         Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
@@ -171,6 +171,7 @@ internal static class Program
 
         host.WaitUntilStopped();
         var summary = session.ToSummary();
+        string? timingTable = session.Timing?.FormatTable();
         host.Dispose();
 
         string cachePart = summary.CacheHits + summary.CacheMisses > 0
@@ -179,6 +180,10 @@ internal static class Program
         string valPart = summary.ValidateData ? $" validatedChunks={summary.ValidatedChunks}" : string.Empty;
         string quotaPart = summary.QuotaEvictions > 0 ? $" quotaEvictions={summary.QuotaEvictions}" : string.Empty;
         Console.WriteLine($"Disconnecting. requested={summary.RequestedBytes}B transferred={summary.TransferredBytes}B skipped={summary.CancelledBytesSkipped}B failures={summary.Failures}{cachePart}{valPart}{quotaPart}");
+        if (timingTable is not null)
+        {
+            Console.WriteLine(timingTable);
+        }
         return 0;
     }
 
@@ -392,7 +397,9 @@ internal static class Program
             int workers = GetIntOption(args, "--workers", 16);
             bool lazyTree = HasFlag(args, "--lazy-tree");
             bool validateData = HasFlag(args, "--validate-data");
+            bool traceTiming = HasFlag(args, "--trace-timing");
             bool useTui = allowTui && HasFlag(args, "--tui");
+            HopTimingTracker? timingTracker = traceTiming ? new HopTimingTracker() : null;
 
             IBlobStore activeBackend = rawBackend;
             TieredCacheBlobStore? cache = null;
@@ -446,7 +453,8 @@ internal static class Program
                 workers,
                 lazyTree: lazyTree,
                 validateData: validateData,
-                onFileClosed: quota is null ? null : quota.NotifyFileClosed);
+                onFileClosed: quota is null ? null : quota.NotifyFileClosed,
+                timing: timingTracker);
             provider.RegisterAndPopulate(manifest);
             provider.Connect();
 
@@ -469,6 +477,7 @@ internal static class Program
                 Prefetcher = prefetcher,
                 Quota = quota,
                 Tui = tui,
+                Timing = timingTracker,
                 OwnedBackend = ownedBackend,
             };
         }

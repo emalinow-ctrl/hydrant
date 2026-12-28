@@ -197,20 +197,23 @@ function Stop-Quietly($proc) {
 
 function Test-Hydrant([int64[]] $offsets) {
     $root = Join-Path $WorkDir "hydrant"
+    $pipe = "hydrant-bench-$PID"
     & $HydrantExe unmount $root *> $null
     if (Test-Path $root) { Remove-Item $root -Recurse -Force }
     New-Item -ItemType Directory -Force $root | Out-Null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process $HydrantExe -ArgumentList @("mount-http", "$Url/bench.bin", $root, "--policy", "partial", "--hydrate-mode", "range") `
+    $p = Start-Process $HydrantExe -ArgumentList @("mount-http", "$Url/bench.bin", $root, "--policy", "partial", "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) `
         -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "hydrant.log") -RedirectStandardError (Join-Path $WorkDir "hydrant.err")
     try {
         $file = Join-Path $root "bench.bin"
         $ready = Wait-ForFile $file $sw
         $r = Invoke-Workload $file $offsets
+        $timingJson = (& $HydrantExe ctl timing --pipe $pipe 2>$null) -join "`n"
+        $timing = if ($timingJson -and $timingJson.Trim().StartsWith('{')) { $timingJson | ConvertFrom-Json } else { $null }
         $status = & $HydrantExe status $file
         $line = $status | Where-Object { $_ -match '^OnDiskData:\s+([\d,]+)' } | Select-Object -First 1
         $disk = if ($line) { [Math]::Round([int64](($line -replace '^OnDiskData:\s+', '') -replace '[^\d]', '') / 1MB, 2) } else { -1 }
-        $r | Add-Member ready_ms $ready -PassThru | Add-Member disk_mb $disk -PassThru
+        $r | Add-Member ready_ms $ready -PassThru | Add-Member disk_mb $disk -PassThru | Add-Member timing $timing -PassThru
     } finally {
         Stop-Quietly $p
         & $HydrantExe unmount $root *> $null
@@ -338,5 +341,15 @@ foreach ($k in $results.Keys) {
         $r.random_cold_mbps, $r.random_warm_mbps, $r.seq_mbps, $(if ($null -eq $r.disk_mb) { "n/a" } else { $r.disk_mb }), $(if ($r.bytes_ok) { "yes" } else { "NO" }))
 }
 Write-Host ""
+if ($results.Contains("hydrant") -and $null -ne $results["hydrant"].timing -and $results["hydrant"].timing.enabled) {
+    $t = $results["hydrant"].timing
+    Write-Host ("Hydrant per-hop breakdown ({0} chunks, {1:N1} B/chunk alloc, {2:F3} ms/MB CPU):" -f $t.sampleCount, $t.allocBytesPerRead, $t.cpuMsPerMb)
+    Write-Host "| Hop | P50 (ms) | P99 (ms) | Mean (ms) |"
+    Write-Host "|---|---:|---:|---:|"
+    foreach ($h in $t.hops) {
+        Write-Host ("| {0} | {1:F3} | {2:F3} | {3:F3} |" -f $h.name, $h.p50Ms, $h.p99Ms, $h.meanMs)
+    }
+    Write-Host ""
+}
 Write-Host "Saved $OutFile"
 $global:LASTEXITCODE = 0

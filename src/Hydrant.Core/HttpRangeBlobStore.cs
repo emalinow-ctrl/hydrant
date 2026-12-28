@@ -395,6 +395,10 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
 
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     .ConfigureAwait(false);
+                if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
+                {
+                    stamp.FirstByteTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
 
                 if (resp.StatusCode is HttpStatusCode.TooManyRequests or
                     HttpStatusCode.BadGateway or

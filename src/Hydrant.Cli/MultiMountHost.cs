@@ -22,6 +22,7 @@ internal sealed class ActiveMountSession : IDisposable
     public AdaptivePrefetchBlobStore? Prefetcher { get; init; }
     public QuotaEvictionWatcher? Quota { get; init; }
     public LiveTuiDashboard? Tui { get; init; }
+    public HopTimingTracker? Timing { get; init; }
     public IDisposable? OwnedBackend { get; init; }
 
     public MountSummaryDto ToSummary() => new()
@@ -194,6 +195,18 @@ internal sealed class MultiMountHost : IControlPlaneHandler, IDisposable
             Action = "stop",
             Message = "Stopping Hydrant daemon.",
         };
+    }
+
+    public TimingReportDto GetTiming()
+    {
+        foreach (ActiveMountSession session in _mounts.Values)
+        {
+            if (session.Timing is not null)
+            {
+                return session.Timing.BuildReport();
+            }
+        }
+        return new TimingReportDto { Enabled = false };
     }
 
     public void LoadConfigFile(string configPath)

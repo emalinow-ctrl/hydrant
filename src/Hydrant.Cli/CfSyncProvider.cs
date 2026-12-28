@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Hydrant.Core;
@@ -34,6 +35,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private readonly bool _lazyTreeEnabled;
     private readonly bool _validateDataEnabled;
     private readonly Action? _onFileClosed;
+    private readonly HopTimingTracker? _timing;
     private readonly HydrationCoordinator _coordinator;
     private readonly DataValidationVerifier _verifier;
     private readonly ConcurrentDictionary<string, string> _shaToPath = new(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +60,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         int workers = 16,
         bool lazyTree = false,
         bool validateData = false,
-        Action? onFileClosed = null)
+        Action? onFileClosed = null,
+        HopTimingTracker? timing = null)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -69,13 +72,15 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         _lazyTreeEnabled = lazyTree;
         _validateDataEnabled = validateData;
         _onFileClosed = onFileClosed;
+        _timing = timing;
         _verifier = new DataValidationVerifier(_blobStore);
         _coordinator = new HydrationCoordinator(
             _blobStore,
             _executor,
             _trace,
             maxConcurrency: workers,
-            wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile);
+            wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile,
+            timing: _timing);
     }
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)
@@ -518,6 +523,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public unsafe void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_DATA parameters)
     {
+        long callbackTicks = _timing is not null ? Stopwatch.GetTimestamp() : 0;
         if (info.FileIdentity == null || info.FileIdentityLength == 0)
         {
             return;
@@ -551,7 +557,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             parameters.OptionalFileOffset,
             parameters.OptionalLength,
             IsRecovery: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_RECOVERY) != 0,
-            IsExplicitHydration: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0));
+            IsExplicitHydration: (parameters.Flags & CF_CALLBACK_FETCH_DATA_FLAGS.CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) != 0,
+            CallbackEnteredTicks: callbackTicks));
     }
 
     public unsafe void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters)

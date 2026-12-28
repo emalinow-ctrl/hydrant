@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="Hydrant" Team="Hydrant" Comments="Correlates cldflt.sys Cloud Files kernel events, CPU sampling, context switches, TCP/IP, .NET 11 runtime (GC/ThreadPool/Http/Sockets), and Hydrant-Provider hop timings.">
+  <Profiles>
+    <SystemCollector Id="SystemCollector_Hydrant" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </SystemCollector>
+
+    <EventCollector Id="EventCollector_Hydrant" Name="Hydrant Event Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </EventCollector>
+
+    <SystemProvider Id="SystemProvider_Hydrant">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="DiskIO" />
+        <Keyword Value="FileIO" />
+        <Keyword Value="FileIOInit" />
+        <Keyword Value="Loader" />
+        <Keyword Value="NetworkTrace" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="CSwitch" />
+        <Stack Value="ReadyThread" />
+        <Stack Value="SampledProfile" />
+      </Stacks>
+    </SystemProvider>
+
+    <!-- Windows Cloud Files Filter Driver (cldflt.sys) -->
+    <EventProvider Id="EventProvider_CloudFiles" Name="0C87C504-37D9-4807-99A8-281E1C1A6838" Level="5" />
+
+    <!-- .NET Runtime: GC (0x1), ThreadPool (0x10000), Contention (0x4000), Exception (0x8000), Threading (0x10000) -->
+    <EventProvider Id="EventProvider_DotNetRuntime" Name="E13C0D23-CCEC-4E57-B5E3-CECCACC780D1" Level="5">
+      <Keywords>
+        <Keyword Value="0x0001C001" />
+      </Keywords>
+    </EventProvider>
+
+    <!-- .NET Networking: System.Net.Http and System.Net.Sockets -->
+    <EventProvider Id="EventProvider_SystemNetHttp" Name="D30B5633-7EF1-5485-B4E0-94979B102068" Level="5" />
+    <EventProvider Id="EventProvider_SystemNetSockets" Name="D5B2E7D4-B6EC-50AE-7CDE-AF89427AD21F" Level="5" />
+
+    <!-- Hydrant EventSource (Hydrant-Provider) including Event 8 HopTiming -->
+    <EventProvider Id="EventProvider_Hydrant" Name="*Hydrant-Provider" Level="5" />
+
+    <Profile Id="Hydrant.Verbose.File" Name="Hydrant" Description="Full Hydrant + cldflt.sys + .NET 11 + TCP/IP latency trace (file)" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector_Hydrant">
+          <SystemProviderId Value="SystemProvider_Hydrant" />
+        </SystemCollectorId>
+        <EventCollectorId Value="EventCollector_Hydrant">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_CloudFiles" />
+            <EventProviderId Value="EventProvider_DotNetRuntime" />
+            <EventProviderId Value="EventProvider_SystemNetHttp" />
+            <EventProviderId Value="EventProvider_SystemNetSockets" />
+            <EventProviderId Value="EventProvider_Hydrant" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="Hydrant.Verbose.Memory" Name="Hydrant" Description="Full Hydrant + cldflt.sys + .NET 11 + TCP/IP latency trace (memory)" Base="Hydrant.Verbose.File" LoggingMode="Memory" DetailLevel="Verbose" />
+  </Profiles>
+</WindowsPerformanceRecorder>

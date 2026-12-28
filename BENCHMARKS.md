@@ -42,6 +42,24 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 
 As on the server runner, `rclone, full cache` reported 0 MB on disk because rclone was still flushing its sparse cache directory when the script measured it.
 
+#### Measured Latency Budget (Step 0 — `--trace-timing` on Windows 11)
+
+Measured across 4,543 chunks (`280.2 MB` transferred) on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside the targets from [docs/performance-plan.md](docs/performance-plan.md):
+
+| Hop | Target (ms) | Measured P50 (ms) | Measured P99 (ms) | Measured Mean (ms) | Moved by |
+|---|---:|---:|---:|---:|---|
+| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | 0.394 | 0.045 | Step 1 |
+| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | 1.545 | 0.154 | Step 1 / Step 4 |
+| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | 0.689 | 0.485 | Step 2 / Step 4 |
+| Reading 64 KB body (`body_read`) | 0.200 | 0.066 | 0.287 | 0.070 | Already under budget |
+| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | 1.422 | 0.779 | Step 2 / Step 4 |
+| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | 0.333 | 0.157 | Step 1 |
+| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **3.614** | **1.690** | Steps 1–4 |
+
+- **Managed allocations per chunk:** `5,751.5 B/chunk` (`26.1 MB` total; target: `0 B` in steady state — Step 1).
+- **Hydrant CPU time per MB:** `12.162 ms/MB` (`3,250 ms` total).
+- **WPR kernel correlation profile:** [`scripts/perf/hydrant.wprp`](scripts/perf/hydrant.wprp) captures `cldflt.sys`, CPU sampling, context switches, TCP/IP, `.NET 11` GC/ThreadPool/Http/Sockets, and `Hydrant-Provider` Event 8 hop timings in a single `.etl` trace.
+
 ### GitHub's Windows Server runner
 
 Measured on December 28, 2026, by the [Benchmark workflow](.github/workflows/bench.yml): Windows Server 2025 Datacenter (10.0.26100), AMD EPYC 9V45, 16 GB of memory, Hydrant 0.7.0, rclone v1.76.1. Every tool returned the correct bytes.

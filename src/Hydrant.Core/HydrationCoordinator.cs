@@ -16,6 +16,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     private readonly IBlobStore _store;
     private readonly ICfExecutor _executor;
     private readonly HydrationTraceLog _trace;
+    private readonly HopTimingTracker? _timing;
     private readonly long _maxChunkSize;
     private readonly bool _wholeFileBaseline;
     private readonly ConcurrentDictionary<long, FileHydrationState> _files = new();
@@ -33,7 +34,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         HydrationTraceLog trace,
         int maxConcurrency = 16,
         long maxChunkSize = RangeMath.DefaultChunkSize,
-        bool wholeFileBaseline = false)
+        bool wholeFileBaseline = false,
+        HopTimingTracker? timing = null)
     {
         if (maxConcurrency <= 0)
         {
@@ -47,6 +49,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         _store = store;
         _executor = executor;
         _trace = trace;
+        _timing = timing;
         _maxChunkSize = maxChunkSize;
         _wholeFileBaseline = wholeFileBaseline;
 
@@ -59,6 +62,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
     public void EnqueueFetch(HydrationRequest request)
     {
+        long t0 = _timing is not null
+            ? (request.CallbackEnteredTicks != 0 ? request.CallbackEnteredTicks : Stopwatch.GetTimestamp())
+            : 0;
         var ctx = request.Context;
         long reqLength = request.RequiredLength;
         long reqOffset = request.RequiredOffset;
@@ -169,6 +175,11 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             }
             state.FileSize = ctx.FileSize;
             state.ActiveDemand.Add(aligned);
+            if (_timing is not null)
+            {
+                state.PendingCallbackTicks = t0;
+                state.PendingEnqueuedTicks = Stopwatch.GetTimestamp();
+            }
 
             // Schedule work if there is uncovered demand and we haven't already queued enough wakeups.
             if (!state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
@@ -368,6 +379,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             {
                 InFlightClaim? claim = null;
                 TransferContext? ctx = null;
+                long hopT0 = 0;
+                long hopT1 = 0;
+                long hopT2 = 0;
 
                 lock (state.Sync)
                 {
@@ -395,21 +409,39 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     state.InFlight.Add(chunk);
                     state.InFlightClaims.Add(claim);
                     ctx = state.LatestContext;
+                    if (_timing is not null)
+                    {
+                        hopT2 = Stopwatch.GetTimestamp();
+                        hopT0 = state.PendingCallbackTicks;
+                        hopT1 = state.PendingEnqueuedTicks;
+                        state.PendingCallbackTicks = 0;
+                        state.PendingEnqueuedTicks = 0;
+                    }
                 }
 
                 int claimLength = (int)claim.Range.Length;
                 byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(claimLength);
                 var sw = Stopwatch.StartNew();
+                HttpTimingStamp? httpStamp = _timing is not null ? new HttpTimingStamp() : null;
+                long hopT4 = 0;
                 try
                 {
                     int bytesRead;
                     try
                     {
+                        if (httpStamp is not null)
+                        {
+                            HttpTimingStamp.Current = httpStamp;
+                        }
                         bytesRead = await _store.ReadRangeAsync(
                             ctx.Sha256Hex,
                             claim.Range.Start,
                             rentedBuffer.AsMemory(0, claimLength),
                             claim.Cts.Token).ConfigureAwait(false);
+                        if (_timing is not null)
+                        {
+                            hopT4 = Stopwatch.GetTimestamp();
+                        }
                     }
                     catch (OperationCanceledException) when (claim.Cts.IsCancellationRequested && !shutdownToken.IsCancellationRequested)
                     {
@@ -436,6 +468,13 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         sw.Stop();
                         FailStillDemanded(state, ctx, claim.Range, ClassifyStoreFailure(ex), ex, sw.Elapsed.TotalMilliseconds);
                         continue;
+                    }
+                    finally
+                    {
+                        if (httpStamp is not null)
+                        {
+                            HttpTimingStamp.Current = null;
+                        }
                     }
 
                     // Atomically snapshot and consume only the still-demanded sub-ranges right before transfer.
@@ -507,6 +546,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                 }
 
                                 int hr = _executor.TransferData(target, part.Start, rentedBuffer.AsMemory(localOffset, localLength));
+                                long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
                                 if (IsRequestGone(hr))
                                 {
                                     lock (state.Sync)
@@ -526,6 +566,32 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                     sw.Elapsed.TotalMilliseconds,
                                     hr >= 0 ? CloudStatus.STATUS_SUCCESS : hr,
                                     IsRequestGone(hr) ? $"request {target.RequestKey} already gone" : null));
+
+                                if (_timing is not null && hr >= 0)
+                                {
+                                    long hopT6 = Stopwatch.GetTimestamp();
+                                    long t3 = httpStamp is not null && httpStamp.FirstByteTicks > hopT2
+                                        ? httpStamp.FirstByteTicks
+                                        : hopT2;
+                                    double demandMs = hopT0 > 0 && hopT1 >= hopT0 ? HopTimingTracker.TicksToMs(hopT1 - hopT0) : 0;
+                                    double wakeMs = hopT1 > 0 && hopT2 >= hopT1 ? HopTimingTracker.TicksToMs(hopT2 - hopT1) : 0;
+                                    double ttfbMs = t3 > hopT2 ? HopTimingTracker.TicksToMs(t3 - hopT2) : 0;
+                                    double bodyMs = hopT4 >= t3 ? HopTimingTracker.TicksToMs(hopT4 - t3) : 0;
+                                    double cfExecMs = hopT5 >= hopT4 ? HopTimingTracker.TicksToMs(hopT5 - hopT4) : 0;
+                                    double traceMs = hopT6 >= hopT5 ? HopTimingTracker.TicksToMs(hopT6 - hopT5) : 0;
+                                    long startRef = hopT0 > 0 ? hopT0 : hopT2;
+                                    double totalMs = HopTimingTracker.TicksToMs(hopT6 - startRef);
+
+                                    _timing.Record(new HopTimingSample(
+                                        demandMs,
+                                        wakeMs,
+                                        ttfbMs,
+                                        bodyMs,
+                                        cfExecMs,
+                                        traceMs,
+                                        totalMs,
+                                        localLength));
+                                }
                             }
                         }
                         catch (Exception ex)
@@ -843,6 +909,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
         /// <summary>Set when the TransferKey was reused for another file; this state must not transfer anything.</summary>
         public bool Retired { get; set; }
+
+        public long PendingCallbackTicks { get; set; }
+        public long PendingEnqueuedTicks { get; set; }
     }
 
     /// <summary>
