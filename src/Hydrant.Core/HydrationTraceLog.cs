@@ -5,15 +5,17 @@ namespace Hydrant.Core;
 public sealed class HydrationTraceLog
 {
     private readonly Action<string>? _consoleSink;
+    private readonly Action<HydrationEvent>? _eventSink;
     private readonly ConcurrentQueue<HydrationEvent> _events = new();
     private long _totalRequestedBytes;
     private long _totalTransferredBytes;
     private long _totalCancelledBytesSkipped;
     private long _totalFailures;
 
-    public HydrationTraceLog(Action<string>? consoleSink = null)
+    public HydrationTraceLog(Action<string>? consoleSink = null, Action<HydrationEvent>? eventSink = null)
     {
         _consoleSink = consoleSink;
+        _eventSink = eventSink;
     }
 
     public long TotalRequestedBytes => Interlocked.Read(ref _totalRequestedBytes);
@@ -45,8 +47,10 @@ public sealed class HydrationTraceLog
         {
             _consoleSink(FormatEvent(ev));
         }
+        _eventSink?.Invoke(ev);
 
         HydrantEventSource.Log.Record(in ev);
+        HydrantMetrics.Shared.Record(in ev);
     }
 
     public static string FormatEvent(HydrationEvent ev)

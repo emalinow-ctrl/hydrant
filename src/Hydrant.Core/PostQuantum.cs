@@ -420,6 +420,7 @@ public sealed class PqContainerBlobStore : IBlobStore, IDisposable
                         cipher.AsSpan(plainLen, PqContainer.TagBytes),
                         plain.AsSpan(0, plainLen),
                         PqContainer.Aad(_salt, ci, plainLen, ci == chunkCount - 1));
+                    HydrantMetrics.Shared.RecordVerifiedBlock();
                 }
                 catch (CryptographicException ex)
                 {

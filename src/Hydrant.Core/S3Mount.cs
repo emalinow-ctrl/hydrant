@@ -142,7 +142,7 @@ public static class S3Mount
             innerHandler ?? new SocketsHttpHandler { MaxConnectionsPerServer = 64, PooledConnectionLifetime = TimeSpan.FromMinutes(10) },
             accessKey, secretKey, region, sessionToken);
         var client = new HttpClient(signing) { Timeout = TimeSpan.FromSeconds(60) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.4.0 (+https://github.com/emalinow-ctrl/hydrant)");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.5.0 (+https://github.com/emalinow-ctrl/hydrant)");
 
         try
         {

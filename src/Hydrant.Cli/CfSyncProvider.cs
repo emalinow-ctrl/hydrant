@@ -18,7 +18,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
     public const string ProviderName = "Hydrant";
-    public const string ProviderVersion = "0.4.0";
+    public const string ProviderVersion = "0.5.0";
 
     private const uint FileAttributeDirectory = 0x10;
     private const uint FileAttributeNormal = 0x80;

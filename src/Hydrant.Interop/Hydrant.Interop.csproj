@@ -3,6 +3,29 @@
     <TargetFramework>net11.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
-    <NoWarn>$(NoWarn);CA1401</NoWarn>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CA1401;CS1591</NoWarn>
+
+    <IsPackable>true</IsPackable>
+    <PackageId>Hydrant.CfApi</PackageId>
+    <Version>0.5.0</Version>
+    <Authors>emalinow-ctrl</Authors>
+    <Description>Zero-dependency NativeAOT-ready C# LibraryImport bindings, UnmanagedCallersOnly callback bridge, and Windows SDK &lt;cfapi.h&gt; byte-verified struct/offset layouts for Windows Cloud Files API (cldapi.dll / cldflt.sys).</Description>
+    <PackageTags>windows;cfapi;cldapi;cldflt;cloud-files;nativeaot;interop;pinvoke;placeholder</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/emalinow-ctrl/hydrant</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/emalinow-ctrl/hydrant.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>NUGET_README.md</PackageReadmeFile>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="NUGET_README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>
