@@ -35,7 +35,8 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Hydrant (Step 1+2) | 69 | 10.6 | 30.0 | 133.4 | 295.8 | 267 |
+| Hydrant (Step 4a `--http-client raw`) | 62 | 8.5 | 29.5 | 167.7 | 355.3 | 267 |
+| Hydrant (Step 1+2 `SocketsHttpHandler`) | 69 | 10.6 | 30.0 | 133.4 | 295.8 | 267 |
 | Hydrant (baseline) | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
 | rclone, no cache | 167 | 2.0 | 31.2 | 35.6 | 769.0 | 0 |
 | rclone, full cache | 162 | 1.6 | 16.2 | 253.7 | 1,298.2 | 138 |
@@ -45,18 +46,18 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 
 Measured on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside the targets from [docs/performance-plan.md](docs/performance-plan.md):
 
-| Hop | Target (ms) | Baseline P50 (ms) | Step 1+2 P50 (ms) | Step 1+2 P99 (ms) | Moved by |
+| Hop | Target (ms) | Baseline P50 (ms) | Step 4a P50 (ms) | Step 4a P99 (ms) | Status |
 |---|---:|---:|---:|---:|---|
-| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | 0.003 | 0.011 | Step 1 (P99 0.394 → 0.011 ms) |
-| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | 0.060 | 1.347 | Step 1 / Step 4 |
-| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | 0.399 | 1.296 | Step 2 / Step 4 |
-| Reading body (`body_read`) | 0.200 | 0.066 | 0.198 | 0.857 | Larger adaptive chunks (64 KB → 4 MB) |
-| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | 1.155 | 3.614 | 5.6× fewer kernel calls (4,543 → 814) |
-| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.003** | Step 1 (143× faster) |
-| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **1.971** | **4.461** | Steps 1–4 |
+| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | **0.003** | **0.011** | Under target |
+| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | 0.443 | 1.561 | Next: inline / longer spin |
+| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | **0.350** | 0.987 | **Under target (`--http-client raw`)** |
+| Reading body (`body_read`) | 0.200 | 0.066 | **0.153** | 0.900 | **Under target** |
+| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | 1.203 | 2.638 | 6.1× fewer kernel calls (4,543 → 747) |
+| Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.006** | **143× faster** |
+| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **2.254** | **4.175** | 6.1× larger chunks |
 
-- **Total managed allocations (`280 MB` workload):** dropped **40%** (`26.1 MB` → `15.8 MB`), and chunks dropped **5.6×** (`4,543` → `814`).
-- **Hydrant CPU time per MB:** dropped **5.5×** (`12.162 ms/MB` → `2.221 ms/MB`).
+- **Total managed allocations (`280 MB` workload):** dropped **77.5%** (`26.1 MB` → `13.7 MB` → **`5.88 MB`** with `--http-client raw`).
+- **Hydrant CPU time per MB:** dropped **5.5×** (`12.162 ms/MB` → **`2.222 ms/MB`**).
 - **WPR kernel correlation profile:** [`scripts/perf/hydrant.wprp`](scripts/perf/hydrant.wprp) captures `cldflt.sys`, CPU sampling, context switches, TCP/IP, `.NET 11` GC/ThreadPool/Http/Sockets, and `Hydrant-Provider` Event 8 hop timings in a single `.etl` trace.
 
 ### GitHub's Windows Server runner

@@ -61,7 +61,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         bool lazyTree = false,
         bool validateData = false,
         Action? onFileClosed = null,
-        HopTimingTracker? timing = null)
+        HopTimingTracker? timing = null,
+        bool useDedicatedWorkers = false)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
@@ -82,7 +83,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             wholeFileBaseline: _hydrateMode == HydrateMode.WholeFile,
             timing: _timing,
             maxSequentialChunkSize: HydrationCoordinator.DefaultMaxSequentialChunkSize,
-            pipelineDepth: HydrationCoordinator.DefaultPipelineDepth);
+            pipelineDepth: HydrationCoordinator.DefaultPipelineDepth,
+            useDedicatedWorkers: useDedicatedWorkers);
     }
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)

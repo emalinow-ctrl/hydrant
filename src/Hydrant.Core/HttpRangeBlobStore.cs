@@ -57,6 +57,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
 {
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
+    private readonly RawHttpRangeClient? _rawClient;
     private readonly FrozenDictionary<string, RemoteHttpResolvedEntry> _entries;
     private readonly int _maxRetries;
 
@@ -66,10 +67,12 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         HttpClient http,
         bool ownsClient,
         IReadOnlyList<RemoteHttpResolvedEntry> entries,
-        int maxRetries = 3)
+        int maxRetries = 3,
+        RawHttpRangeClient? rawClient = null)
     {
         _http = http;
         _ownsClient = ownsClient;
+        _rawClient = rawClient;
         _maxRetries = Math.Max(0, maxRetries);
         _entries = entries.ToFrozenDictionary(e => e.IdHex, StringComparer.OrdinalIgnoreCase);
 
@@ -133,7 +136,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         string? relativePath = null,
         HttpClient? httpClient = null,
         string? bearerToken = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool useRawHttp = false)
     {
         bool owns = httpClient is null;
         HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken);
@@ -143,7 +147,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             string rel = string.IsNullOrWhiteSpace(relativePath) ? InferFileName(url) : NormalizeRelativePath(relativePath);
             string idHex = ComputeSyntheticId($"http:{url}:{size}:{etag}");
             var entry = new RemoteHttpResolvedEntry(idHex, rel, url, size, NormalizeStrongETag(etag));
-            return new HttpRangeBlobStore(client, owns, [entry]);
+            return new HttpRangeBlobStore(client, owns, [entry], rawClient: useRawHttp ? new RawHttpRangeClient(bearerToken) : null);
         }
         catch
         {
@@ -156,7 +160,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         string json,
         HttpClient? httpClient = null,
         string? bearerToken = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool useRawHttp = false)
     {
         RemoteHttpManifest spec = JsonSerializer.Deserialize(json, RemoteHttpJsonContext.Default.RemoteHttpManifest)
             ?? throw new InvalidDataException("Failed to deserialize HTTP mount manifest JSON.");
@@ -195,7 +200,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
                 string idHex = ComputeSyntheticId($"http:{uri}:{size}:{etag}:{rel}");
                 resolved.Add(new RemoteHttpResolvedEntry(idHex, rel, uri, size, NormalizeStrongETag(etag)));
             }
-            return new HttpRangeBlobStore(client, owns, resolved);
+            return new HttpRangeBlobStore(client, owns, resolved, rawClient: useRawHttp ? new RawHttpRangeClient(bearerToken) : null);
         }
         catch
         {
@@ -297,7 +302,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         return buffer;
     }
 
-    public async ValueTask<int> ReadRangeAsync(
+    public ValueTask<int> ReadRangeAsync(
         string sha256Hex,
         long offset,
         Memory<byte> destination,
@@ -306,7 +311,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         if (destination.IsEmpty)
         {
-            return 0;
+            return ValueTask.FromResult(0);
         }
 
         if (!_entries.TryGetValue(sha256Hex, out RemoteHttpResolvedEntry? entry))
@@ -318,18 +323,24 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
 
         if (offset >= entry.Size || entry.Size == 0)
         {
-            return 0;
+            return ValueTask.FromResult(0);
         }
 
         int toRead = (int)Math.Min(destination.Length, entry.Size - offset);
-        return await FetchHttpRangeWithRetriesAsync(
+        if (_rawClient is not null)
+        {
+            int got = _rawClient.ReadRange(entry.Url, offset, destination.Span[..toRead], entry.StrongETag, _maxRetries, cancellationToken);
+            return ValueTask.FromResult(got);
+        }
+
+        return new ValueTask<int>(FetchHttpRangeWithRetriesAsync(
             _http,
             entry.Url,
             offset,
             destination[..toRead],
             entry.StrongETag,
             _maxRetries,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken));
     }
 
     internal static async Task<(long Size, string? ETag)> ProbeRemoteLengthAndETagAsync(
@@ -564,6 +575,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
 
     public void Dispose()
     {
+        _rawClient?.Dispose();
         if (_ownsClient)
         {
             _http.Dispose();

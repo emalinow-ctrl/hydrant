@@ -27,9 +27,13 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     private readonly long _maxSequentialChunkSize;
     private readonly int _pipelineDepth;
     private readonly bool _wholeFileBaseline;
+    private readonly bool _useDedicatedWorkers;
     private readonly ConcurrentDictionary<long, FileHydrationState> _files = new();
     private readonly Channel<long> _workChannel = Channel.CreateUnbounded<long>(
         new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
+    private readonly ConcurrentQueue<FileHydrationState>? _dedicatedQueue;
+    private readonly AutoResetEvent? _dedicatedWake;
+    private readonly Thread[]? _dedicatedThreads;
     private readonly Task[] _workers;
     private readonly CancellationTokenSource _shutdownCts = new();
     private int _activeDirectWorkers;
@@ -46,7 +50,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         bool wholeFileBaseline = false,
         HopTimingTracker? timing = null,
         long maxSequentialChunkSize = 0,
-        int pipelineDepth = DefaultPipelineDepth)
+        int pipelineDepth = DefaultPipelineDepth,
+        bool useDedicatedWorkers = false)
     {
         if (maxConcurrency <= 0)
         {
@@ -70,11 +75,34 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         _maxSequentialChunkSize = maxSequentialChunkSize;
         _pipelineDepth = Math.Clamp(pipelineDepth, 1, 16);
         _wholeFileBaseline = wholeFileBaseline;
+        _useDedicatedWorkers = useDedicatedWorkers;
 
-        _workers = new Task[maxConcurrency];
-        for (int i = 0; i < maxConcurrency; i++)
+        if (_useDedicatedWorkers)
         {
-            _workers[i] = Task.Run(() => WorkerLoopAsync(_shutdownCts.Token));
+            _dedicatedQueue = new ConcurrentQueue<FileHydrationState>();
+            _dedicatedWake = new AutoResetEvent(false);
+            int threadCount = Math.Clamp(maxConcurrency, 1, 8);
+            _dedicatedThreads = new Thread[threadCount];
+            for (int i = 0; i < threadCount; i++)
+            {
+                var t = new Thread(DedicatedWorkerLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = $"HydrantWorker-{i}",
+                };
+                t.Start();
+                _dedicatedThreads[i] = t;
+            }
+            _workers = [];
+        }
+        else
+        {
+            _workers = new Task[maxConcurrency];
+            for (int i = 0; i < maxConcurrency; i++)
+            {
+                _workers[i] = Task.Run(() => WorkerLoopAsync(_shutdownCts.Token));
+            }
         }
     }
 
@@ -196,7 +224,16 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
             if (!state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
             {
-                if (!state.WorkerOwned && Interlocked.Increment(ref _activeDirectWorkers) <= _maxConcurrency)
+                if (_useDedicatedWorkers)
+                {
+                    if (!state.WorkerOwned)
+                    {
+                        state.WorkerOwned = true;
+                        directDispatch = true;
+                        IncrementActiveWork();
+                    }
+                }
+                else if (!state.WorkerOwned && Interlocked.Increment(ref _activeDirectWorkers) <= _maxConcurrency)
                 {
                     state.WorkerOwned = true;
                     directDispatch = true;
@@ -220,16 +257,62 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
         if (directDispatch)
         {
-            ThreadPool.UnsafeQueueUserWorkItem(
-                static pair => pair.Coordinator.RunDirectFileWorker(pair.State),
-                (Coordinator: this, State: state),
-                preferLocal: false);
+            if (_useDedicatedWorkers)
+            {
+                _dedicatedQueue!.Enqueue(state);
+                _dedicatedWake!.Set();
+            }
+            else
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(
+                    static pair => pair.Coordinator.RunDirectFileWorker(pair.State),
+                    (Coordinator: this, State: state),
+                    preferLocal: false);
+            }
         }
         else if (shouldWake)
         {
             if (!_workChannel.Writer.TryWrite(ctx.TransferKey))
             {
                 DecrementActiveWork();
+            }
+        }
+    }
+
+    private void DedicatedWorkerLoop()
+    {
+        CancellationToken token = _shutdownCts.Token;
+        var spin = new SpinWait();
+        while (!token.IsCancellationRequested)
+        {
+            if (_dedicatedQueue!.TryDequeue(out FileHydrationState? state))
+            {
+                spin.Reset();
+                try
+                {
+                    ProcessFileWorkOwnedAsync(state, token).GetAwaiter().GetResult();
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested)
+                {
+                    RecordWorkerFault(state.TransferKey, ex);
+                }
+                finally
+                {
+                    DecrementActiveWork();
+                }
+                continue;
+            }
+
+            // Brief spin (~150 µs) catches back-to-back cldflt.sys FETCH_DATA callbacks with ~2 µs wake-up,
+            // then parks cleanly on AutoResetEvent with 0% CPU when idle.
+            if (spin.Count < 80)
+            {
+                spin.SpinOnce();
+            }
+            else
+            {
+                _dedicatedWake!.WaitOne(50);
+                spin.Reset();
             }
         }
     }
@@ -762,7 +845,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         return Math.Clamp(uncovered.Length, _maxChunkSize, _maxSequentialChunkSize);
     }
 
-    private async Task<ChunkReadOutcome> ExecuteStoreReadAsync(
+    private Task<ChunkReadOutcome> ExecuteStoreReadAsync(
         string sha256Hex,
         long offset,
         byte[] buffer,
@@ -776,7 +859,44 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
         try
         {
-            int bytesRead = await _store.ReadRangeAsync(sha256Hex, offset, buffer.AsMemory(0, length), ct).ConfigureAwait(false);
+            ValueTask<int> vt = _store.ReadRangeAsync(sha256Hex, offset, buffer.AsMemory(0, length), ct);
+            if (vt.IsCompleted)
+            {
+                try
+                {
+                    int bytesRead = vt.GetAwaiter().GetResult();
+                    return Task.FromResult(new ChunkReadOutcome(bytesRead, Stopwatch.GetTimestamp(), null));
+                }
+                catch (Exception ex)
+                {
+                    return Task.FromResult(new ChunkReadOutcome(0, Stopwatch.GetTimestamp(), ex));
+                }
+                finally
+                {
+                    if (httpStamp is not null)
+                    {
+                        HttpTimingStamp.Current = null;
+                    }
+                }
+            }
+
+            return AwaitStoreReadAsync(vt, httpStamp);
+        }
+        catch (Exception ex)
+        {
+            if (httpStamp is not null)
+            {
+                HttpTimingStamp.Current = null;
+            }
+            return Task.FromResult(new ChunkReadOutcome(0, Stopwatch.GetTimestamp(), ex));
+        }
+    }
+
+    private static async Task<ChunkReadOutcome> AwaitStoreReadAsync(ValueTask<int> vt, HttpTimingStamp? httpStamp)
+    {
+        try
+        {
+            int bytesRead = await vt.ConfigureAwait(false);
             return new ChunkReadOutcome(bytesRead, Stopwatch.GetTimestamp(), null);
         }
         catch (Exception ex)
@@ -1066,6 +1186,18 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 }
             }
             CancelAll(toCancel);
+        }
+        if (_dedicatedThreads is not null)
+        {
+            for (int i = 0; i < _dedicatedThreads.Length; i++)
+            {
+                _dedicatedWake?.Set();
+            }
+            for (int i = 0; i < _dedicatedThreads.Length; i++)
+            {
+                _dedicatedThreads[i].Join(1000);
+            }
+            _dedicatedWake?.Dispose();
         }
         try
         {

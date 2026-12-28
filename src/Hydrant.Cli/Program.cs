@@ -276,10 +276,11 @@ internal static class Program
                     throw new InvalidOperationException("Signature verification failed.");
                 }
                 string? token = FindOptionValue(args, "--token");
+                bool useRawHttp = string.Equals(GetStringOption(args, "--http-client", "default"), "raw", StringComparison.OrdinalIgnoreCase);
                 HttpRangeBlobStore store = File.Exists(source)
-                    ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token).GetAwaiter().GetResult()
+                    ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token, useRawHttp: useRawHttp).GetAwaiter().GetResult()
                     : Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-                        ? HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token).GetAwaiter().GetResult()
+                        ? HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token, useRawHttp: useRawHttp).GetAwaiter().GetResult()
                         : throw new ArgumentException($"'{source}' is neither an existing JSON manifest file nor an http(s):// URL.");
                 ownedBackend = store;
                 rawBackend = store;
@@ -399,6 +400,8 @@ internal static class Program
             bool validateData = HasFlag(args, "--validate-data");
             bool traceTiming = HasFlag(args, "--trace-timing");
             bool verbose = HasFlag(args, "--verbose");
+            bool useDedicatedWorkers = HasFlag(args, "--dedicated-workers") ||
+                string.Equals(GetStringOption(args, "--http-client", "default"), "raw", StringComparison.OrdinalIgnoreCase);
             bool useTui = allowTui && HasFlag(args, "--tui");
             HopTimingTracker? timingTracker = traceTiming ? new HopTimingTracker() : null;
 
@@ -455,7 +458,8 @@ internal static class Program
                 lazyTree: lazyTree,
                 validateData: validateData,
                 onFileClosed: quota is null ? null : quota.NotifyFileClosed,
-                timing: timingTracker);
+                timing: timingTracker,
+                useDedicatedWorkers: useDedicatedWorkers);
             provider.RegisterAndPopulate(manifest);
             provider.Connect();
 
