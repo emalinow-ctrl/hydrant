@@ -108,6 +108,9 @@ internal static unsafe class PlaceholderInspector
         }
     }
 
+    private const int HrCloudFileInUse = unchecked((int)0x80070187);
+    private const int HrSharingViolation = unchecked((int)0x80070020);
+
     public static int Dehydrate(string path)
     {
         string full = Path.GetFullPath(path);
@@ -127,7 +130,18 @@ internal static unsafe class PlaceholderInspector
 
         try
         {
-            int hr = CfNative.CfDehydratePlaceholder(handle, 0, CfAbi.CfEof, CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE, null);
+            int hr = 0;
+            int delayMs = 25;
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                hr = CfNative.CfDehydratePlaceholder(handle, 0, CfAbi.CfEof, CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE, null);
+                if (hr >= 0 || (hr != HrCloudFileInUse && hr != HrSharingViolation))
+                {
+                    break;
+                }
+                Thread.Sleep(delayMs);
+                delayMs *= 2;
+            }
             if (hr < 0)
             {
                 Console.Error.WriteLine($"CfDehydratePlaceholder failed for '{full}': HRESULT=0x{unchecked((uint)hr):X8}");
