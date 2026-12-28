@@ -11,6 +11,8 @@ artifacts/
 *.ilk
 *.exp
 *.lib
+*.sys
+*.cat
 !tests/abi-check/abi_check.cpp
 .hydrant-store/
 .hydrant-root/
