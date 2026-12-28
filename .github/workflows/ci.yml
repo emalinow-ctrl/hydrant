@@ -67,6 +67,18 @@ jobs:
           $exe = Get-Item "artifacts/${{ matrix.rid }}/hydrant.exe"
           Write-Host "NativeAOT (${{ matrix.rid }}): $($exe.Length) bytes ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
 
+      - name: hydrant doctor (NativeAOT smoke test)
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          & "artifacts/win-x64/hydrant.exe" doctor $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "hydrant doctor reported a failed check on the runner" }
+          # A bad command must print one plain line, not a stack trace.
+          $out = & "artifacts/win-x64/hydrant.exe" status "$env:RUNNER_TEMP\does-not-exist.bin" 2>&1 | Out-String
+          Write-Host $out
+          if ($out -match '   at ') { throw "hydrant printed a stack trace instead of a plain error" }
+          $global:LASTEXITCODE = 0
+
       - name: Setup MSVC x64 for Windows SDK <cfapi.h> ABI Proof
         if: matrix.rid == 'win-x64'
         uses: ilammy/msvc-dev-cmd@v1
