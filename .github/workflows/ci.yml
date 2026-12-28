@@ -58,6 +58,21 @@ jobs:
         if: matrix.rid == 'win-x64'
         run: dotnet test tests/Hydrant.Tests/Hydrant.Tests.csproj -c Release --no-build --verbosity normal --blame-hang-timeout 2m
 
+      - name: Run the HelloProvider sample against cldflt.sys
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'hello-root'
+          $proc = Start-Process dotnet -ArgumentList @('run', '--project', 'samples/HelloProvider', '-c', 'Release', '--no-build', '--', $root, '--seconds', '25') -PassThru -NoNewWindow
+          $file = Join-Path $root 'hello.txt'
+          for ($i = 0; $i -lt 40 -and -not (Test-Path $file); $i++) { Start-Sleep -Milliseconds 500 }
+          if (-not (Test-Path $file)) { throw "HelloProvider did not create hello.txt" }
+          $text = [System.IO.File]::ReadAllText($file)
+          Write-Host "Read from placeholder: $text"
+          if ($text -ne "Hello from a Cloud Files placeholder!`r`n") { throw "Unexpected content: '$text'" }
+          $proc.WaitForExit(60000) | Out-Null
+          if ($proc.ExitCode -ne 0) { throw "HelloProvider exited with $($proc.ExitCode)" }
+
       - name: Publish Windows NativeAOT (${{ matrix.rid }})
         run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r ${{ matrix.rid }} -o artifacts/${{ matrix.rid }}
 
