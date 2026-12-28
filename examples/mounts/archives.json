@@ -1,0 +1,7 @@
+{
+  "mounts": [
+    { "command": "mount-zip", "args": ["https://example.com/datasets/archive.zip", "C:\\Hydrant\\archive"] },
+    { "command": "mount-tar", "args": ["https://example.com/backups/site.tar", "C:\\Hydrant\\site-backup"] },
+    { "command": "mount-http", "args": ["https://example.com/weights/shard-00.safetensors", "C:\\Hydrant\\weights"] }
+  ]
+}

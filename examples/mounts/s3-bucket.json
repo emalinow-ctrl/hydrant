@@ -1,0 +1,5 @@
+{
+  "mounts": [
+    { "command": "mount-s3", "args": ["https://s3.us-east-1.amazonaws.com", "my-bucket", "C:\\Hydrant\\my-bucket", "--prefix", "datasets/", "--region", "us-east-1", "--max-local-gb", "20"] }
+  ]
+}

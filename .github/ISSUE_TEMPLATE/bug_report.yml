@@ -1,0 +1,52 @@
+name: Bug report
+description: Something didn't work the way you expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Even a short report helps. If you're not sure it's a bug, open it anyway.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you run, what did you expect, and what did you see instead?
+      placeholder: |
+        I ran `hydrant.exe mount-hf openai-community/gpt2 C:\Models\gpt2`, opened model.safetensors in ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or error message
+      description: Paste the console output. Remove any tokens, keys or private URLs first.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Hydrant version
+      description: The release you downloaded, or the commit you built from.
+      placeholder: v0.7.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Run `winver` to see it.
+      placeholder: Windows 11 24H2, build 26100
+  - type: dropdown
+    id: source
+    attributes:
+      label: What were you mounting?
+      multiple: true
+      options:
+        - Local store (mount)
+        - HTTP range URL (mount-http)
+        - HuggingFace (mount-hf)
+        - Remote zip (mount-zip)
+        - tar (mount-tar)
+        - S3 / R2 / MinIO (mount-s3)
+        - Encrypted container (mount-pq)
+        - Daemon or service
+        - Not mounting / other

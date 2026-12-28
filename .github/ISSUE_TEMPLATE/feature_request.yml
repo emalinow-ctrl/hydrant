@@ -1,0 +1,26 @@
+name: Idea or feature
+description: Suggest something new, or claim a piece of the roadmap.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe what you're trying to do. The "why" matters more than the "how".
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What do you have in mind?
+  - type: input
+    id: roadmap
+    attributes:
+      label: Roadmap piece (if any)
+      description: If this is a piece from ROADMAP.md, paste its name so others know it's taken.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - label: Yes, I'd like to build this (we'll agree on the approach in this issue first)

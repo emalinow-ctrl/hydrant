@@ -1,0 +1,6 @@
+{
+  "mounts": [
+    { "command": "mount-hf", "args": ["openai-community/gpt2", "C:\\Hydrant\\models\\gpt2", "--type", "model", "--cache-dir", "D:\\HydrantCache"] },
+    { "command": "mount-hf", "args": ["stanfordnlp/imdb", "C:\\Hydrant\\datasets\\imdb", "--type", "dataset", "--cache-dir", "D:\\HydrantCache"] }
+  ]
+}
