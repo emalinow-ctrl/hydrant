@@ -42,7 +42,7 @@ param(
     [int]    $SeqMB = 256,
     [int]    $Seed = 42,
     [int]    $Port = 18080,
-    [string] $DriveLetter = "R",
+    [string[]] $DriveLetters = @("R", "S"),
     [string[]] $Tools = @("hydrant", "rclone-off", "rclone-full", "download"),
     [switch] $IncludeWebDav,
     [string] $OutFile = "bench-results.json"
@@ -217,14 +217,16 @@ function Test-Hydrant([int64[]] $offsets) {
     }
 }
 
-function Test-RcloneMount([string] $mode, [int64[]] $offsets) {
+function Test-RcloneMount([string] $mode, [string] $letter, [int64[]] $offsets) {
     $cache = Join-Path $WorkDir "rclone-cache-$mode"
     if (Test-Path $cache) { Remove-Item $cache -Recurse -Force }
-    $drive = "$($DriveLetter):"
-    if (Test-Path "$drive\") { throw "Drive $drive is already in use. Pick another with -DriveLetter." }
+    $drive = "$($letter):"
+    if (Test-Path "$drive\") { throw "Drive $drive is already in use. Pick others with -DriveLetters." }
+    $rcAddr = "127.0.0.1:$($Port + 10)"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process $Rclone -ArgumentList @("mount", ":http:", $drive, "--http-url", $Url, "--read-only",
-            "--vfs-cache-mode", $mode, "--cache-dir", $cache, "--dir-cache-time", "1h", "--no-console") `
+            "--vfs-cache-mode", $mode, "--cache-dir", $cache, "--dir-cache-time", "1h", "--no-console",
+            "--rc", "--rc-addr", $rcAddr, "--rc-no-auth") `
         -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "rclone-$mode.log") -RedirectStandardError (Join-Path $WorkDir "rclone-$mode.err")
     try {
         $file = "$drive\bench.bin"
@@ -233,7 +235,9 @@ function Test-RcloneMount([string] $mode, [int64[]] $offsets) {
         $r = Invoke-Workload $file $offsets
         $r | Add-Member ready_ms $ready -PassThru | Add-Member disk_mb (Get-FolderAllocatedMB $cache) -PassThru
     } finally {
-        Stop-Quietly $p
+        # Ask rclone to quit so WinFsp removes the drive cleanly, then make sure it's gone.
+        & $Rclone rc core/quit --url "http://$rcAddr/" *> $null
+        if (-not $p.WaitForExit(15000)) { Stop-Quietly $p }
         $deadline = (Get-Date).AddSeconds(20)
         while ((Test-Path "$drive\") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
     }
@@ -298,8 +302,8 @@ try {
         Write-Step "Running $tool"
         $r = switch ($tool) {
             "hydrant"     { Test-Hydrant $offsets }
-            "rclone-off"  { Test-RcloneMount "off" $offsets }
-            "rclone-full" { Test-RcloneMount "full" $offsets }
+            "rclone-off"  { Test-RcloneMount "off" $DriveLetters[0] $offsets }
+            "rclone-full" { Test-RcloneMount "full" $DriveLetters[1] $offsets }
             "webdav"      { Test-WebDav $offsets $size }
             "download"    { Test-Download $offsets }
             default       { throw "Unknown tool '$tool'" }
