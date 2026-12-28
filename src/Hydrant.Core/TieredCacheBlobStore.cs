@@ -1,23 +1,30 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 
 namespace Hydrant.Core;
 
 /// <summary>
 /// Persistent local block cache in front of any <see cref="IBlobStore"/>. Data is cached in aligned 64 KB blocks,
 /// one file per block with a SHA-256 trailer so on-disk corruption/tampering is detected and refetched.
-/// Concurrent misses for the same block are coalesced into one upstream read; total size is bounded with
-/// least-recently-used eviction. Survives process restarts.
+/// Contiguous cache misses are coalesced into one upstream read; concurrent misses for the same block are
+/// deduplicated; cache hits use pooled <see cref="RandomAccess"/> reads and stack-allocated SHA-256 verification
+/// with zero steady-state heap allocations; total size is bounded with least-recently-used eviction.
+/// Survives process restarts.
 /// </summary>
 public sealed class TieredCacheBlobStore : IBlobStore
 {
     public const int BlockSize = 65_536;
     private const int TrailerBytes = 32;
+    private const int FullFileBytes = BlockSize + TrailerBytes;
 
     private readonly IBlobStore _inner;
     private readonly string _dir;
     private readonly long _maxBytes;
-    private readonly ConcurrentDictionary<string, Task<byte[]>> _inflight = new();
+    private readonly ConcurrentDictionary<string, string> _blobDirs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _knownBlocks = new(StringComparer.OrdinalIgnoreCase); // path -> lastAccessTick
+    private readonly ConcurrentDictionary<string, Task<byte[]>> _inflight = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _evictLock = new();
     private long _currentBytes;
     private long _hits;
@@ -41,20 +48,33 @@ public sealed class TieredCacheBlobStore : IBlobStore
         long total = 0;
         foreach (string f in Directory.EnumerateFiles(_dir, "*.blk", SearchOption.AllDirectories))
         {
-            total += new FileInfo(f).Length;
+            var fi = new FileInfo(f);
+            total += fi.Length;
+            _knownBlocks[f] = fi.LastWriteTimeUtc.Ticks;
         }
         _currentBytes = total;
     }
 
-    private string BlockPath(string blobId, long block)
+    private string GetOrCreateBlobDir(string blobId)
     {
-        string safe = blobId.Length >= 2 ? blobId : blobId.PadRight(2, '0');
-        foreach (char c in Path.GetInvalidFileNameChars())
+        return _blobDirs.GetOrAdd(blobId, id =>
         {
-            safe = safe.Replace(c, '_');
-        }
-        return Path.Combine(_dir, safe[..2], safe, block.ToString("x") + ".blk");
+            string safe = id.Length >= 2 ? id : id.PadRight(2, '0');
+            foreach (char c in Path.GetInvalidFileNameChars())
+            {
+                if (safe.IndexOf(c) >= 0)
+                {
+                    safe = safe.Replace(c, '_');
+                }
+            }
+            string dir = Path.Combine(_dir, safe[..2], safe);
+            Directory.CreateDirectory(dir);
+            return dir;
+        });
     }
+
+    private string BlockPath(string blobDir, long block)
+        => string.Concat(blobDir, Path.DirectorySeparatorChar, block.ToString("x"), ".blk");
 
     public async ValueTask<byte[]> ReadRangeAsync(string sha256Hex, long offset, int length, CancellationToken cancellationToken)
     {
@@ -79,40 +99,256 @@ public sealed class TieredCacheBlobStore : IBlobStore
             return 0;
         }
 
+        string blobDir = GetOrCreateBlobDir(sha256Hex);
         long firstBlock = offset / BlockSize;
         long lastBlock = (offset + destination.Length - 1) / BlockSize;
-        int written = 0;
-        for (long b = firstBlock; b <= lastBlock; b++)
+        int blockCount = (int)(lastBlock - firstBlock + 1);
+
+        // Fast path 1: single-block read (most 64 KB random reads) — zero allocations on cache hit.
+        if (blockCount == 1)
         {
-            byte[] block = await GetBlockAsync(sha256Hex, b, cancellationToken).ConfigureAwait(false);
+            string path = BlockPath(blobDir, firstBlock);
+            int from = (int)(offset - firstBlock * BlockSize);
+            if (_knownBlocks.ContainsKey(path) &&
+                TryReadBlockInto(path, from, destination.Span, out int hitBytes, out bool isShort))
+            {
+                Interlocked.Increment(ref _hits);
+                HydrantMetrics.Shared.RecordCacheHit();
+                return hitBytes;
+            }
+
+            byte[] block = await GetOrFetchSingleBlockAsync(sha256Hex, firstBlock, path, cancellationToken).ConfigureAwait(false);
+            if (from >= block.Length)
+            {
+                return 0;
+            }
+            int take = Math.Min(block.Length - from, destination.Length);
+            block.AsSpan(from, take).CopyTo(destination.Span);
+            return take;
+        }
+
+        // Fast path 2: multi-block read where all blocks are cached (e.g. 1 MB sequential warm read from NVMe).
+        // Parallelize across up to 4 threads when >= 4 blocks (256 KB+) to saturate NVMe queue depth.
+        if (blockCount >= 4 && AllBlocksKnown(blobDir, firstBlock, lastBlock))
+        {
+            if (TryReadAllBlocksParallel(blobDir, firstBlock, lastBlock, offset, destination, out int totalParallelBytes))
+            {
+                return totalParallelBytes;
+            }
+        }
+
+        // General path: serve cached hits zero-alloc, and coalesce contiguous missing runs into
+        // ONE upstream ReadRangeAsync call (so RawHttpRangeClient parallel read-ahead stays active!).
+        int written = 0;
+        long b = firstBlock;
+        while (b <= lastBlock)
+        {
+            string path = BlockPath(blobDir, b);
             long blockStart = b * BlockSize;
             int from = (int)Math.Max(0, offset - blockStart);
+            int maxTake = destination.Length - written;
+
+            if (_knownBlocks.ContainsKey(path) &&
+                TryReadBlockInto(path, from, destination.Span.Slice(written, Math.Min(maxTake, BlockSize - from)), out int hitBytes, out bool isShort))
+            {
+                Interlocked.Increment(ref _hits);
+                HydrantMetrics.Shared.RecordCacheHit();
+                written += hitBytes;
+                if (isShort)
+                {
+                    break;
+                }
+                b++;
+                continue;
+            }
+
+            // Find contiguous run of missing blocks (not known on disk and not already in-flight).
+            long runStart = b;
+            long runEnd = b;
+            while (runEnd + 1 <= lastBlock)
+            {
+                string nextPath = BlockPath(blobDir, runEnd + 1);
+                if (_knownBlocks.ContainsKey(nextPath) || _inflight.ContainsKey(nextPath))
+                {
+                    break;
+                }
+                runEnd++;
+            }
+
+            if (runEnd > runStart && !_inflight.ContainsKey(path))
+            {
+                int runBlocks = (int)(runEnd - runStart + 1);
+                int fetchLen = runBlocks * BlockSize;
+                long fetchOffset = runStart * BlockSize;
+                byte[] rented = PinnedBufferPool.Rent(fetchLen);
+                try
+                {
+                    Interlocked.Add(ref _misses, runBlocks);
+                    for (int i = 0; i < runBlocks; i++)
+                    {
+                        HydrantMetrics.Shared.RecordCacheMiss();
+                    }
+
+                    int fetched = await _inner.ReadRangeAsync(
+                        sha256Hex,
+                        fetchOffset,
+                        rented.AsMemory(0, fetchLen),
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (fetched <= 0)
+                    {
+                        break;
+                    }
+
+                    // Copy requested portion straight into destination immediately
+                    int copyFrom = (int)Math.Max(0, offset - fetchOffset);
+                    if (copyFrom < fetched)
+                    {
+                        int copyLen = Math.Min(fetched - copyFrom, destination.Length - written);
+                        rented.AsSpan(copyFrom, copyLen).CopyTo(destination.Span.Slice(written, copyLen));
+                        written += copyLen;
+                    }
+
+                    // Persist each fetched block with 1-syscall write + SHA-256 trailer
+                    for (int i = 0; i < runBlocks; i++)
+                    {
+                        int sliceOff = i * BlockSize;
+                        if (sliceOff >= fetched)
+                        {
+                            break;
+                        }
+                        int sliceLen = Math.Min(BlockSize, fetched - sliceOff);
+                        StoreBlock(BlockPath(blobDir, runStart + i), rented.AsSpan(sliceOff, sliceLen));
+                    }
+
+                    if (fetched < fetchLen)
+                    {
+                        break; // Reached EOF
+                    }
+                }
+                finally
+                {
+                    PinnedBufferPool.Return(rented);
+                }
+
+                b = runEnd + 1;
+                continue;
+            }
+
+            // Single block miss (or already in-flight): coalesce concurrent readers via _inflight
+            byte[] block = await GetOrFetchSingleBlockAsync(sha256Hex, b, path, cancellationToken).ConfigureAwait(false);
             if (from >= block.Length)
             {
                 break;
             }
-            int take = (int)Math.Min(block.Length - from, destination.Length - written);
-            block.AsSpan(from, take).CopyTo(destination.Span[written..]);
+            int take = Math.Min(block.Length - from, destination.Length - written);
+            block.AsSpan(from, take).CopyTo(destination.Span.Slice(written, take));
             written += take;
             if (block.Length < BlockSize)
             {
                 break;
             }
+            b++;
         }
+
         return written;
     }
 
-    private async Task<byte[]> GetBlockAsync(string blobId, long block, CancellationToken ct)
+    private bool AllBlocksKnown(string blobDir, long firstBlock, long lastBlock)
     {
-        string path = BlockPath(blobId, block);
-        byte[]? cached = TryReadBlock(path);
-        if (cached is not null)
+        for (long b = firstBlock; b <= lastBlock; b++)
         {
-            Interlocked.Increment(ref _hits);
-            HydrantMetrics.Shared.RecordCacheHit();
-            return cached;
+            if (!_knownBlocks.ContainsKey(BlockPath(blobDir, b)))
+            {
+                return false;
+            }
         }
+        return true;
+    }
 
+    private bool TryReadAllBlocksParallel(
+        string blobDir,
+        long firstBlock,
+        long lastBlock,
+        long offset,
+        Memory<byte> destination,
+        out int totalBytes)
+    {
+        totalBytes = 0;
+        int count = (int)(lastBlock - firstBlock + 1);
+        int failed = 0;
+        int shortBlockIndex = int.MaxValue;
+        int[] blockBytes = ArrayPool<int>.Shared.Rent(count);
+        try
+        {
+            Parallel.For(
+                0,
+                count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, count) },
+                i =>
+                {
+                    if (Volatile.Read(ref failed) != 0)
+                    {
+                        return;
+                    }
+                    long b = firstBlock + i;
+                    long blockStart = b * BlockSize;
+                    int from = (int)Math.Max(0, offset - blockStart);
+                    int dstOff = (int)Math.Max(0, blockStart - offset);
+                    int maxTake = Math.Min(BlockSize - from, destination.Length - dstOff);
+                    if (maxTake <= 0)
+                    {
+                        blockBytes[i] = 0;
+                        return;
+                    }
+
+                    string path = BlockPath(blobDir, b);
+                    if (!TryReadBlockInto(path, from, destination.Span.Slice(dstOff, maxTake), out int got, out bool isShort))
+                    {
+                        Volatile.Write(ref failed, 1);
+                        return;
+                    }
+                    blockBytes[i] = got;
+                    if (isShort)
+                    {
+                        int cur;
+                        while (i < (cur = Volatile.Read(ref shortBlockIndex)))
+                        {
+                            if (Interlocked.CompareExchange(ref shortBlockIndex, i, cur) == cur)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+            if (Volatile.Read(ref failed) != 0)
+            {
+                return false;
+            }
+
+            int limit = Math.Min(count, shortBlockIndex == int.MaxValue ? count : shortBlockIndex + 1);
+            int sum = 0;
+            for (int i = 0; i < limit; i++)
+            {
+                sum += blockBytes[i];
+            }
+            Interlocked.Add(ref _hits, limit);
+            for (int i = 0; i < limit; i++)
+            {
+                HydrantMetrics.Shared.RecordCacheHit();
+            }
+            totalBytes = sum;
+            return true;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(blockBytes);
+        }
+    }
+
+    private async Task<byte[]> GetOrFetchSingleBlockAsync(string blobId, long block, string path, CancellationToken ct)
+    {
         // Single-flight: concurrent readers of one missing block share one upstream fetch.
         // The shared fetch is not tied to any single reader's cancellation token.
         Task<byte[]> fetch = _inflight.GetOrAdd(path, _ => FetchAndStoreAsync(blobId, block, path));
@@ -141,39 +377,90 @@ public sealed class TieredCacheBlobStore : IBlobStore
         return data;
     }
 
-    private byte[]? TryReadBlock(string path)
+    /// <summary>
+    /// Zero-allocation verified read of a cached block directly into <paramref name="destination"/>.
+    /// Uses <see cref="RandomAccess.Read"/> into a pooled buffer and stack-allocated SHA-256 verification.
+    /// </summary>
+    private bool TryReadBlockInto(string path, int from, Span<byte> destination, out int bytesCopied, out bool isShortBlock)
     {
+        bytesCopied = 0;
+        isShortBlock = false;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(FullFileBytes);
         try
         {
-            if (!File.Exists(path))
+            using SafeFileHandle handle = File.OpenHandle(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete,
+                FileOptions.SequentialScan);
+
+            long fileLen = RandomAccess.GetLength(handle);
+            if (fileLen <= TrailerBytes || fileLen > FullFileBytes)
             {
-                return null;
+                handle.Dispose();
+                DeleteBad(path, Math.Max(0, fileLen));
+                return false;
             }
-            byte[] raw = File.ReadAllBytes(path);
-            if (raw.Length <= TrailerBytes)
+
+            int totalLen = (int)fileLen;
+            int totalRead = 0;
+            while (totalRead < totalLen)
             {
-                DeleteBad(path, raw.Length);
-                return null;
+                int n = RandomAccess.Read(handle, rented.AsSpan(totalRead, totalLen - totalRead), totalRead);
+                if (n == 0)
+                {
+                    break;
+                }
+                totalRead += n;
             }
-            int dataLen = raw.Length - TrailerBytes;
-            byte[] expected = SHA256.HashData(raw.AsSpan(0, dataLen));
-            if (!CryptographicOperations.FixedTimeEquals(expected, raw.AsSpan(dataLen)))
+
+            if (totalRead != totalLen)
             {
+                handle.Dispose();
+                DeleteBad(path, totalLen);
+                return false;
+            }
+
+            int dataLen = totalLen - TrailerBytes;
+            Span<byte> expected = stackalloc byte[TrailerBytes];
+            SHA256.TryHashData(rented.AsSpan(0, dataLen), expected, out _);
+            if (!CryptographicOperations.FixedTimeEquals(expected, rented.AsSpan(dataLen, TrailerBytes)))
+            {
+                handle.Dispose();
                 Interlocked.Increment(ref _corruptRefetches);
-                DeleteBad(path, raw.Length);
-                return null;
+                DeleteBad(path, totalLen);
+                return false;
             }
-            File.SetLastAccessTimeUtc(path, DateTime.UtcNow);
-            return raw[..dataLen];
+
+            _knownBlocks[path] = DateTime.UtcNow.Ticks;
+            isShortBlock = dataLen < BlockSize;
+            if (from < dataLen)
+            {
+                int take = Math.Min(dataLen - from, destination.Length);
+                rented.AsSpan(from, take).CopyTo(destination);
+                bytesCopied = take;
+            }
+            return true;
         }
         catch (IOException)
         {
-            return null;
+            _knownBlocks.TryRemove(path, out _);
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
     private void DeleteBad(string path, long size)
     {
+        _knownBlocks.TryRemove(path, out _);
         try
         {
             File.Delete(path);
@@ -184,29 +471,47 @@ public sealed class TieredCacheBlobStore : IBlobStore
         }
     }
 
-    private void StoreBlock(string path, byte[] data)
+    private void StoreBlock(string path, ReadOnlySpan<byte> data)
     {
+        int totalLen = data.Length + TrailerBytes;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(totalLen);
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            data.CopyTo(rented);
+            SHA256.TryHashData(data, rented.AsSpan(data.Length, TrailerBytes), out _);
+
+            string tmp = string.Concat(path, ".", Environment.CurrentManagedThreadId.ToString("x"), ".", Random.Shared.Next().ToString("x"), ".tmp");
+            using (SafeFileHandle handle = File.OpenHandle(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                fs.Write(data);
-                fs.Write(SHA256.HashData(data));
+                RandomAccess.Write(handle, rented.AsSpan(0, totalLen), 0);
             }
-            long added = data.Length + TrailerBytes;
-            if (File.Exists(path))
+
+            if (_knownBlocks.ContainsKey(path))
             {
                 File.Delete(tmp);
                 return;
             }
-            File.Move(tmp, path);
-            Interlocked.Add(ref _currentBytes, added);
+
+            try
+            {
+                File.Move(tmp, path);
+            }
+            catch (IOException)
+            {
+                try { File.Delete(tmp); } catch { }
+                return;
+            }
+
+            _knownBlocks[path] = DateTime.UtcNow.Ticks;
+            Interlocked.Add(ref _currentBytes, totalLen);
         }
         catch (IOException)
         {
             return; // cache is best-effort
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
         }
 
         if (Interlocked.Read(ref _currentBytes) > _maxBytes)
@@ -224,7 +529,9 @@ public sealed class TieredCacheBlobStore : IBlobStore
                 return;
             }
             var files = new DirectoryInfo(_dir).EnumerateFiles("*.blk", SearchOption.AllDirectories)
-                .OrderBy(f => f.LastAccessTimeUtc).ThenBy(f => f.LastWriteTimeUtc).ToList();
+                .OrderBy(f => _knownBlocks.TryGetValue(f.FullName, out long ts) ? ts : f.LastWriteTimeUtc.Ticks)
+                .ThenBy(f => f.LastWriteTimeUtc)
+                .ToList();
             long target = _maxBytes * 9 / 10;
             foreach (FileInfo f in files)
             {
@@ -236,6 +543,7 @@ public sealed class TieredCacheBlobStore : IBlobStore
                 {
                     long len = f.Length;
                     f.Delete();
+                    _knownBlocks.TryRemove(f.FullName, out _);
                     Interlocked.Add(ref _currentBytes, -len);
                     Interlocked.Increment(ref _evictions);
                     HydrantMetrics.Shared.RecordCacheEviction();

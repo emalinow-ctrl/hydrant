@@ -50,7 +50,7 @@ public sealed class TieredCacheTests : IDisposable
         byte[] a = await cache.ReadRangeAsync("abcd", 50_000, 100_000, default);
         Assert.Equal(blob.AsSpan(50_000, 100_000).ToArray(), a);
         int callsAfterFirst = inner.Calls;
-        Assert.Equal(3, callsAfterFirst); // blocks 0, 1 and 2 cover 50_000..150_000
+        Assert.Equal(1, callsAfterFirst); // coalesced single upstream read covering blocks 0, 1 and 2
 
         byte[] b = await cache.ReadRangeAsync("abcd", 60_000, 80_000, default);
         Assert.Equal(blob.AsSpan(60_000, 80_000).ToArray(), b);
