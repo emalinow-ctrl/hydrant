@@ -152,6 +152,13 @@ public struct CF_CALLBACK_DEHYDRATE
     public CF_CALLBACK_DEHYDRATION_REASON Reason;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct CF_CALLBACK_FETCH_PLACEHOLDERS
+{
+    public CF_CALLBACK_FETCH_PLACEHOLDERS_FLAGS Flags;
+    public char* Pattern;
+}
+
 [StructLayout(LayoutKind.Explicit)]
 public struct CF_CALLBACK_PARAMETERS
 {
@@ -163,6 +170,9 @@ public struct CF_CALLBACK_PARAMETERS
 
     [FieldOffset(8)]
     public CF_CALLBACK_FETCH_DATA FetchData;
+
+    [FieldOffset(8)]
+    public CF_CALLBACK_FETCH_PLACEHOLDERS FetchPlaceholders;
 
     [FieldOffset(8)]
     public CF_CALLBACK_DEHYDRATE Dehydrate;
@@ -210,6 +220,17 @@ public struct CF_OPERATION_ACK_DATA
 }
 
 [StructLayout(LayoutKind.Sequential)]
+public unsafe struct CF_OPERATION_TRANSFER_PLACEHOLDERS
+{
+    public CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS Flags;
+    public int CompletionStatus;
+    public long PlaceholderTotalCount;
+    public CF_PLACEHOLDER_CREATE_INFO* PlaceholderArray;
+    public uint PlaceholderCount;
+    public uint EntriesProcessed;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public unsafe struct CF_OPERATION_ACK_DEHYDRATE
 {
     public CF_OPERATION_ACK_DEHYDRATE_FLAGS Flags;
@@ -232,6 +253,9 @@ public struct CF_OPERATION_PARAMETERS
 
     [FieldOffset(8)]
     public CF_OPERATION_ACK_DATA AckData;
+
+    [FieldOffset(8)]
+    public CF_OPERATION_TRANSFER_PLACEHOLDERS TransferPlaceholders;
 
     [FieldOffset(8)]
     public CF_OPERATION_ACK_DEHYDRATE AckDehydrate;
@@ -282,6 +306,15 @@ public static unsafe class CfAbi
         {
             CF_OPERATION_PARAMETERS p = default;
             return (uint)(Off(&p, &p.AckData) + sizeof(CF_OPERATION_ACK_DATA));
+        }
+    }
+
+    public static uint TransferPlaceholdersParamSize
+    {
+        get
+        {
+            CF_OPERATION_PARAMETERS p = default;
+            return (uint)(Off(&p, &p.TransferPlaceholders) + sizeof(CF_OPERATION_TRANSFER_PLACEHOLDERS));
         }
     }
 
@@ -393,7 +426,10 @@ public static unsafe class CfAbi
         lines.Add($"paramsize.TransferData={TransferDataParamSize}");
         lines.Add($"paramsize.RetrieveData={RetrieveDataParamSize}");
         lines.Add($"paramsize.AckData={AckDataParamSize}");
+        lines.Add($"paramsize.TransferPlaceholders={TransferPlaceholdersParamSize}");
         lines.Add($"paramsize.AckDehydrate={AckDehydrateParamSize}");
+        lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders={Off(&cbp, &cbp.FetchPlaceholders)}");
+        lines.Add($"offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders={Off(&cop, &cop.TransferPlaceholders)}");
 
         lines.Add($"sizeof.CF_PLACEHOLDER_STANDARD_INFO={sizeof(CF_PLACEHOLDER_STANDARD_INFO)}");
         lines.Add($"offsetof.CF_PLACEHOLDER_STANDARD_INFO.PinState={Off(&psi, &psi.PinState)}");

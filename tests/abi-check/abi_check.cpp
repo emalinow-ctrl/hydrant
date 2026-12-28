@@ -75,7 +75,10 @@ int main()
     std::printf("paramsize.TransferData=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(TransferData)));
     std::printf("paramsize.RetrieveData=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(RetrieveData)));
     std::printf("paramsize.AckData=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(AckData)));
+    std::printf("paramsize.TransferPlaceholders=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(TransferPlaceholders)));
     std::printf("paramsize.AckDehydrate=%zu\n", static_cast<std::size_t>(HYDRANT_OP_PARAM_SIZE(AckDehydrate)));
+    std::printf("offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, FetchPlaceholders));
+    std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders));
 
     std::printf("sizeof.CF_PLACEHOLDER_STANDARD_INFO=%zu\n", sizeof(CF_PLACEHOLDER_STANDARD_INFO));
     std::printf("offsetof.CF_PLACEHOLDER_STANDARD_INFO.PinState=%zu\n", offsetof(CF_PLACEHOLDER_STANDARD_INFO, PinState));

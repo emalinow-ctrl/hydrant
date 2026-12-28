@@ -96,4 +96,41 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
 
         return CfNative.CfExecute(&opInfo, &opParams);
     }
+
+    public static int TransferPlaceholders(
+        in CF_CALLBACK_INFO info,
+        CF_PLACEHOLDER_CREATE_INFO* placeholders,
+        uint count,
+        long totalCount,
+        CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAGS flags,
+        int status,
+        out uint entriesProcessed)
+    {
+        var opInfo = new CF_OPERATION_INFO
+        {
+            StructSize = (uint)sizeof(CF_OPERATION_INFO),
+            Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
+            ConnectionKey = info.ConnectionKey,
+            TransferKey = info.TransferKey,
+            CorrelationVector = info.CorrelationVector,
+            SyncStatus = null,
+            RequestKey = info.RequestKey,
+        };
+
+        var opParams = default(CF_OPERATION_PARAMETERS);
+        opParams.ParamSize = CfAbi.TransferPlaceholdersParamSize;
+        opParams.TransferPlaceholders = new CF_OPERATION_TRANSFER_PLACEHOLDERS
+        {
+            Flags = flags,
+            CompletionStatus = status,
+            PlaceholderTotalCount = totalCount,
+            PlaceholderArray = placeholders,
+            PlaceholderCount = count,
+            EntriesProcessed = 0,
+        };
+
+        int hr = CfNative.CfExecute(&opInfo, &opParams);
+        entriesProcessed = opParams.TransferPlaceholders.EntriesProcessed;
+        return hr;
+    }
 }

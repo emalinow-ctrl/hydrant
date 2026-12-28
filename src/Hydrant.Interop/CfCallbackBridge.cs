@@ -8,6 +8,8 @@ public interface ICfCallbackSink
     void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_DATA parameters);
     void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters);
     void OnDehydrate(in CF_CALLBACK_INFO info, in CF_CALLBACK_DEHYDRATE parameters);
+    void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_PLACEHOLDERS parameters) { }
+    void OnCancelFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters) { }
 }
 
 public static unsafe class CfCallbackBridge
@@ -20,6 +22,12 @@ public static unsafe class CfCallbackBridge
 
     public static delegate* unmanaged[Stdcall]<CF_CALLBACK_INFO*, CF_CALLBACK_PARAMETERS*, void> DehydratePtr
         => &DehydrateCallback;
+
+    public static delegate* unmanaged[Stdcall]<CF_CALLBACK_INFO*, CF_CALLBACK_PARAMETERS*, void> FetchPlaceholdersPtr
+        => &FetchPlaceholdersCallback;
+
+    public static delegate* unmanaged[Stdcall]<CF_CALLBACK_INFO*, CF_CALLBACK_PARAMETERS*, void> CancelFetchPlaceholdersPtr
+        => &CancelFetchPlaceholdersCallback;
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static void FetchDataCallback(CF_CALLBACK_INFO* info, CF_CALLBACK_PARAMETERS* parameters)
@@ -84,6 +92,48 @@ public static unsafe class CfCallbackBridge
         catch
         {
             // Never let managed exceptions unwind across the native cldflt.sys callback boundary.
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void FetchPlaceholdersCallback(CF_CALLBACK_INFO* info, CF_CALLBACK_PARAMETERS* parameters)
+    {
+        if (info == null || parameters == null || info->CallbackContext == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var handle = GCHandle.FromIntPtr((nint)info->CallbackContext);
+            if (handle.Target is ICfCallbackSink sink)
+            {
+                sink.OnFetchPlaceholders(in *info, in parameters->FetchPlaceholders);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void CancelFetchPlaceholdersCallback(CF_CALLBACK_INFO* info, CF_CALLBACK_PARAMETERS* parameters)
+    {
+        if (info == null || parameters == null || info->CallbackContext == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var handle = GCHandle.FromIntPtr((nint)info->CallbackContext);
+            if (handle.Target is ICfCallbackSink sink)
+            {
+                sink.OnCancelFetchPlaceholders(in *info, in parameters->Cancel);
+            }
+        }
+        catch
+        {
         }
     }
 }
