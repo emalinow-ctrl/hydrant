@@ -22,6 +22,7 @@ public sealed class RawHttpRangeClient : IDisposable
     private readonly ConcurrentDictionary<string, byte[]> _requestPrefixCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
     private long _lastRttTicks;
+    private int _warmUpStarted;
     private int _activePrefetchers;
     private int _disposed;
 
@@ -49,6 +50,7 @@ public sealed class RawHttpRangeClient : IDisposable
         {
             return;
         }
+        Volatile.Write(ref _warmUpStarted, 1);
         _ = GetOrBuildPrefix(url);
         bool isHttps = string.Equals(url.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var endpoint = new EndpointKey(url.Host, url.Port, isHttps);
@@ -59,24 +61,76 @@ public sealed class RawHttpRangeClient : IDisposable
                 {
                     return;
                 }
+                PooledConn? conn = null;
                 try
                 {
-                    PooledConn conn = state.Self.Connect(state.Endpoint);
-                    if (Volatile.Read(ref state.Self._disposed) == 0)
+                    conn = state.Self.Connect(state.Endpoint);
+                    // Measure true server TTFB with a zero-body HEAD request so WAN detection
+                    // is already calibrated before the very first ReadFile arrives.
+                    string hostHeader = state.Url.IsDefaultPort ? state.Url.Host : $"{state.Url.Host}:{state.Url.Port}";
+                    string headReq = $"HEAD {state.Url.PathAndQuery} HTTP/1.1\r\nHost: {hostHeader}\r\nConnection: keep-alive\r\nUser-Agent: Hydrant/0.8.0\r\n\r\n";
+                    int headLen = Encoding.ASCII.GetBytes(headReq, conn.ReqBuf);
+                    long t0 = Stopwatch.GetTimestamp();
+                    conn.SendAll(conn.ReqBuf.AsSpan(0, headLen));
+                    int filled = 0;
+                    int hdrEnd = -1;
+                    long t1 = 0;
+                    while (hdrEnd < 0 && filled < conn.HdrBuf.Length)
+                    {
+                        int n = conn.Receive(conn.HdrBuf.AsSpan(filled));
+                        if (n <= 0)
+                        {
+                            conn.Dispose();
+                            conn = null;
+                            return;
+                        }
+                        if (t1 == 0) t1 = Stopwatch.GetTimestamp();
+                        filled += n;
+                        hdrEnd = conn.HdrBuf.AsSpan(0, filled).IndexOf("\r\n\r\n"u8);
+                    }
+                    if (t1 > t0)
+                    {
+                        Volatile.Write(ref state.Self._lastRttTicks, t1 - t0);
+                    }
+                    if (hdrEnd >= 0)
+                    {
+                        // Cache total file size from HEAD Content-Length so PreLaunchReadAhead
+                        // never fires wasted range requests past EOF (e.g. after MP4 moov tail reads).
+                        ReadOnlySpan<byte> hdrSpan = conn.HdrBuf.AsSpan(0, hdrEnd);
+                        while (!hdrSpan.IsEmpty)
+                        {
+                            int nl = hdrSpan.IndexOf("\r\n"u8);
+                            ReadOnlySpan<byte> line = nl >= 0 ? hdrSpan[..nl] : hdrSpan;
+                            hdrSpan = nl >= 0 ? hdrSpan[(nl + 2)..] : default;
+                            int colon = line.IndexOf((byte)':');
+                            if (colon > 0 && EqualsAsciiIgnoreCase(line[..colon], "Content-Length"u8))
+                            {
+                                ReadOnlySpan<byte> val = TrimAscii(line[(colon + 1)..]);
+                                if (Utf8Parser.TryParse(val, out long totalLen, out _) && totalLen > 0)
+                                {
+                                    SeqTracker tr = state.Self._seqTrackers.GetOrAdd(state.Url.AbsoluteUri, static _ => new SeqTracker());
+                                    Volatile.Write(ref tr.FileSize, totalLen);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (hdrEnd >= 0 && Volatile.Read(ref state.Self._disposed) == 0)
                     {
                         state.Self._pools.GetOrAdd(state.Endpoint, static _ => new ConcurrentBag<PooledConn>()).Add(conn);
-                    }
-                    else
-                    {
-                        conn.Dispose();
+                        conn = null;
                     }
                 }
                 catch
                 {
                     // Best-effort warm-up; first real read will connect normally.
                 }
+                finally
+                {
+                    conn?.Dispose();
+                }
             },
-            (Self: this, Endpoint: endpoint),
+            (Self: this, Endpoint: endpoint, Url: url),
             preferLocal: false);
     }
 
@@ -602,10 +656,38 @@ public sealed class RawHttpRangeClient : IDisposable
 
         if (prefetcher.TryRead(offset, destination, cancellationToken, out bytesRead))
         {
+            ParallelReadAhead? promoted = null;
             lock (tracker.Sync)
             {
                 matchedCursor.LastEnd = offset + bytesRead;
                 matchedCursor.LastAccessTick = Environment.TickCount64;
+                // Stage-2 promotion: if a lightweight 2x1 MiB scrub prefetcher has been read past
+                // 1 MiB contiguously, the user stopped scrubbing and is playing sustained video —
+                // launch an 8x4 MiB sustained stream right behind its remaining buffer!
+                if (prefetcher.TryTriggerPromotion(out long promoteStart))
+                {
+                    long knownFileSize = Volatile.Read(ref tracker.FileSize);
+                    if (knownFileSize == 0 || promoteStart < knownFileSize)
+                    {
+                        promoted = new ParallelReadAhead(
+                            this,
+                            prefetcher.Url,
+                            prefetcher.Endpoint,
+                            prefetcher.Prefix,
+                            promoteStart,
+                            expectedStrongETag,
+                            slotSize: 4 * 1024 * 1024,
+                            numSlots: 8,
+                            knownFileSize: knownFileSize);
+                        tracker.Cursors.Add(new StreamCursor
+                        {
+                            LastEnd = promoteStart,
+                            ConsecutiveHits = 4,
+                            LastAccessTick = Environment.TickCount64,
+                            ActivePrefetcher = promoted,
+                        });
+                    }
+                }
             }
             return true;
         }
@@ -634,13 +716,20 @@ public sealed class RawHttpRangeClient : IDisposable
         int requestedLength,
         string? expectedStrongETag)
     {
-        if (requestedLength < 256 * 1024 || Volatile.Read(ref _disposed) != 0)
+        if (requestedLength < 64 * 1024 || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
         bool isWan = rttMs >= 8.0;
+        bool likelyWan = isWan || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
+        // On WAN offset 0, even a 64 KB MP4 ftyp header read pre-launches the first GOP in the same RTT;
+        // otherwise require >= 256 KB so tiny random 64 KB reads don't over-fetch.
+        if (requestedLength < 256 * 1024 && !(offset == 0 && likelyWan))
+        {
+            return;
+        }
         // On offset 0 (cold sequential file start) or ANY large read on a true WAN link (TTFB >= 8 ms),
         // pre-launch lookahead immediately in parallel with the first chunk to eliminate an entire RTT.
         if (offset != 0 && !isWan)
@@ -649,6 +738,11 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         long nextOffset = offset + requestedLength;
+        long knownFileSize = Volatile.Read(ref tracker.FileSize);
+        if (knownFileSize > 0 && nextOffset >= knownFileSize)
+        {
+            return; // Already at EOF (e.g. MP4 moov atom tail read) — nothing ahead to pre-fetch
+        }
         long nowTick = Environment.TickCount64;
         ParallelReadAhead? evictedPrefetcher = null;
         List<ParallelReadAhead>? stalePrefetchers = null;
@@ -665,7 +759,8 @@ public sealed class RawHttpRangeClient : IDisposable
                     {
                         return; // Already covered by an active prefetcher
                     }
-                    if (nowTick - c.LastAccessTick > 30)
+                    long staleMs = c.IsHeadStart ? 250 : 30;
+                    if (nowTick - c.LastAccessTick > staleMs)
                     {
                         stalePrefetchers ??= new List<ParallelReadAhead>(4);
                         stalePrefetchers.Add(p);
@@ -701,25 +796,28 @@ public sealed class RawHttpRangeClient : IDisposable
             int numSlots;
             if (offset == 0)
             {
-                // Cold start at byte 0: fetch 8 x 4 MiB = 32 MiB in 1 RTT on WAN (or first request),
-                // or 2-4 x 2 MiB on known-fast localhost to keep Peak RAM lean.
-                bool likelyWan = isWan || rttMs == 0;
-                slotSize = likelyWan ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
-                numSlots = likelyWan ? 8 : (Volatile.Read(ref _activePrefetchers) >= 4 ? 2 : 4);
+                // Cold start at byte 0: on WAN >= 256 KB fetch 8 x 4 MiB = 32 MiB in 1 RTT;
+                // on WAN 64 KB media header (e.g. MP4 ftyp), fetch 2 x 4 MiB so the first GOP is ready at 0 ms!
+                bool useWanWindow = isWan || rttMs == 0;
+                slotSize = useWanWindow ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+                numSlots = requestedLength < 256 * 1024
+                    ? 2
+                    : (useWanWindow ? 8 : (Volatile.Read(ref _activePrefetchers) >= 4 ? 2 : 4));
             }
             else
             {
-                // Cold non-zero WAN seek (e.g. video player scrub-then-play or parallel stripes):
-                // launch 8 x 4 MiB (32 MiB) when single-stream for zero-stall 4K playback,
-                // or 2 x 4 MiB when many parallel stripes are active.
-                slotSize = 4 * 1024 * 1024;
-                numSlots = activePrefetchers <= 1 ? 8 : 2;
+                // Stage-1 cold WAN seek / timeline scrub: fetch only 2 x 1 MiB (2 MiB) so rapid
+                // 1 MB scrubs finish in 1 RTT with minimal bandwidth & RAM. If playback continues
+                // past 1 MiB, TryServeFromReadAhead promotes it to an 8 x 4 MiB sustained stream!
+                slotSize = 1 * 1024 * 1024;
+                numSlots = 2;
             }
             var fresh = new StreamCursor
             {
                 LastEnd = nextOffset,
                 ConsecutiveHits = 2,
                 LastAccessTick = nowTick,
+                IsHeadStart = offset == 0,
                 ActivePrefetcher = new ParallelReadAhead(
                     this,
                     url,
@@ -728,7 +826,8 @@ public sealed class RawHttpRangeClient : IDisposable
                     nextOffset,
                     expectedStrongETag,
                     slotSize,
-                    numSlots),
+                    numSlots,
+                    knownFileSize),
             };
             tracker.Cursors.Add(fresh);
         }
@@ -896,6 +995,7 @@ public sealed class RawHttpRangeClient : IDisposable
         public long LastEnd = -1;
         public int ConsecutiveHits;
         public long LastAccessTick;
+        public bool IsHeadStart;
         public ParallelReadAhead? ActivePrefetcher;
     }
 
@@ -904,6 +1004,7 @@ public sealed class RawHttpRangeClient : IDisposable
         public const int MaxCursors = 8;
         public readonly Lock Sync = new();
         public readonly List<StreamCursor> Cursors = new(MaxCursors);
+        public long FileSize;
     }
 
     /// <summary>
@@ -918,12 +1019,32 @@ public sealed class RawHttpRangeClient : IDisposable
         private readonly EndpointKey _endpoint;
         private readonly byte[] _prefix;
         private readonly long _baseOffset;
+        private readonly long _knownFileSize;
         private readonly string? _expectedStrongETag;
         private readonly int _slotSize;
         private readonly int _numSlots;
         private readonly Slot[] _slots;
         private long _cursorBlock;
+        private int _promoted;
         private volatile bool _disposed;
+
+        public Uri Url => _url;
+        public EndpointKey Endpoint => _endpoint;
+        public byte[] Prefix => _prefix;
+
+        public bool TryTriggerPromotion(out long nextStartOffset)
+        {
+            nextStartOffset = 0;
+            if (_slotSize == 1 * 1024 * 1024 &&
+                _numSlots == 2 &&
+                Volatile.Read(ref _cursorBlock) >= 1 &&
+                Interlocked.CompareExchange(ref _promoted, 1, 0) == 0)
+            {
+                nextStartOffset = _baseOffset + (long)_numSlots * _slotSize;
+                return true;
+            }
+            return false;
+        }
 
         public ParallelReadAhead(
             RawHttpRangeClient owner,
@@ -933,13 +1054,15 @@ public sealed class RawHttpRangeClient : IDisposable
             long startOffset,
             string? expectedStrongETag,
             int slotSize = 2 * 1024 * 1024,
-            int numSlots = 6)
+            int numSlots = 6,
+            long knownFileSize = 0)
         {
             _owner = owner;
             _url = url;
             _endpoint = endpoint;
             _prefix = prefix;
             _baseOffset = startOffset;
+            _knownFileSize = knownFileSize;
             _expectedStrongETag = expectedStrongETag;
             _slotSize = slotSize;
             _numSlots = numSlots;
@@ -1034,8 +1157,11 @@ public sealed class RawHttpRangeClient : IDisposable
                 if (exhaustedSlot && !_disposed)
                 {
                     Interlocked.CompareExchange(ref _cursorBlock, block + 1, block);
-                    long nextBlockStart = blockStart + (long)_numSlots * _slotSize;
-                    DispatchFetch(slot, nextBlockStart);
+                    if (Volatile.Read(ref _promoted) == 0)
+                    {
+                        long nextBlockStart = blockStart + (long)_numSlots * _slotSize;
+                        DispatchFetch(slot, nextBlockStart);
+                    }
                 }
             }
 
@@ -1044,7 +1170,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
         private void DispatchFetch(Slot slot, long startOffset)
         {
-            if (_disposed || !slot.BeginFetch(startOffset))
+            if (_disposed || (_knownFileSize > 0 && startOffset >= _knownFileSize) || !slot.BeginFetch(startOffset))
             {
                 return;
             }
