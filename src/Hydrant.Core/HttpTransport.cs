@@ -128,3 +128,33 @@ public sealed class SocketsHttpTransport : IHttpTransport
         }
     }
 }
+
+/// <summary>Which remote a mount command reads from, for choosing its default transport.</summary>
+public enum MountSourceKind
+{
+    Http,
+    HuggingFace,
+    GoogleDrive,
+    S3,
+}
+
+/// <summary>
+/// The one place that decides which <c>--http-client</c> a mount uses when the user does not pick one.
+/// HTTP/2 multiplexes the many parallel cold seeks HuggingFace and S3 mounts see;
+/// raw HTTP/1.1 cursors keep the sequential lead for plain HTTP and Google Drive.
+/// </summary>
+public static class TransportPolicy
+{
+    public static HttpClientMode DefaultMode(MountSourceKind source) => source switch
+    {
+        MountSourceKind.HuggingFace or MountSourceKind.S3 => HttpClientMode.Http2,
+        _ => HttpClientMode.Raw,
+    };
+
+    /// <summary>The <c>--http-client</c> value a command assumes when the option is absent.</summary>
+    public static string DefaultOptionValue(MountSourceKind source) => DefaultMode(source) switch
+    {
+        HttpClientMode.Http2 => "http2",
+        _ => "raw",
+    };
+}

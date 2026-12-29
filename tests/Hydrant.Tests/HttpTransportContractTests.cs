@@ -213,3 +213,19 @@ public sealed class HttpTransportContractTests
         }
     }
 }
+
+public sealed class TransportPolicyTests
+{
+    // The defaults every mount command used in v0.9.0. Changing one is a behaviour change.
+    [Theory]
+    [InlineData(MountSourceKind.Http, HttpClientMode.Raw, "raw")]
+    [InlineData(MountSourceKind.GoogleDrive, HttpClientMode.Raw, "raw")]
+    [InlineData(MountSourceKind.HuggingFace, HttpClientMode.Http2, "http2")]
+    [InlineData(MountSourceKind.S3, HttpClientMode.Http2, "http2")]
+    public void DefaultsMatchV090(MountSourceKind source, HttpClientMode mode, string option)
+    {
+        Assert.Equal(mode, TransportPolicy.DefaultMode(source));
+        Assert.Equal(option, TransportPolicy.DefaultOptionValue(source));
+        Assert.Equal(mode, HttpRangeBlobStore.ParseHttpClientMode(TransportPolicy.DefaultOptionValue(source)));
+    }
+}
