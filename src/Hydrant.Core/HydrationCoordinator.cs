@@ -16,7 +16,7 @@ namespace Hydrant.Core;
 public sealed class HydrationCoordinator : IAsyncDisposable
 {
     public const long DefaultMaxSequentialChunkSize = 4L * 1024 * 1024; // 4 MiB
-    public const int DefaultPipelineDepth = 4;
+    public const int DefaultPipelineDepth = 8;
 
     private readonly IBlobStore _store;
     private readonly ICfExecutor _executor;
@@ -743,6 +743,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     long hopT1 = 0;
                     long hopT2 = 0;
 
+                    bool hasMoreUncovered = false;
                     lock (state.Sync)
                     {
                         ByteRange uncovered = state.ActiveDemand.FindFirstUncovered(state.InFlight);
@@ -768,6 +769,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         state.InFlight.Add(chunk);
                         state.InFlightClaims.Add(claim);
                         ctx = state.LatestContext;
+                        hasMoreUncovered = !state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty;
 
                         if (_timing is not null)
                         {
@@ -783,13 +785,22 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     byte[] rentedBuffer = PinnedBufferPool.Rent(claimLength);
                     long startTicks = Stopwatch.GetTimestamp();
                     HttpTimingStamp? httpStamp = _timing is not null ? new HttpTimingStamp() : null;
-                    Task<ChunkReadOutcome> readTask = ExecuteStoreReadAsync(
-                        ctx.Sha256Hex,
-                        claim.Range.Start,
-                        rentedBuffer,
-                        claimLength,
-                        claim.Cts.Token,
-                        httpStamp);
+                    bool offload = pipeline.Count > 0 || hasMoreUncovered;
+                    Task<ChunkReadOutcome> readTask = offload
+                        ? Task.Run(() => ExecuteStoreReadAsync(
+                            ctx.Sha256Hex,
+                            claim.Range.Start,
+                            rentedBuffer,
+                            claimLength,
+                            claim.Cts.Token,
+                            httpStamp))
+                        : ExecuteStoreReadAsync(
+                            ctx.Sha256Hex,
+                            claim.Range.Start,
+                            rentedBuffer,
+                            claimLength,
+                            claim.Cts.Token,
+                            httpStamp);
 
                     pipeline.Enqueue(new PipelinedChunk(
                         claim,

@@ -21,6 +21,7 @@ public sealed class RawHttpRangeClient : IDisposable
     private readonly ConcurrentDictionary<EndpointKey, ConcurrentBag<PooledConn>> _pools = new();
     private readonly ConcurrentDictionary<string, byte[]> _requestPrefixCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
+    private long _lastRttTicks;
     private int _disposed;
 
     public RawHttpRangeClient(string? bearerToken = null, int timeoutMs = 30_000)
@@ -115,10 +116,16 @@ public sealed class RawHttpRangeClient : IDisposable
                     conn = Connect(endpoint);
                 }
 
+                long reqStartTicks = Stopwatch.GetTimestamp();
                 int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
                 int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus);
+                long reqElapsedTicks = Stopwatch.GetTimestamp() - reqStartTicks;
+                if (reqElapsedTicks > 0)
+                {
+                    Volatile.Write(ref _lastRttTicks, reqElapsedTicks);
+                }
                 if (retryStatus != 0)
                 {
                     conn.Dispose();
@@ -477,10 +484,16 @@ public sealed class RawHttpRangeClient : IDisposable
                     conn = Connect(endpoint);
                 }
 
+                long reqStartTicks = Stopwatch.GetTimestamp();
                 int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
                 int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus);
+                long reqElapsedTicks = Stopwatch.GetTimestamp() - reqStartTicks;
+                if (reqElapsedTicks > 0)
+                {
+                    Volatile.Write(ref _lastRttTicks, reqElapsedTicks);
+                }
                 if (retryStatus != 0)
                 {
                     conn.Dispose();
@@ -547,27 +560,25 @@ public sealed class RawHttpRangeClient : IDisposable
         out int bytesRead)
     {
         bytesRead = 0;
-        ParallelReadAhead? prefetcher;
-        ParallelReadAhead? toDispose = null;
+        ParallelReadAhead? prefetcher = null;
+        StreamCursor? matchedCursor = null;
 
         lock (tracker.Sync)
         {
-            prefetcher = tracker.ActivePrefetcher;
-            if (prefetcher is null)
+            for (int i = 0; i < tracker.Cursors.Count; i++)
             {
-                return false;
-            }
-            if (!prefetcher.CanServe(offset, expectedStrongETag))
-            {
-                toDispose = prefetcher;
-                tracker.ActivePrefetcher = null;
-                tracker.ConsecutiveHits = 0;
-                prefetcher = null;
+                StreamCursor c = tracker.Cursors[i];
+                if (c.ActivePrefetcher is { } p && p.CanServe(offset, expectedStrongETag))
+                {
+                    matchedCursor = c;
+                    prefetcher = p;
+                    c.LastAccessTick = Environment.TickCount64;
+                    break;
+                }
             }
         }
 
-        toDispose?.Dispose();
-        if (prefetcher is null)
+        if (prefetcher is null || matchedCursor is null)
         {
             return false;
         }
@@ -576,17 +587,18 @@ public sealed class RawHttpRangeClient : IDisposable
         {
             lock (tracker.Sync)
             {
-                tracker.LastEnd = offset + bytesRead;
+                matchedCursor.LastEnd = offset + bytesRead;
+                matchedCursor.LastAccessTick = Environment.TickCount64;
             }
             return true;
         }
 
         lock (tracker.Sync)
         {
-            if (ReferenceEquals(tracker.ActivePrefetcher, prefetcher))
+            if (ReferenceEquals(matchedCursor.ActivePrefetcher, prefetcher))
             {
-                tracker.ActivePrefetcher = null;
-                tracker.ConsecutiveHits = 0;
+                matchedCursor.ActivePrefetcher = null;
+                matchedCursor.ConsecutiveHits = 0;
             }
         }
         prefetcher.Dispose();
@@ -603,34 +615,97 @@ public sealed class RawHttpRangeClient : IDisposable
         int got,
         string? expectedStrongETag)
     {
-        if (got <= 0 || got < requestedLength || Volatile.Read(ref _disposed) != 0)
+        if (got <= 0 || got < requestedLength || requestedLength < 256 * 1024 || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
+        double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
+        bool isWan = rttMs >= 5.0;
+        ParallelReadAhead? evictedPrefetcher = null;
+
         lock (tracker.Sync)
         {
-            if (offset == tracker.LastEnd && requestedLength >= 256 * 1024)
+            StreamCursor? cursor = null;
+            int activePrefetchers = 0;
+            for (int i = 0; i < tracker.Cursors.Count; i++)
             {
-                tracker.ConsecutiveHits++;
-                tracker.LastEnd = offset + got;
-                if (tracker.ConsecutiveHits >= 2 && tracker.ActivePrefetcher is null)
+                StreamCursor c = tracker.Cursors[i];
+                if (c.ActivePrefetcher is not null)
                 {
-                    tracker.ActivePrefetcher = new ParallelReadAhead(
+                    activePrefetchers++;
+                }
+                if (c.LastEnd == offset)
+                {
+                    cursor = c;
+                }
+            }
+
+            if (cursor is not null)
+            {
+                cursor.ConsecutiveHits++;
+                cursor.LastEnd = offset + got;
+                cursor.LastAccessTick = Environment.TickCount64;
+                if (cursor.ConsecutiveHits >= 2 && cursor.ActivePrefetcher is null)
+                {
+                    int slotSize = isWan ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+                    int numSlots = activePrefetchers == 0 ? 6 : 2;
+                    cursor.ActivePrefetcher = new ParallelReadAhead(
                         this,
                         url,
                         endpoint,
                         prefix,
                         offset + got,
-                        expectedStrongETag);
+                        expectedStrongETag,
+                        slotSize,
+                        numSlots);
                 }
             }
             else
             {
-                tracker.ConsecutiveHits = requestedLength >= 256 * 1024 ? 1 : 0;
-                tracker.LastEnd = offset + got;
+                // Evict oldest cursor if at capacity (supports up to 8 concurrent stripes per file).
+                if (tracker.Cursors.Count >= SeqTracker.MaxCursors)
+                {
+                    int oldestIdx = 0;
+                    long oldestTick = tracker.Cursors[0].LastAccessTick;
+                    for (int i = 1; i < tracker.Cursors.Count; i++)
+                    {
+                        if (tracker.Cursors[i].LastAccessTick < oldestTick)
+                        {
+                            oldestTick = tracker.Cursors[i].LastAccessTick;
+                            oldestIdx = i;
+                        }
+                    }
+                    evictedPrefetcher = tracker.Cursors[oldestIdx].ActivePrefetcher;
+                    tracker.Cursors.RemoveAt(oldestIdx);
+                }
+
+                var fresh = new StreamCursor
+                {
+                    LastEnd = offset + got,
+                    ConsecutiveHits = 1,
+                    LastAccessTick = Environment.TickCount64,
+                };
+
+                // Start read-ahead immediately on offset 0 large sequential reads (eliminates 2nd WAN RTT!).
+                if (offset == 0 && activePrefetchers == 0)
+                {
+                    int slotSize = isWan ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+                    fresh.ActivePrefetcher = new ParallelReadAhead(
+                        this,
+                        url,
+                        endpoint,
+                        prefix,
+                        offset + got,
+                        expectedStrongETag,
+                        slotSize,
+                        numSlots: 6);
+                }
+                tracker.Cursors.Add(fresh);
             }
         }
+
+        evictedPrefetcher?.Dispose();
     }
 
     public void Dispose()
@@ -641,13 +716,27 @@ public sealed class RawHttpRangeClient : IDisposable
         }
         foreach (var tracker in _seqTrackers.Values)
         {
-            ParallelReadAhead? prefetcher;
+            List<ParallelReadAhead>? toDispose = null;
             lock (tracker.Sync)
             {
-                prefetcher = tracker.ActivePrefetcher;
-                tracker.ActivePrefetcher = null;
+                for (int i = 0; i < tracker.Cursors.Count; i++)
+                {
+                    if (tracker.Cursors[i].ActivePrefetcher is { } p)
+                    {
+                        toDispose ??= [];
+                        toDispose.Add(p);
+                        tracker.Cursors[i].ActivePrefetcher = null;
+                    }
+                }
+                tracker.Cursors.Clear();
             }
-            prefetcher?.Dispose();
+            if (toDispose is not null)
+            {
+                for (int i = 0; i < toDispose.Count; i++)
+                {
+                    toDispose[i].Dispose();
+                }
+            }
         }
         foreach (var pool in _pools.Values)
         {
@@ -660,31 +749,37 @@ public sealed class RawHttpRangeClient : IDisposable
 
     private readonly record struct EndpointKey(string Host, int Port, bool IsHttps);
 
-    private sealed class SeqTracker
+    private sealed class StreamCursor
     {
-        public readonly Lock Sync = new();
         public long LastEnd = -1;
         public int ConsecutiveHits;
+        public long LastAccessTick;
         public ParallelReadAhead? ActivePrefetcher;
     }
 
+    private sealed class SeqTracker
+    {
+        public const int MaxCursors = 8;
+        public readonly Lock Sync = new();
+        public readonly List<StreamCursor> Cursors = new(MaxCursors);
+    }
+
     /// <summary>
-    /// 4-way parallel keep-alive HTTP/1.1 range prefetcher backed by pooled 2 MiB POH buffers.
-    /// Keeps 4 sockets streaming 8 MiB ahead of sequential reads so CfExecute(TRANSFER_DATA)
-    /// copies directly from hot RAM while saturating multi-stream TCP throughput.
+    /// Multi-stream parallel keep-alive HTTP/1.1 range prefetcher backed by pooled POH buffers.
+    /// Scales slot size (2 MiB local, 4 MiB WAN) and slot count (6 single-stream, 2 multi-stripe)
+    /// so sequential WAN downloads saturate high-RTT links and 8-stripe parallel reads never thrash.
     /// </summary>
     private sealed class ParallelReadAhead : IDisposable
     {
-        public const int SlotSize = 2 * 1024 * 1024; // 2 MiB per parallel range fetch
-        public const int NumSlots = 6;               // 6 parallel sockets = 12 MiB lookahead
-
         private readonly RawHttpRangeClient _owner;
         private readonly Uri _url;
         private readonly EndpointKey _endpoint;
         private readonly byte[] _prefix;
         private readonly long _baseOffset;
         private readonly string? _expectedStrongETag;
-        private readonly Slot[] _slots = new Slot[NumSlots];
+        private readonly int _slotSize;
+        private readonly int _numSlots;
+        private readonly Slot[] _slots;
         private long _cursorBlock;
         private volatile bool _disposed;
 
@@ -694,7 +789,9 @@ public sealed class RawHttpRangeClient : IDisposable
             EndpointKey endpoint,
             byte[] prefix,
             long startOffset,
-            string? expectedStrongETag)
+            string? expectedStrongETag,
+            int slotSize = 2 * 1024 * 1024,
+            int numSlots = 6)
         {
             _owner = owner;
             _url = url;
@@ -702,12 +799,15 @@ public sealed class RawHttpRangeClient : IDisposable
             _prefix = prefix;
             _baseOffset = startOffset;
             _expectedStrongETag = expectedStrongETag;
+            _slotSize = slotSize;
+            _numSlots = numSlots;
+            _slots = new Slot[numSlots];
 
-            for (int i = 0; i < NumSlots; i++)
+            for (int i = 0; i < _numSlots; i++)
             {
-                var slot = new Slot(PinnedBufferPool.Rent(SlotSize));
+                var slot = new Slot(PinnedBufferPool.Rent(_slotSize));
                 _slots[i] = slot;
-                DispatchFetch(slot, startOffset + (long)i * SlotSize);
+                DispatchFetch(slot, startOffset + (long)i * _slotSize);
             }
         }
 
@@ -721,9 +821,9 @@ public sealed class RawHttpRangeClient : IDisposable
             {
                 return false;
             }
-            long block = (offset - _baseOffset) / SlotSize;
+            long block = (offset - _baseOffset) / _slotSize;
             long cursor = Volatile.Read(ref _cursorBlock);
-            return block >= cursor && block < cursor + NumSlots;
+            return block >= cursor && block < cursor + _numSlots;
         }
 
         public bool TryRead(long offset, Span<byte> destination, CancellationToken cancellationToken, out int totalCopied)
@@ -744,9 +844,9 @@ public sealed class RawHttpRangeClient : IDisposable
 
             while (remaining > 0)
             {
-                long block = (curOff - _baseOffset) / SlotSize;
-                long blockStart = _baseOffset + block * SlotSize;
-                Slot slot = _slots[block % NumSlots];
+                long block = (curOff - _baseOffset) / _slotSize;
+                long blockStart = _baseOffset + block * _slotSize;
+                Slot slot = _slots[block % _numSlots];
 
                 if (!slot.TryAcquireRead(blockStart, cancellationToken, out int validLen))
                 {
@@ -770,8 +870,8 @@ public sealed class RawHttpRangeClient : IDisposable
                     curOff += take;
                     remaining -= take;
 
-                    exhaustedSlot = (inSlotOffset + take) >= SlotSize;
-                    if (validLen < SlotSize && (inSlotOffset + take) >= validLen)
+                    exhaustedSlot = (inSlotOffset + take) >= _slotSize;
+                    if (validLen < _slotSize && (inSlotOffset + take) >= validLen)
                     {
                         // Short slot = EOF reached
                         return true;
@@ -785,7 +885,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 if (exhaustedSlot && !_disposed)
                 {
                     Volatile.Write(ref _cursorBlock, block + 1);
-                    long nextBlockStart = blockStart + (long)NumSlots * SlotSize;
+                    long nextBlockStart = blockStart + (long)_numSlots * _slotSize;
                     DispatchFetch(slot, nextBlockStart);
                 }
             }
@@ -821,7 +921,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     _endpoint,
                     _prefix,
                     startOffset,
-                    slot.Buffer.AsSpan(0, SlotSize),
+                    slot.Buffer.AsSpan(0, _slotSize),
                     _expectedStrongETag,
                     maxRetries: 1,
                     CancellationToken.None);
@@ -846,7 +946,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 return;
             }
             _disposed = true;
-            for (int i = 0; i < NumSlots; i++)
+            for (int i = 0; i < _numSlots; i++)
             {
                 _slots[i].Dispose();
             }

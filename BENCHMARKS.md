@@ -62,6 +62,19 @@ Measured on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside t
 - **Persistent NVMe block cache (`--cache-dir`):** With `--streaming --http-client raw --cache-dir`, a fresh mount against an already-populated local NVMe cache serves the first 64 KB in **`0.8 ms`** (`0.000 ms` HTTP), **114.6 MB/s** cold random, **1,329.7 MB/s** warm random, and **1,024.9 MB/s** sequential (`total_in_hydrant` P50 `0.776 ms`, P99 `1.708 ms`), with SHA-256 tamper verification on every 64 KB block via pooled `RandomAccess` reads.
 - **WPR kernel correlation profile:** [`scripts/perf/hydrant.wprp`](scripts/perf/hydrant.wprp) captures `cldflt.sys`, CPU sampling, context switches, TCP/IP, `.NET 11` GC/ThreadPool/Http/Sockets, and `Hydrant-Provider` Event 8 hop timings in a single `.etl` trace.
 
+#### Broad Suite: Parallel Tasks, Small Files & 40 ms Cloud WAN (Google Drive / S3 RTT)
+
+Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), testing 8-thread parallel single-file stripes (`8 × 32 MB`), 8-thread parallel multi-file shards (`8 × 32 MB`), `200 × 64 KB` small files across 8 threads, and a `40 ms` simulated WAN RTT proxy (cold `32 MB` sequential and cold `8 × 4 MB` parallel). Every tool returned `AllBytesOK = True`:
+
+| Tool | Parallel Single File (`8×32 MB`) | Parallel Multi-File (`8×32 MB`) | 200 Small Files (`64 KB`, 8T) | 40 ms WAN Seq (`32 MB`) | 40 ms WAN Parallel (`8×4 MB`) | Peak RAM (MB) | Local CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Hydrant (`progressive --streaming`)** | **1,656.2 MB/s** | 1,464.3 MB/s | **39.5 ms** | 222.2 MB/s | 164.8 MB/s | **172.3** | **1,094** |
+| **Hydrant (`partial`, persistent NTFS)** | 648.2 MB/s | 989.2 MB/s | **39.7 ms** | 177.2 MB/s | 133.1 MB/s | 173.1 | 1,469 |
+| `rclone`, no cache (`WinFsp`) | 2,065.3 MB/s | 1,501.0 MB/s | 34.3 ms | 309.4 MB/s | 248.4 MB/s | 175.3 | 1,781 |
+| `rclone`, full cache (`WinFsp`) | 1,182.1 MB/s | 1,783.9 MB/s | 99.8 ms | 314.1 MB/s | 492.9 MB/s | 246.3 | 2,188 |
+
+*Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1).*
+
 ### GitHub's Windows Server runner
 
 Measured on December 28, 2026, by the [Benchmark workflow](.github/workflows/bench.yml): Windows Server 2025 Datacenter (10.0.26100), AMD EPYC 9V45, 16 GB of memory, Hydrant 0.7.0, rclone v1.76.1. Every tool returned the correct bytes.
