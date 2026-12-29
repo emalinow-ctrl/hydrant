@@ -423,7 +423,7 @@ internal static class Program
             HopTimingTracker? timingTracker = traceTiming ? new HopTimingTracker() : null;
 
             IBlobStore activeBackend = rawBackend;
-            TieredCacheBlobStore? cache = null;
+            SparseNvmeCacheBlobStore? cache = null;
             AdaptivePrefetchBlobStore? prefetcher = null;
 
             string? cacheDir = FindOptionValue(args, "--cache-dir");
@@ -431,11 +431,11 @@ internal static class Program
             {
                 double maxGb = GetDoubleOption(args, "--cache-max-gb", 0);
                 long maxBytes = maxGb > 0
-                    ? Math.Max(TieredCacheBlobStore.BlockSize, (long)(maxGb * 1024.0 * 1024.0 * 1024.0))
+                    ? Math.Max(SparseNvmeCacheBlobStore.BlockSize, (long)(maxGb * 1024.0 * 1024.0 * 1024.0))
                     : Math.Max(1, GetIntOption(args, "--cache-max-mb", 1024)) * 1024L * 1024L;
-                cache = new TieredCacheBlobStore(activeBackend, cacheDir, maxBytes, asyncWriteBehind: true);
+                cache = new SparseNvmeCacheBlobStore(activeBackend, cacheDir, maxBytes, asyncWriteBehind: true);
                 activeBackend = cache;
-                Console.WriteLine($"Enabled persistent NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
+                Console.WriteLine($"Enabled persistent sparse NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
             }
 
             int prefetchWindow = GetIntOption(args, "--prefetch", 0);

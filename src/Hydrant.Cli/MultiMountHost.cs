@@ -18,7 +18,7 @@ internal sealed class ActiveMountSession : IDisposable
     public required bool ValidateData { get; init; }
     public required HydrationTraceLog Trace { get; init; }
     public required CfSyncProvider Provider { get; init; }
-    public TieredCacheBlobStore? Cache { get; init; }
+    public SparseNvmeCacheBlobStore? Cache { get; init; }
     public AdaptivePrefetchBlobStore? Prefetcher { get; init; }
     public QuotaEvictionWatcher? Quota { get; init; }
     public LiveTuiDashboard? Tui { get; init; }

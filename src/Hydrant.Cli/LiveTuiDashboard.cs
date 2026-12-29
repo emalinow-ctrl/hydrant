@@ -9,7 +9,7 @@ internal sealed class LiveTuiDashboard : IDisposable
 {
     private readonly LiveTuiRenderer _renderer;
     private readonly HydrationTraceLog _trace;
-    private readonly TieredCacheBlobStore? _cache;
+    private readonly SparseNvmeCacheBlobStore? _cache;
     private readonly string _policy;
     private readonly string _mode;
     private readonly DateTimeOffset _startedUtc = DateTimeOffset.UtcNow;
@@ -21,7 +21,7 @@ internal sealed class LiveTuiDashboard : IDisposable
         HydrationTraceLog trace,
         string policy,
         string mode,
-        TieredCacheBlobStore? cache = null)
+        SparseNvmeCacheBlobStore? cache = null)
     {
         _renderer = renderer;
         _trace = trace;
