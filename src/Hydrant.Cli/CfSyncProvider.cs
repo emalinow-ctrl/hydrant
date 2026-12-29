@@ -353,7 +353,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
                 Callback = CfCallbackBridge.ValidateDataPtr,
             };
         }
-        if (_onFileClosed is not null)
+        if (_onFileClosed is not null || _changes.HasSubscribers)
         {
             callbacks[idx++] = new CF_CALLBACK_REGISTRATION
             {
