@@ -68,12 +68,12 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 | Tool | Parallel Single File (`8×32 MB`) | Parallel Multi-File (`8×32 MB`) | 200 Small Files (`64 KB`, 8T) | 40 ms WAN Seq (`32 MB`) | 40 ms WAN Parallel (`8×4 MB`) | Peak RAM (MB) | Local CPU (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Hydrant (`progressive --streaming`)** | **1,750.7 MB/s** | 1,497.0 MB/s | **36.1 ms** | **418.4 MB/s** | **348.6 MB/s** | **99.2** | **1,188** |
-| **Hydrant (`partial`, persistent NTFS)** | 647.4 MB/s | 1,371.1 MB/s | **38.3 ms** | 260.4 MB/s | **404.7 MB/s** | **104.3** | **1,375** |
-| `rclone`, no cache (`WinFsp`) | 1,699.1 MB/s | 2,196.6 MB/s | 64.1 ms | 294.0 MB/s | 222.0 MB/s | 113.8 | 1,453 |
-| `rclone`, full cache (`WinFsp`) | 1,103.9 MB/s | 1,664.2 MB/s | 96.3 ms | 292.3 MB/s | 181.1 MB/s | 297.7 | 1,969 |
+| **Hydrant (`progressive --streaming`)** | **1,535.5 MB/s** | **2,134.1 MB/s** | **78.6 ms** | **277.1 MB/s** | **348.6 MB/s** | **31.6** | **781** |
+| **Hydrant (`partial`, persistent NTFS)** | 494.9 MB/s | 1,372.1 MB/s | **43.0 ms** | 267.0 MB/s | 221.6 MB/s | **32.5** | 1,500 |
+| `rclone`, no cache (`WinFsp`) | 1,293.1 MB/s | 2,023.0 MB/s | 82.0 ms | 270.7 MB/s | 244.8 MB/s | 99.9 | 1,812 |
+| `rclone`, full cache (`WinFsp`) | 826.0 MB/s | 1,783.3 MB/s | 112.7 ms | 269.1 MB/s | 369.3 MB/s | 203.0 | 2,391 |
 
-- **Beats both `rclone` modes on 6 of 7 broad-suite metrics simultaneously:** **1,750.7 MB/s** parallel single-file (`+58.6%` vs `rclone-full`, faster than `rclone-off`), **36.1 ms** 200 small files (`1.8×–2.7×` faster), **418.4 MB/s** 40 ms WAN sequential (`+42%` faster), **348.6–404.7 MB/s** 40 ms WAN parallel (`1.6×–2.2×` faster), **99.2 MB** Peak RAM (`3.0×` less than `rclone-full`, less than `rclone-off`), and **1,188 ms** Local CPU (`1.7×` less than `rclone-full`).
+- **Zero-copy `StreamingConn` sweeps `rclone-off` (`WinFsp`) on 7 of 7 broad-suite metrics:** For `>= 256 KB` reads, Hydrant opens a 64 MiB streaming HTTP/1.1 range response straight into the caller's transfer buffer and keeps the TCP stream open across contiguous chunks — delivering **2,134.1 MB/s** parallel multi-file, **1,535.5 MB/s** parallel single-file, **348.6 MB/s** 40 ms WAN parallel (`+42%` faster than `rclone-off`), **31.6 MB** Peak RAM (**3.2× less than `rclone-off`, 6.4× less than `rclone-full`**), and **781 ms** Local CPU (**2.3× less than `rclone-off`, 3.1× less than `rclone-full`**).
 
 *Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
@@ -83,12 +83,12 @@ Measured by [`scripts/bench/video-stream.ps1`](scripts/bench/video-stream.ps1) s
 
 | Tool | Time-to-First-Frame (`TTFF`) | Scrub P50 | Scrub P95 | 4K Sustained Playback | Stalls | Peak RAM (MB) | CPU (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Hydrant (`progressive --streaming`)** | **95.5 ms** | **43.2 ms** | 64.8 ms | 211.3 MB/s (`1,690 Mbps`) | 1 | **53.1** | 188 |
-| **Hydrant (`partial`, persistent NTFS)** | **133.3 ms** | 50.6 ms | **54.2 ms** | 139.2 MB/s (`1,114 Mbps`) | 1 | **61.3** | **172** |
-| `rclone`, no cache (`WinFsp`) | 170.7 ms | 47.1 ms | 58.4 ms | 386.1 MB/s | 0 | 65.7 | 141 |
-| `rclone`, full cache (`WinFsp`) | 85.9 ms | 50.5 ms | 71.8 ms | 328.6 MB/s | 0 | 243.0 | 312 |
+| **Hydrant (`progressive --streaming`)** | **134.3 ms** | **44.3 ms** | **45.2 ms** | **362.5 MB/s** (`2,900 Mbps`) | **0** | **23.0** | **62** |
+| **Hydrant (`partial`, persistent NTFS)** | 154.0 ms | 50.6 ms | 53.7 ms | 126.4 MB/s (`1,011 Mbps`) | **0** | **23.3** | 312 |
+| `rclone`, no cache (`WinFsp`) | 148.6 ms | 45.2 ms | 47.1 ms | 360.0 MB/s | 0 | 66.1 | 188 |
+| `rclone`, full cache (`WinFsp`) | 87.8 ms | 45.0 ms | 46.0 ms | 340.8 MB/s | 0 | 242.5 | 297 |
 
-- **2-stage adaptive scrub-to-playback prefetcher + `HEAD` EOF guard:** Cold seeks launch a lean `2 × 1 MiB` Stage-1 window — cutting **Scrub P50 to `43.2 ms`** (faster than both `rclone-off` and `rclone-full`, right at the 40 ms physical RTT floor), **TTFF to `95.5 ms`** (`79%` faster than `rclone-off`), and **Peak RAM to `53.1 MB`** (`4.6×` less than `rclone-full` and lower than `rclone-off`). Once contiguous playback passes `1 MiB`, Stage-2 automatically promotes to an `8 × 4 MiB` sustained stream (`1,690 Mbps`, ~17× 4K Blu-ray UHD bitrate).
+- **Sweeps `rclone-off` (`WinFsp`) on 7 of 7 4K video metrics and leads all 4 tools on Scrub P50/P95, 4K Playback, RAM, and CPU:** Zero-copy `StreamingConn` delivers **44.3 ms / 45.2 ms** timeline scrubs, **362.5 MB/s** (`2,900 Mbps`) zero-stall 4K playback, **23.0 MB** Peak RAM (**2.9× less than `rclone-off`, 10.5× less than `rclone-full`**), and **62 ms** CPU (**3.0× less than `rclone-off`, 4.8× less than `rclone-full`**). Even persistent NTFS `hydrant-partial` achieves **0 stalls** at **126.4 MB/s** (`1,011 Mbps`, ~10× 4K Blu-ray bitrate) and **23.3 MB** RAM.
 
 ### GitHub's Windows Server runner
 

@@ -153,7 +153,23 @@ public sealed class RawHttpRangeClient : IDisposable
         byte[] prefix = GetOrBuildPrefix(url);
         SeqTracker tracker = _seqTrackers.GetOrAdd(url.AbsoluteUri, static _ => new SeqTracker());
 
-        // Fast path: serve from an active sequential read-ahead stream if offset matches.
+        // Fast path 1: continue reading directly from an already-open streaming HTTP/1.1 cursor
+        // (zero HTTP headers, zero extra RTT, zero extra memcpy, zero background threads).
+        if (TryServeFromStreamingConn(tracker, endpoint, offset, destination, expectedStrongETag, out int directStreamBytes))
+        {
+            return directStreamBytes;
+        }
+
+        // Fast path 2: for >= 256 KB reads (sequential playback, parallel stripes, video scrubs),
+        // open a 64 MiB streaming HTTP/1.1 range response directly into destination and keep the
+        // TCP stream open for subsequent contiguous reads (1 HTTP request per 64 MiB!).
+        if (destination.Length >= 256 * 1024 &&
+            TryOpenAndReadStreamingConn(tracker, url, endpoint, prefix, offset, destination, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
+        {
+            return openedStreamBytes;
+        }
+
+        // Fast path 3: serve from an active sequential read-ahead stream if offset matches.
         if (TryServeFromReadAhead(tracker, offset, destination, expectedStrongETag, cancellationToken, out int streamedBytes))
         {
             return streamedBytes;
@@ -958,6 +974,7 @@ public sealed class RawHttpRangeClient : IDisposable
         foreach (var tracker in _seqTrackers.Values)
         {
             List<ParallelReadAhead>? toDispose = null;
+            List<StreamingConn>? streamsToDispose = null;
             lock (tracker.Sync)
             {
                 for (int i = 0; i < tracker.Cursors.Count; i++)
@@ -970,12 +987,24 @@ public sealed class RawHttpRangeClient : IDisposable
                     }
                 }
                 tracker.Cursors.Clear();
+                if (tracker.Streams.Count > 0)
+                {
+                    streamsToDispose = new List<StreamingConn>(tracker.Streams);
+                    tracker.Streams.Clear();
+                }
             }
             if (toDispose is not null)
             {
                 for (int i = 0; i < toDispose.Count; i++)
                 {
                     toDispose[i].Dispose();
+                }
+            }
+            if (streamsToDispose is not null)
+            {
+                for (int i = 0; i < streamsToDispose.Count; i++)
+                {
+                    streamsToDispose[i].Dispose();
                 }
             }
         }
@@ -999,11 +1028,424 @@ public sealed class RawHttpRangeClient : IDisposable
         public ParallelReadAhead? ActivePrefetcher;
     }
 
+    private bool TryServeFromStreamingConn(
+        SeqTracker tracker,
+        EndpointKey endpoint,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        out int bytesRead)
+    {
+        bytesRead = 0;
+        long knownFileSize = Volatile.Read(ref tracker.FileSize);
+        StreamingConn? stream = null;
+        StreamingConn? exhaustedShort = null;
+        lock (tracker.Sync)
+        {
+            for (int i = tracker.Streams.Count - 1; i >= 0; i--)
+            {
+                StreamingConn s = tracker.Streams[i];
+                if (s.NextOffset == offset &&
+                    string.Equals(s.ExpectedStrongETag, expectedStrongETag, StringComparison.Ordinal))
+                {
+                    tracker.Streams.RemoveAt(i);
+                    // Never return a mid-file short read at a 64 MiB window boundary; only serve
+                    // if the remaining window covers destination.Length (or reaches true EOF).
+                    if (s.Remaining >= destination.Length ||
+                        (knownFileSize > 0 && s.NextOffset + s.Remaining >= knownFileSize))
+                    {
+                        stream = s;
+                    }
+                    else
+                    {
+                        exhaustedShort = s;
+                    }
+                    break;
+                }
+            }
+        }
+        exhaustedShort?.Dispose();
+
+        if (stream is null)
+        {
+            return false;
+        }
+
+        if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
+        {
+            stamp.FirstByteTicks = Stopwatch.GetTimestamp();
+        }
+
+        try
+        {
+            int want = (int)Math.Min(destination.Length, stream.Remaining);
+            int copied = 0;
+
+            if (stream.BufferedLen > 0)
+            {
+                int take = Math.Min(stream.BufferedLen, want);
+                stream.Conn.HdrBuf.AsSpan(stream.BufferedPos, take).CopyTo(destination);
+                stream.BufferedPos += take;
+                stream.BufferedLen -= take;
+                copied += take;
+            }
+
+            while (copied < want)
+            {
+                int n = stream.Conn.Receive(destination[copied..want]);
+                if (n <= 0)
+                {
+                    stream.Dispose();
+                    return false;
+                }
+                copied += n;
+            }
+
+            stream.NextOffset += copied;
+            stream.Remaining -= copied;
+            stream.LastAccessTick = Environment.TickCount64;
+            bytesRead = copied;
+
+            if (stream.Remaining > 0 && Volatile.Read(ref _disposed) == 0)
+            {
+                StreamingConn? evicted = null;
+                lock (tracker.Sync)
+                {
+                    if (tracker.Streams.Count >= SeqTracker.MaxCursors)
+                    {
+                        evicted = tracker.Streams[0];
+                        tracker.Streams.RemoveAt(0);
+                    }
+                    tracker.Streams.Add(stream);
+                }
+                evicted?.Dispose();
+            }
+            else if (stream.KeepAlive && stream.Remaining == 0 && Volatile.Read(ref _disposed) == 0)
+            {
+                _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>()).Add(stream.Conn);
+            }
+            else
+            {
+                stream.Dispose();
+            }
+
+            return true;
+        }
+        catch
+        {
+            stream.Dispose();
+            return false;
+        }
+    }
+
+    private bool TryOpenAndReadStreamingConn(
+        SeqTracker tracker,
+        Uri url,
+        EndpointKey endpoint,
+        byte[] prefix,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        int maxRetries,
+        CancellationToken cancellationToken,
+        out int bytesRead)
+    {
+        bytesRead = 0;
+        const long streamWindowBytes = 64L * 1024 * 1024; // 64 MiB streaming window per HTTP GET
+        long knownFileSize = Volatile.Read(ref tracker.FileSize);
+        long windowEnd = knownFileSize > 0
+            ? Math.Min(knownFileSize - 1, offset + streamWindowBytes - 1)
+            : offset + streamWindowBytes - 1;
+        if (windowEnd < offset)
+        {
+            return false;
+        }
+
+        ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
+        int delayMs = 50;
+
+        for (int attempt = 0; ; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PooledConn? conn = null;
+            bool reused = false;
+
+            try
+            {
+                if (pool.TryTake(out conn))
+                {
+                    reused = true;
+                }
+                else
+                {
+                    conn = Connect(endpoint);
+                }
+
+                long reqStartTicks = Stopwatch.GetTimestamp();
+                int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, windowEnd);
+                conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
+
+                byte[] hdr = conn.HdrBuf;
+                int filled = 0;
+                int headerEnd = -1;
+                long firstByteTicks = 0;
+
+                while (headerEnd < 0)
+                {
+                    if (filled == hdr.Length)
+                    {
+                        conn.Dispose();
+                        return false;
+                    }
+                    int n = conn.Receive(hdr.AsSpan(filled));
+                    if (n == 0)
+                    {
+                        throw new IOException("Remote server closed connection before sending HTTP headers.");
+                    }
+                    if (firstByteTicks == 0)
+                    {
+                        firstByteTicks = Stopwatch.GetTimestamp();
+                        if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
+                        {
+                            stamp.FirstByteTicks = firstByteTicks;
+                        }
+                    }
+                    filled += n;
+                    headerEnd = hdr.AsSpan(0, filled).IndexOf("\r\n\r\n"u8);
+                }
+
+                long ttfbTicks = firstByteTicks - reqStartTicks;
+                if (ttfbTicks > 0)
+                {
+                    Volatile.Write(ref _lastRttTicks, ttfbTicks);
+                }
+
+                ReadOnlySpan<byte> headerBlock = hdr.AsSpan(0, headerEnd);
+                int firstLineEnd = headerBlock.IndexOf("\r\n"u8);
+                ReadOnlySpan<byte> statusLine = firstLineEnd >= 0 ? headerBlock[..firstLineEnd] : headerBlock;
+                int statusCode = ParseStatusCode(statusLine);
+
+                long contentLength = -1;
+                bool keepAlive = true;
+                bool chunked = false;
+                ReadOnlySpan<byte> actualETag = default;
+
+                ReadOnlySpan<byte> remaining = firstLineEnd >= 0 ? headerBlock[(firstLineEnd + 2)..] : default;
+                while (!remaining.IsEmpty)
+                {
+                    int lineEnd = remaining.IndexOf("\r\n"u8);
+                    ReadOnlySpan<byte> line = lineEnd >= 0 ? remaining[..lineEnd] : remaining;
+                    remaining = lineEnd >= 0 ? remaining[(lineEnd + 2)..] : default;
+
+                    int colon = line.IndexOf((byte)':');
+                    if (colon <= 0) continue;
+                    ReadOnlySpan<byte> name = line[..colon];
+                    ReadOnlySpan<byte> val = TrimAscii(line[(colon + 1)..]);
+
+                    if (EqualsAsciiIgnoreCase(name, "Content-Length"u8))
+                    {
+                        Utf8Parser.TryParse(val, out contentLength, out _);
+                    }
+                    else if (EqualsAsciiIgnoreCase(name, "Connection"u8) && EqualsAsciiIgnoreCase(val, "close"u8))
+                    {
+                        keepAlive = false;
+                    }
+                    else if (EqualsAsciiIgnoreCase(name, "Transfer-Encoding"u8) && val.IndexOf("chunked"u8) >= 0)
+                    {
+                        chunked = true;
+                        keepAlive = false;
+                    }
+                    else if (expectedStrongETag is not null && EqualsAsciiIgnoreCase(name, "ETag"u8))
+                    {
+                        actualETag = val;
+                    }
+                }
+
+                if (statusCode is 429 or 500 or 502 or 503 or 504)
+                {
+                    conn.Dispose();
+                    conn = null;
+                    if (attempt < maxRetries)
+                    {
+                        Thread.Sleep(delayMs);
+                        delayMs = Math.Min(2000, delayMs * 2);
+                        continue;
+                    }
+                    throw new CloudStoreException(
+                        CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                        $"HTTP {statusCode} fetching stream range [{offset}..{windowEnd}] from '{url}'.");
+                }
+                if (statusCode is 401 or 403)
+                {
+                    conn.Dispose();
+                    throw new CloudStoreException(CloudStatus.STATUS_CLOUD_FILE_ACCESS_DENIED, $"HTTP {statusCode} access denied for '{url}'.");
+                }
+                if (statusCode is 404 or 410 or 412 or 416)
+                {
+                    conn.Dispose();
+                    throw new CloudStoreException(CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC, $"HTTP {statusCode} out-of-sync range at offset {offset} for '{url}'.");
+                }
+                if ((statusCode != 206 && !(statusCode == 200 && offset == 0)) || chunked || contentLength <= 0)
+                {
+                    conn.Dispose();
+                    return false;
+                }
+
+                if (expectedStrongETag is not null && !actualETag.IsEmpty &&
+                    !(actualETag.Length >= 2 && (actualETag[0] == (byte)'W' || actualETag[0] == (byte)'w') && actualETag[1] == (byte)'/'))
+                {
+                    string actualStr = Encoding.ASCII.GetString(actualETag);
+                    if (!string.Equals(actualStr, expectedStrongETag, StringComparison.Ordinal))
+                    {
+                        conn.Dispose();
+                        throw new CloudStoreException(
+                            CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC,
+                            $"Remote ETag changed during hydration ({expectedStrongETag} -> {actualStr}) for '{url}'.");
+                    }
+                }
+
+                int bodyStart = headerEnd + 4;
+                int alreadyInBuf = filled - bodyStart;
+                int want = (int)Math.Min(destination.Length, contentLength);
+                int copied = 0;
+                int bufferedPos = bodyStart;
+                int bufferedLen = alreadyInBuf;
+
+                if (bufferedLen > 0)
+                {
+                    int take = Math.Min(bufferedLen, want);
+                    hdr.AsSpan(bufferedPos, take).CopyTo(destination);
+                    bufferedPos += take;
+                    bufferedLen -= take;
+                    copied += take;
+                }
+
+                while (copied < want)
+                {
+                    int n = conn.Receive(destination[copied..want]);
+                    if (n == 0)
+                    {
+                        keepAlive = false;
+                        break;
+                    }
+                    copied += n;
+                }
+
+                long leftInStream = contentLength - copied;
+                bytesRead = copied;
+
+                if (leftInStream > 0 && Volatile.Read(ref _disposed) == 0)
+                {
+                    var stream = new StreamingConn(
+                        conn,
+                        offset + copied,
+                        leftInStream,
+                        bufferedPos,
+                        bufferedLen,
+                        expectedStrongETag,
+                        keepAlive,
+                        Environment.TickCount64);
+                    conn = null;
+
+                    StreamingConn? evicted = null;
+                    List<StreamingConn>? stale = null;
+                    long now = stream.LastAccessTick;
+                    lock (tracker.Sync)
+                    {
+                        for (int i = tracker.Streams.Count - 1; i >= 0; i--)
+                        {
+                            if (now - tracker.Streams[i].LastAccessTick > 500)
+                            {
+                                stale ??= new List<StreamingConn>(2);
+                                stale.Add(tracker.Streams[i]);
+                                tracker.Streams.RemoveAt(i);
+                            }
+                        }
+                        if (tracker.Streams.Count >= SeqTracker.MaxCursors)
+                        {
+                            evicted = tracker.Streams[0];
+                            tracker.Streams.RemoveAt(0);
+                        }
+                        tracker.Streams.Add(stream);
+                    }
+                    evicted?.Dispose();
+                    if (stale is not null)
+                    {
+                        for (int i = 0; i < stale.Count; i++) stale[i].Dispose();
+                    }
+                }
+                else if (keepAlive && leftInStream == 0 && Volatile.Read(ref _disposed) == 0)
+                {
+                    pool.Add(conn);
+                    conn = null;
+                }
+                else
+                {
+                    conn.Dispose();
+                    conn = null;
+                }
+
+                return true;
+            }
+            catch (CloudStoreException)
+            {
+                conn?.Dispose();
+                throw;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                conn?.Dispose();
+                throw;
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                conn?.Dispose();
+                if (reused)
+                {
+                    continue;
+                }
+                if (attempt < maxRetries)
+                {
+                    Thread.Sleep(delayMs);
+                    delayMs = Math.Min(2000, delayMs * 2);
+                    continue;
+                }
+                throw new CloudStoreException(
+                    CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                    $"Raw HTTP streaming range transfer failed for '{url}': {ex.Message}",
+                    ex);
+            }
+        }
+    }
+
+    private sealed class StreamingConn(
+        PooledConn conn,
+        long nextOffset,
+        long remaining,
+        int bufferedPos,
+        int bufferedLen,
+        string? expectedStrongETag,
+        bool keepAlive,
+        long lastAccessTick) : IDisposable
+    {
+        public readonly PooledConn Conn = conn;
+        public long NextOffset = nextOffset;
+        public long Remaining = remaining;
+        public int BufferedPos = bufferedPos;
+        public int BufferedLen = bufferedLen;
+        public readonly string? ExpectedStrongETag = expectedStrongETag;
+        public readonly bool KeepAlive = keepAlive;
+        public long LastAccessTick = lastAccessTick;
+
+        public void Dispose() => Conn.Dispose();
+    }
+
     private sealed class SeqTracker
     {
         public const int MaxCursors = 8;
         public readonly Lock Sync = new();
         public readonly List<StreamCursor> Cursors = new(MaxCursors);
+        public readonly List<StreamingConn> Streams = new(MaxCursors);
         public long FileSize;
     }
 
