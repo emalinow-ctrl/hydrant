@@ -92,6 +92,27 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)
     {
+        PathSecurity.ValidateSyncRootPath(_syncRootPath);
+        if (Directory.Exists(_syncRootPath))
+        {
+            FileAttributes attrs = File.GetAttributes(_syncRootPath);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                // Allow re-registering an existing Cloud Files sync root, but block NTFS symlinks/junctions
+                nint find = Kernel32Native.FindFirstFileW(_syncRootPath, out WIN32_FIND_DATAW fd);
+                if (find != Kernel32Native.InvalidHandleValue)
+                {
+                    Kernel32Native.FindClose(find);
+                    bool isCloudTag = (fd.dwReserved0 & ~Kernel32Native.IO_REPARSE_TAG_CLOUD_MASK) == (Kernel32Native.IO_REPARSE_TAG_CLOUD & ~Kernel32Native.IO_REPARSE_TAG_CLOUD_MASK);
+                    if (!isCloudTag)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to register sync root on non-cloud reparse point '{_syncRootPath}' (tag=0x{fd.dwReserved0:X8}).");
+                    }
+                }
+            }
+        }
+
         Directory.CreateDirectory(_syncRootPath);
 
         string idText = $"hydrant:{_syncRootPath}";

@@ -21,6 +21,7 @@ public sealed class RawHttpRangeClient : IDisposable
     private readonly ConcurrentDictionary<EndpointKey, ConcurrentBag<PooledConn>> _pools = new();
     private readonly ConcurrentDictionary<string, byte[]> _requestPrefixCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Uri> _resolvedRedirects = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _verifiedDirectUrls = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
     private long _lastRttTicks;
     private int _warmUpStarted;
@@ -181,9 +182,12 @@ public sealed class RawHttpRangeClient : IDisposable
             return streamedBytes;
         }
 
-        // Pre-launch parallel read-ahead IN PARALLEL with this first large read so WAN links
-        // (e.g. 40 ms Google Drive / S3 RTT) fetch the next 4–32 MiB in the exact same RTT!
-        PreLaunchReadAhead(tracker, effectiveUrl, endpoint, prefix, offset, destination.Length, expectedStrongETag);
+        // Pre-launch parallel read-ahead IN PARALLEL with small/medium reads (< 256 KB) once
+        // effectiveUrl is verified non-redirecting (avoids launching background fetches against 302 URLs).
+        if (destination.Length < 256 * 1024 && _verifiedDirectUrls.ContainsKey(effectiveUrl.AbsoluteUri))
+        {
+            PreLaunchReadAhead(tracker, effectiveUrl, endpoint, prefix, offset, destination.Length, expectedStrongETag);
+        }
 
         ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
 
@@ -215,6 +219,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 {
                     conn.Dispose();
                     conn = null;
+                    NetworkSecurity.ValidateRedirectTarget(originalUrl, redirectTarget);
                     redirectsFollowed++;
                     effectiveUrl = redirectTarget;
                     _resolvedRedirects[originalUrl.AbsoluteUri] = effectiveUrl;
@@ -255,6 +260,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     conn.Dispose();
                 }
                 conn = null;
+                _verifiedDirectUrls.TryAdd(effectiveUrl.AbsoluteUri, 1);
                 RecordSequentialProgress(tracker, effectiveUrl, endpoint, prefix, offset, destination.Length, got, expectedStrongETag);
                 return got;
             }
@@ -1878,7 +1884,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
     private sealed class PooledConn(Socket socket, SslStream? ssl) : IDisposable
     {
-        public readonly byte[] ReqBuf = new byte[4096];
+        public readonly byte[] ReqBuf = new byte[8192];
         public readonly byte[] HdrBuf = new byte[8192];
 
         public void SendAll(ReadOnlySpan<byte> data)

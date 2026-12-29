@@ -39,6 +39,9 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
     private const ushort ExtraIdZip64 = 0x0001;
 
     private const long MaxInflatableEntryBytes = 256L * 1024 * 1024; // 256 MiB safety cap for in-memory Deflate
+    private const long MaxCentralDirectoryBytes = 64L * 1024 * 1024; // 64 MiB cap on ZIP Central Directory metadata
+    private const int MaxZipEntries = 500_000;
+    private const double MaxDeflateExpansionRatio = 100.0; // Reject >100:1 ZIP bombs above 1 MiB
     private const int MaxCachedDeflateEntries = 8;
 
     private readonly Uri _url;
@@ -162,7 +165,7 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
                 cdOffset = (long)BinaryPrimitives.ReadUInt64LittleEndian(z64Buf.AsSpan(48, 8));
             }
 
-            if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > totalSize || cdSize > 128L * 1024 * 1024)
+            if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > totalSize || cdSize > MaxCentralDirectoryBytes)
             {
                 throw new InvalidDataException($"Invalid Central Directory bounds offset={cdOffset}, size={cdSize}.");
             }
@@ -346,6 +349,15 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
                 $"Truncated Deflate payload for '{entry.RelativePath}' ({compRead}/{compressed.Length} B).");
         }
 
+        if (entry.UncompressedSize > MaxInflatableEntryBytes ||
+            (entry.UncompressedSize > 1024 * 1024 && entry.CompressedSize > 0 &&
+             (double)entry.UncompressedSize / entry.CompressedSize > MaxDeflateExpansionRatio))
+        {
+            throw new CloudStoreException(
+                CloudStatus.STATUS_CLOUD_FILE_VALIDATION_FAILED,
+                $"Rejected potential ZIP bomb '{entry.RelativePath}' (compressed={entry.CompressedSize} B, uncompressed={entry.UncompressedSize} B).");
+        }
+
         byte[] inflated = new byte[(int)entry.UncompressedSize];
         using (var ms = new MemoryStream(compressed, writable: false))
         using (var deflate = new DeflateStream(ms, CompressionMode.Decompress))
@@ -360,6 +372,15 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
                     break;
                 }
                 total += n;
+            }
+
+            // Detect deceptive ZIP bombs whose stream expands past declared UncompressedSize
+            byte[] probe = new byte[1];
+            if (await deflate.ReadAsync(probe, cancellationToken).ConfigureAwait(false) > 0)
+            {
+                throw new CloudStoreException(
+                    CloudStatus.STATUS_CLOUD_FILE_VALIDATION_FAILED,
+                    $"Deflate stream for '{entry.RelativePath}' exceeded declared uncompressed size ({entry.UncompressedSize} B).");
             }
         }
 
@@ -404,7 +425,7 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int pos = 0;
 
-        while (pos + 46 <= cd.Length)
+        while (pos + 46 <= cd.Length && list.Count < MaxZipEntries)
         {
             uint sig = BinaryPrimitives.ReadUInt32LittleEndian(cd.Slice(pos, 4));
             if (sig != SigCentralDirFileHeader)

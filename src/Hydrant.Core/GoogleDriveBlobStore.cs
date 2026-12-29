@@ -378,7 +378,8 @@ public sealed class GoogleDriveBlobStore : IBlobStore, IDisposable
         try
         {
             if (!File.Exists(path)) return null;
-            string json = File.ReadAllText(path);
+            string raw = File.ReadAllText(path);
+            string json = WindowsTokenProtector.UnprotectText(raw);
             return JsonSerializer.Deserialize(json, GoogleDriveJsonContext.Default.CachedGoogleToken);
         }
         catch
@@ -394,7 +395,8 @@ public sealed class GoogleDriveBlobStore : IBlobStore, IDisposable
             string? dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string json = JsonSerializer.Serialize(token, GoogleDriveJsonContext.Default.CachedGoogleToken);
-            File.WriteAllText(path, json);
+            string stored = WindowsTokenProtector.ProtectText(json);
+            File.WriteAllText(path, stored);
         }
         catch
         {
@@ -405,14 +407,7 @@ public sealed class GoogleDriveBlobStore : IBlobStore, IDisposable
     private static string EscapeDriveQuery(string s) => s.Replace("\\", "\\\\").Replace("'", "\\'");
 
     private static string SanitizeFileName(string name)
-    {
-        string clean = name.Trim().Replace('/', '_').Replace('\\', '_');
-        foreach (char c in Path.GetInvalidFileNameChars())
-        {
-            if (clean.IndexOf(c) >= 0) clean = clean.Replace(c, '_');
-        }
-        return string.IsNullOrWhiteSpace(clean) ? "unnamed" : clean;
-    }
+        => PathSecurity.SanitizeFileNameSegment(name);
 
     private static string MakeUniquePath(string relPath, string fileId, HashSet<string> used)
     {

@@ -166,6 +166,12 @@ internal sealed unsafe class ShellMountBinding : IDisposable
 
     private static void WriteDesktopIni(string syncRoot, string? iconResource, string? label)
     {
+        if ((iconResource is not null && (iconResource.Contains('\r') || iconResource.Contains('\n') || iconResource.Contains('['))) ||
+            (label is not null && (label.Contains('\r') || label.Contains('\n') || label.Contains('['))))
+        {
+            throw new ArgumentException("Invalid control or INI section characters in --icon or --label.");
+        }
+
         string iniPath = Path.Combine(syncRoot, "desktop.ini");
         if (File.Exists(iniPath))
         {

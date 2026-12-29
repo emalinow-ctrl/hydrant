@@ -684,15 +684,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
     }
 
     internal static string NormalizeRelativePath(string path)
-    {
-        string p = path.Replace('\\', '/').Trim().TrimStart('/');
-        string[] segments = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 0 || segments.Any(s => s is "." or ".."))
-        {
-            throw new InvalidDataException($"Unsafe or empty relative path '{path}'.");
-        }
-        return string.Join('/', segments);
-    }
+        => PathSecurity.ValidateAndNormalizeRelativePath(path);
 
     private static string InferFileName(Uri url)
     {
