@@ -433,7 +433,7 @@ internal static class Program
                 long maxBytes = maxGb > 0
                     ? Math.Max(TieredCacheBlobStore.BlockSize, (long)(maxGb * 1024.0 * 1024.0 * 1024.0))
                     : Math.Max(1, GetIntOption(args, "--cache-max-mb", 1024)) * 1024L * 1024L;
-                cache = new TieredCacheBlobStore(activeBackend, cacheDir, maxBytes);
+                cache = new TieredCacheBlobStore(activeBackend, cacheDir, maxBytes, asyncWriteBehind: true);
                 activeBackend = cache;
                 Console.WriteLine($"Enabled persistent NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
             }

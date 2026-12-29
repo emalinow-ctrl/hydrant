@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hydrant.Core;
@@ -13,7 +14,7 @@ namespace Hydrant.Core;
 /// with zero steady-state heap allocations; total size is bounded with least-recently-used eviction.
 /// Survives process restarts.
 /// </summary>
-public sealed class TieredCacheBlobStore : IBlobStore
+public sealed class TieredCacheBlobStore : IBlobStore, IDisposable
 {
     public const int BlockSize = 65_536;
     private const int TrailerBytes = 32;
@@ -26,6 +27,9 @@ public sealed class TieredCacheBlobStore : IBlobStore
     private readonly ConcurrentDictionary<string, long> _knownBlocks = new(StringComparer.OrdinalIgnoreCase); // path -> lastAccessTick
     private readonly ConcurrentDictionary<string, Task<byte[]>> _inflight = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _evictLock = new();
+    private readonly Channel<PendingCacheWrite>? _writeQueue;
+    private readonly Task[]? _writeWorkers;
+    private int _disposed;
     private long _currentBytes;
     private long _hits;
     private long _misses;
@@ -38,7 +42,7 @@ public sealed class TieredCacheBlobStore : IBlobStore
     public long Evictions => Interlocked.Read(ref _evictions);
     public long CachedBytes => Interlocked.Read(ref _currentBytes);
 
-    public TieredCacheBlobStore(IBlobStore inner, string cacheDirectory, long maxBytes)
+    public TieredCacheBlobStore(IBlobStore inner, string cacheDirectory, long maxBytes, bool asyncWriteBehind = false)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxBytes, BlockSize);
         _inner = inner;
@@ -53,7 +57,89 @@ public sealed class TieredCacheBlobStore : IBlobStore
             _knownBlocks[f] = fi.LastWriteTimeUtc.Ticks;
         }
         _currentBytes = total;
+
+        if (asyncWriteBehind)
+        {
+            _writeQueue = Channel.CreateBounded<PendingCacheWrite>(new BoundedChannelOptions(256)
+            {
+                SingleReader = false,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
+            _writeWorkers = new Task[4];
+            for (int i = 0; i < _writeWorkers.Length; i++)
+            {
+                _writeWorkers[i] = Task.Run(WriteBehindLoopAsync);
+            }
+        }
     }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        if (_writeQueue is not null)
+        {
+            _writeQueue.Writer.TryComplete();
+            if (_writeWorkers is not null)
+            {
+                try { Task.WaitAll(_writeWorkers, TimeSpan.FromSeconds(5)); } catch { }
+            }
+        }
+    }
+
+    private async Task WriteBehindLoopAsync()
+    {
+        ChannelReader<PendingCacheWrite> reader = _writeQueue!.Reader;
+        while (await reader.WaitToReadAsync().ConfigureAwait(false))
+        {
+            while (reader.TryRead(out PendingCacheWrite item))
+            {
+                try
+                {
+                    if (item.SinglePath is not null)
+                    {
+                        StoreBlock(item.SinglePath, item.Buffer.AsSpan(0, item.ValidBytes));
+                    }
+                    else
+                    {
+                        for (int i = 0; i < item.RunBlocks; i++)
+                        {
+                            int sliceOff = i * BlockSize;
+                            if (sliceOff >= item.ValidBytes)
+                            {
+                                break;
+                            }
+                            int sliceLen = Math.Min(BlockSize, item.ValidBytes - sliceOff);
+                            StoreBlock(BlockPath(item.BlobDir!, item.StartBlock + i), item.Buffer.AsSpan(sliceOff, sliceLen));
+                        }
+                    }
+                }
+                catch
+                {
+                    // Cache persistence is best-effort; reads already succeeded.
+                }
+                finally
+                {
+                    if (item.ReturnToArrayPool)
+                    {
+                        ArrayPool<byte>.Shared.Return(item.Buffer);
+                    }
+                }
+            }
+        }
+    }
+
+    private readonly record struct PendingCacheWrite(
+        string? BlobDir,
+        string? SinglePath,
+        long StartBlock,
+        int RunBlocks,
+        byte[] Buffer,
+        int ValidBytes,
+        bool ReturnToArrayPool);
 
     private string GetOrCreateBlobDir(string blobId)
     {
@@ -180,7 +266,8 @@ public sealed class TieredCacheBlobStore : IBlobStore
                 int runBlocks = (int)(runEnd - runStart + 1);
                 int fetchLen = runBlocks * BlockSize;
                 long fetchOffset = runStart * BlockSize;
-                byte[] rented = PinnedBufferPool.Rent(fetchLen);
+                byte[] rented = ArrayPool<byte>.Shared.Rent(fetchLen);
+                bool handedOff = false;
                 try
                 {
                     Interlocked.Add(ref _misses, runBlocks);
@@ -209,16 +296,24 @@ public sealed class TieredCacheBlobStore : IBlobStore
                         written += copyLen;
                     }
 
-                    // Persist each fetched block with 1-syscall write + SHA-256 trailer
-                    for (int i = 0; i < runBlocks; i++)
+                    // Persist each fetched block: async write-behind keeps cold reads at full network speed
+                    if (_writeQueue is not null && Volatile.Read(ref _disposed) == 0 &&
+                        _writeQueue.Writer.TryWrite(new PendingCacheWrite(blobDir, null, runStart, runBlocks, rented, fetched, ReturnToArrayPool: true)))
                     {
-                        int sliceOff = i * BlockSize;
-                        if (sliceOff >= fetched)
+                        handedOff = true;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < runBlocks; i++)
                         {
-                            break;
+                            int sliceOff = i * BlockSize;
+                            if (sliceOff >= fetched)
+                            {
+                                break;
+                            }
+                            int sliceLen = Math.Min(BlockSize, fetched - sliceOff);
+                            StoreBlock(BlockPath(blobDir, runStart + i), rented.AsSpan(sliceOff, sliceLen));
                         }
-                        int sliceLen = Math.Min(BlockSize, fetched - sliceOff);
-                        StoreBlock(BlockPath(blobDir, runStart + i), rented.AsSpan(sliceOff, sliceLen));
                     }
 
                     if (fetched < fetchLen)
@@ -228,7 +323,10 @@ public sealed class TieredCacheBlobStore : IBlobStore
                 }
                 finally
                 {
-                    PinnedBufferPool.Return(rented);
+                    if (!handedOff)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
                 }
 
                 b = runEnd + 1;
@@ -372,7 +470,11 @@ public sealed class TieredCacheBlobStore : IBlobStore
         byte[] data = await _inner.ReadRangeAsync(blobId, block * BlockSize, BlockSize, CancellationToken.None).ConfigureAwait(false);
         if (data.Length > 0)
         {
-            StoreBlock(path, data);
+            if (_writeQueue is null || Volatile.Read(ref _disposed) != 0 ||
+                !_writeQueue.Writer.TryWrite(new PendingCacheWrite(null, path, block, 1, data, data.Length, ReturnToArrayPool: false)))
+            {
+                StoreBlock(path, data);
+            }
         }
         return data;
     }
