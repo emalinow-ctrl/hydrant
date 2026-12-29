@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/hydrant.svg" width="96" alt=""></p>
+
 # Hydrant
 
 **Open a 40 GB file on Windows and only download the part you actually read.**

@@ -120,6 +120,26 @@ class Canvas:
         return self.im.resize((OUT_W, OUT_H), Image.LANCZOS)
 
 
+_LOGO = {}
+
+
+def logo(c, x, y, size, a):
+    """Paste the Hydrant logo (docs/brand) at x, y with the given size and opacity."""
+    if a <= 0.004:
+        return
+    px = int(size * SS)
+    if px not in _LOGO:
+        name = "hydrant-512.png" if size > 40 else "hydrant-48.png"
+        src = Image.open(os.path.join(HERE, "..", "docs", "brand", name)).convert("RGBA")
+        _LOGO[px] = src.resize((px, px), Image.LANCZOS)
+    im = _LOGO[px]
+    if a < 1:
+        alpha = im.getchannel("A").point(lambda v: int(v * a))
+        im = im.copy()
+        im.putalpha(alpha)
+    c.im.paste(im, (int(x * SS), int(y * SS)), im)
+
+
 def fmt_bytes(n):
     if n < 512:
         return "0 B"
@@ -297,8 +317,8 @@ def scene_end(c, t):
     if a <= 0:
         return
     dy = 14 * (1 - a)
-    c.rect(M, 244 + dy, M + 22, 266 + dy, fill=fade(PURPLE, a), r=4)
-    c.text(M + 40, 210 + dy, "Hydrant", SANS_SB, 72, TEXT, a)
+    logo(c, M - 6, 214 + dy, 84, a)
+    c.text(M + 92, 210 + dy, "Hydrant", SANS_SB, 72, TEXT, a)
     b = span(t, END_IN + 0.12, 0.5)
     dyb = 14 * (1 - b)
     c.text(M, 318 + dyb, "Remote files as a normal Windows folder.", SANS, 30, TEXT, b)
@@ -320,11 +340,11 @@ def app_bar(c, t):
     a = span(t, 0.0, 0.4)
     c.rect(0, 0, OUT_W, 44, fill=fade(BAR, a), r=0)
     c.rect(0, 43, OUT_W, 44, fill=fade(LINE, a), r=0)
-    c.rect(M, 17, M + 10, 27, fill=fade(PURPLE, a), r=2)
-    c.text(M + 22, 22, "Hydrant", SANS_SB, 16, TEXT, a, anchor="lm")
+    logo(c, M - 4, 9, 26, a)
+    c.text(M + 30, 22, "Hydrant", SANS_SB, 16, TEXT, a, anchor="lm")
     if t < END_IN:
         view = "C:\\Hydrant\\media" if t < PART1_OUT + 0.1 else "torture"
-        c.text(M + 22 + c.width("Hydrant", SANS_SB, 16) + 18, 22, view, MONO, 14, MUTED, a, anchor="lm")
+        c.text(M + 30 + c.width("Hydrant", SANS_SB, 16) + 18, 22, view, MONO, 14, MUTED, a, anchor="lm")
     c.text(OUT_W - M, 22, "net11.0  ·  NativeAOT  ·  win-x64", MONO, 14, MUTED, a, anchor="rm")
 
 
