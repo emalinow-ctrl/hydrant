@@ -15,7 +15,7 @@ internal enum HydrateMode
 }
 
 [SupportedOSPlatform("windows10.0.16299")]
-internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
+internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
 {
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
@@ -47,6 +47,12 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private GCHandle _selfHandle;
     private long _connectionKey;
     private bool _connected;
+
+    private readonly ChangeFeed _changes = new();
+
+    public string RootPath => _syncRootPath;
+
+    public IChangeFeed Changes => _changes;
 
     public long LazyDirectoriesPopulated => Interlocked.Read(ref _lazyDirectoriesPopulated);
     public long LazyPlaceholdersTransferred => Interlocked.Read(ref _lazyPlaceholdersTransferred);
@@ -631,11 +637,27 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         Win32CfExecutor.AckDehydrate(in info, CloudStatus.STATUS_SUCCESS);
     }
 
-    public void OnFileCloseCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_CLOSE_COMPLETION parameters)
+    public unsafe void OnFileCloseCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_CLOSE_COMPLETION parameters)
     {
-        if ((parameters.Flags & CF_CALLBACK_CLOSE_COMPLETION_FLAGS.CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) == 0)
+        bool deleted = (parameters.Flags & CF_CALLBACK_CLOSE_COMPLETION_FLAGS.CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) != 0;
+        if (!deleted)
         {
             _onFileClosed?.Invoke();
+        }
+
+        // Resolve the path only when something listens, so the callback stays as cheap as before.
+        if (_changes.HasSubscribers)
+        {
+            string? volDos = info.VolumeDosName != null ? Marshal.PtrToStringUni((nint)info.VolumeDosName) : null;
+            string? normPath = info.NormalizedPath != null ? Marshal.PtrToStringUni((nint)info.NormalizedPath) : null;
+            if (LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, normPath, out string rel))
+            {
+                _changes.Publish(new HostChange(
+                    deleted ? HostChangeKind.Deleted : HostChangeKind.Closed,
+                    IVfsHost.NormalizeRelativePath(rel),
+                    null,
+                    DateTime.UtcNow.Ticks));
+            }
         }
     }
 
