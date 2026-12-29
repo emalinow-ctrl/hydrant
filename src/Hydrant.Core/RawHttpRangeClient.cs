@@ -738,7 +738,7 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
-        bool isWan = rttMs >= 8.0;
+        bool isWan = rttMs >= 15.0;
         bool likelyWan = isWan || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
         // On WAN offset 0, even a 64 KB MP4 ftyp header read pre-launches the first GOP in the same RTT;
         // otherwise require >= 256 KB so tiny random 64 KB reads don't over-fetch.
@@ -874,7 +874,7 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
-        bool isWan = rttMs >= 8.0;
+        bool isWan = rttMs >= 15.0;
         if (!isWan && requestedLength < 256 * 1024)
         {
             return;

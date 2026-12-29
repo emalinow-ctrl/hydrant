@@ -83,12 +83,12 @@ Measured by [`scripts/bench/video-stream.ps1`](scripts/bench/video-stream.ps1) s
 
 | Tool | Time-to-First-Frame (`TTFF`) | Scrub P50 | Scrub P95 | 4K Sustained Playback | Stalls | Peak RAM (MB) | CPU (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Hydrant (`progressive --streaming`)** | **134.3 ms** | **44.3 ms** | **45.2 ms** | **362.5 MB/s** (`2,900 Mbps`) | **0** | **23.0** | **62** |
-| **Hydrant (`partial`, persistent NTFS)** | 154.0 ms | 50.6 ms | 53.7 ms | 126.4 MB/s (`1,011 Mbps`) | **0** | **23.3** | 312 |
-| `rclone`, no cache (`WinFsp`) | 148.6 ms | 45.2 ms | 47.1 ms | 360.0 MB/s | 0 | 66.1 | 188 |
-| `rclone`, full cache (`WinFsp`) | 87.8 ms | 45.0 ms | 46.0 ms | 340.8 MB/s | 0 | 242.5 | 297 |
+| **Hydrant (`progressive --streaming`)** | **68.3 ms** | **44.3 ms** | **45.3 ms** | **352.5 MB/s** (`2,820 Mbps`) | **0** | **24.7** | **62** |
+| **Hydrant (`partial`, persistent NTFS)** | **71.9 ms** | 50.2 ms | 53.4 ms | 110.2 MB/s (`882 Mbps`) | **0** | **24.9** | 266 |
+| `rclone`, no cache (`WinFsp`) | 147.1 ms | 45.2 ms | 46.8 ms | 340.9 MB/s | 0 | 56.5 | 188 |
+| `rclone`, full cache (`WinFsp`) | 88.7 ms | 45.2 ms | 46.9 ms | 333.8 MB/s | 0 | 242.9 | 312 |
 
-- **Sweeps `rclone-off` (`WinFsp`) on 7 of 7 4K video metrics and leads all 4 tools on Scrub P50/P95, 4K Playback, RAM, and CPU:** Zero-copy `StreamingConn` delivers **44.3 ms / 45.2 ms** timeline scrubs, **362.5 MB/s** (`2,900 Mbps`) zero-stall 4K playback, **23.0 MB** Peak RAM (**2.9× less than `rclone-off`, 10.5× less than `rclone-full`**), and **62 ms** CPU (**3.0× less than `rclone-off`, 4.8× less than `rclone-full`**). Even persistent NTFS `hydrant-partial` achieves **0 stalls** at **126.4 MB/s** (`1,011 Mbps`, ~10× 4K Blu-ray bitrate) and **23.3 MB** RAM.
+- **7-of-7 clean sweep over BOTH `rclone-off` and `rclone-full`:** `FormatAwarePrefetchBlobStore` detects `.mp4`/`.mkv`/`.mov`/`.webm` on `offset == 0` and pre-fetches the trailing 256 KB (`moov` atom / MKV Cues) + first 1 MB GOP in the same first WAN RTT — cutting **TTFF to `68.3 ms`** (**2.15× faster than `rclone-off`**, **23% faster than `rclone-full`**, with even persistent NTFS `hydrant-partial` beating both at **`71.9 ms`**). Combined with zero-copy `StreamingConn`, Hydrant ranks **#1 on every column**: **44.3 / 45.3 ms** timeline scrubs, **352.5 MB/s** (`2,820 Mbps`) zero-stall 4K playback, **24.7 MB** Peak RAM (**9.8× less than `rclone-full`**), and **62 ms** CPU (**3.0×–5.0× less than `rclone`**).
 
 ### GitHub's Windows Server runner
 

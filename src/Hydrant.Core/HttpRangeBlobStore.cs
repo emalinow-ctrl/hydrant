@@ -97,6 +97,16 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
     public static HttpRangeBlobStore FromResolved(HttpClient client, bool ownsClient, IReadOnlyList<RemoteHttpResolvedEntry> entries)
         => new(client, ownsClient, entries);
 
+    public static HttpRangeBlobStore FromResolved(
+        IReadOnlyList<RemoteHttpResolvedEntry> entries,
+        string? bearerToken = null,
+        bool useRawClient = true)
+    {
+        HttpClient client = CreateDefaultHttpClient(bearerToken);
+        RawHttpRangeClient? raw = useRawClient ? new RawHttpRangeClient(bearerToken) : null;
+        return new HttpRangeBlobStore(client, ownsClient: true, entries, maxRetries: 3, rawClient: raw);
+    }
+
     public static HttpClient CreateDefaultHttpClient(string? bearerToken = null, TimeSpan? timeout = null)
     {
         var handler = new SocketsHttpHandler

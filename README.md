@@ -86,6 +86,7 @@ With a warm local NVMe block cache (`--streaming --cache-dir`), a fresh mount se
 | Local test store | `mount` | Nothing |
 | Any URL with HTTP range support | `mount-http` | File sizes |
 | HuggingFace model or dataset | `mount-hf` | The file list |
+| Google Drive folder or root | `mount-gdrive` | File list via Drive API v3 (OAuth2 device flow or token) |
 | Remote `.zip` / ZIP64 | `mount-zip` | The archive's index, about 65 KB |
 | `.tar`, local or remote | `mount-tar` | Headers |
 | S3, Cloudflare R2, MinIO | `mount-s3` | The object list |

@@ -73,7 +73,7 @@ internal static class Program
 
         return cmd switch
         {
-            "mount" or "mount-http" or "mount-hf" or "mount-zip" or "mount-tar" or "mount-s3" => RunSingleMountCommand(cmd, args[1..]),
+            "mount" or "mount-http" or "mount-hf" or "mount-zip" or "mount-tar" or "mount-s3" or "mount-gdrive" => RunSingleMountCommand(cmd, args[1..]),
             "mount-pq" => PqCommands.MountPq(args[1..]),
             "daemon" => RunDaemon(args[1..]),
             "service" => ServiceHost.Run(args[1..]),
@@ -107,6 +107,7 @@ internal static class Program
         Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--trace-timing] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
+        Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-tar <file.tar|https-url> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [mount options...]");
@@ -324,6 +325,33 @@ internal static class Program
                 break;
             }
 
+            case "mount-gdrive":
+            {
+                if (args.Length < 2) throw new ArgumentException("Usage: mount-gdrive <folderId|root> <syncRootPath>");
+                string folderId = args[0];
+                syncRoot = args[1];
+                sourceLabel = $"gdrive:{folderId}";
+                string? tokenArg = FindOptionValue(args, "--token");
+                string? oauthClient = FindOptionValue(args, "--oauth-client");
+                string? oauthSecret = FindOptionValue(args, "--oauth-secret");
+                string? tokenFile = FindOptionValue(args, "--token-file");
+                string? endpointRaw = FindOptionValue(args, "--endpoint");
+                Uri? apiBase = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
+                bool useRaw = !string.Equals(GetStringOption(args, "--http-client", "raw"), "sockets", StringComparison.OrdinalIgnoreCase);
+
+                string accessToken = GoogleDriveBlobStore.ResolveAccessTokenAsync(
+                    tokenArg, oauthClient, oauthSecret, tokenFile, Console.Out).GetAwaiter().GetResult();
+                var store = GoogleDriveBlobStore.OpenAsync(folderId, accessToken, apiBase, useRawClient: useRaw).GetAwaiter().GetResult();
+                ownedBackend = store;
+                rawBackend = store;
+                manifest = store.Manifest;
+                Console.WriteLine(
+                    $"Resolved Google Drive '{folderId}': {manifest.Files.Count} file(s), " +
+                    $"{manifest.Files.Sum(f => f.Size):N0} logical bytes (0 payload bytes downloaded" +
+                    (store.SkippedVirtualDocs > 0 ? $", skipped {store.SkippedVirtualDocs} Google Docs virtual items" : "") + ").");
+                break;
+            }
+
             case "mount-zip":
             {
                 if (args.Length < 2) throw new ArgumentException("Usage: mount-zip <zipUrl> <syncRootPath>");
@@ -444,6 +472,12 @@ internal static class Program
                 prefetcher = new AdaptivePrefetchBlobStore(activeBackend, prefetchWindow);
                 activeBackend = prefetcher;
                 Console.WriteLine($"Enabled adaptive stride prefetcher (window={prefetchWindow} x 64 KB blocks).");
+            }
+
+            // Format-aware speculative prefetcher (MP4/MKV moov tail + first GOP, Parquet footer, Safetensors index)
+            if (cmd is "mount-http" or "mount-hf" or "mount-s3" or "mount-gdrive")
+            {
+                activeBackend = new FormatAwarePrefetchBlobStore(activeBackend, manifest);
             }
 
             double maxLocalGb = GetDoubleOption(args, "--max-local-gb", 0);
