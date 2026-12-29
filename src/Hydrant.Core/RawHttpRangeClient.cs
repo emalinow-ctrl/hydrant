@@ -29,6 +29,14 @@ public sealed class RawHttpRangeClient : IDisposable
     {
         _bearerToken = string.IsNullOrWhiteSpace(bearerToken) ? null : bearerToken.Trim();
         _timeoutMs = Math.Clamp(timeoutMs, 1000, 300_000);
+
+        // ParallelReadAhead dispatches synchronous blocking Socket.Receive work items onto the
+        // ThreadPool; raise min worker threads so concurrent mounts never hit hill-climbing stalls.
+        ThreadPool.GetMinThreads(out int curWorker, out int curIo);
+        if (curWorker < 64 || curIo < 64)
+        {
+            ThreadPool.SetMinThreads(Math.Max(curWorker, 64), Math.Max(curIo, 64));
+        }
     }
 
     /// <summary>
@@ -190,7 +198,7 @@ public sealed class RawHttpRangeClient : IDisposable
         }
     }
 
-    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 2 * 1024 * 1024)
+    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 4 * 1024 * 1024)
     {
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp)
         {
@@ -685,7 +693,7 @@ public sealed class RawHttpRangeClient : IDisposable
             if (offset == 0)
             {
                 // Cold start at byte 0: fetch 8 x 4 MiB = 32 MiB in 1 RTT on WAN (or first request),
-                // or 2-4 x 2 MiB on known-fast localhost.
+                // or 2-4 x 2 MiB on known-fast localhost to keep Peak RAM lean.
                 bool likelyWan = isWan || rttMs == 0;
                 slotSize = likelyWan ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
                 numSlots = likelyWan ? 8 : (Volatile.Read(ref _activePrefetchers) >= 4 ? 2 : 4);

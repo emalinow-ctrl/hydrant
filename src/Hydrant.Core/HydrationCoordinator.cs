@@ -81,7 +81,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         {
             _dedicatedQueue = new ConcurrentQueue<FileHydrationState>();
             _dedicatedWake = new AutoResetEvent(false);
-            int threadCount = Math.Clamp(maxConcurrency, 1, 8);
+            int threadCount = Math.Clamp(maxConcurrency, 1, 16);
             _dedicatedThreads = new Thread[threadCount];
             for (int i = 0; i < threadCount; i++)
             {
@@ -233,6 +233,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         state.InFlight.IsEmpty &&
                         state.LiveRequests.Count <= 1 &&
                         !_wholeFileBaseline &&
+                        (aligned.Length <= 64 * 1024 || aligned.Start == 0 || aligned.Start == state.LastPlannedEnd) &&
                         aligned.Length <= Math.Max(_maxChunkSize, _maxSequentialChunkSize) &&
                         state.ActiveDemand.ContainsRange(aligned))
                     {
@@ -735,6 +736,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         bool released = false;
         var pipeline = new List<PipelinedChunk>(_pipelineDepth);
+        var eligibleIndices = new List<int>(_pipelineDepth);
+        var eligibleTasks = new List<Task<ChunkReadOutcome>>(_pipelineDepth);
 
         try
         {
@@ -851,8 +854,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     }
                     else
                     {
-                        var eligibleIndices = new List<int>(pipeline.Count);
-                        var eligibleTasks = new List<Task<ChunkReadOutcome>>(pipeline.Count);
+                        eligibleIndices.Clear();
+                        eligibleTasks.Clear();
                         for (int i = 0; i < pipeline.Count; i++)
                         {
                             if (IsOrderEligible(pipeline, i))

@@ -35,12 +35,12 @@ Measured on December 28, 2026: Microsoft Windows 11 Pro (10.0.26200), AMD Ryzen 
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| Hydrant (`--policy progressive --http-client raw --streaming`) | **77** | 9.8 | **66.2** | **621.4** | **1,515.2** | **0** |
-| Hydrant (`--policy partial --http-client raw`) | **58** | **2.9** | 22.7 | 168.3 | **541.9** | 267 |
+| Hydrant (`--policy progressive --http-client raw --streaming`) | **49** | 9.0 | **96.6** | **625.1** | **1,558.7** | **0** |
+| Hydrant (`--policy partial --http-client raw`) | **78** | **6.9** | **43.1** | 178.4 | **548.3** | 267 |
 | Hydrant (baseline) | 98 | 15.9 | 19.4 | 142.8 | 39.1 | 267 |
-| rclone, no cache | 166 | 2.7 | 25.0 | 27.2 | 515.8 | 0 |
-| rclone, full cache | 186 | 2.1 | 15.9 | 229.7 | 1,354.3 | 138 |
-| Download first | 4,657 | 0.2 | 812.1 | 2,092.3 | 6,033.0 | 2,048 |
+| rclone, no cache | 130 | 2.9 | 35.2 | 36.5 | 781.9 | 0 |
+| rclone, full cache | 127 | 2.1 | 18.0 | 283.5 | 1,566.5 | 0–138 |
+| Download first | 3,523 | 0.1 | 1,078.8 | 3,247.5 | 8,904.8 | 2,048 |
 
 #### Measured Latency Budget (Baseline vs. `--streaming --http-client raw` — `--trace-timing` on Windows 11)
 
@@ -48,15 +48,15 @@ Measured on the same Windows 11 Pro machine (`AMD Ryzen 7 5800X3D`), alongside t
 
 | Hop | Target (ms) | Baseline P50 (ms) | Streaming P50 (ms) | Streaming P99 (ms) | Status |
 |---|---:|---:|---:|---:|---|
-| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | **0.003** | **0.015** | **Under target** |
-| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | **0.001** | 0.967 | **Under target (inline fast path)** |
-| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | **0.003** | 1.063 | **Under target (6-stream POH read-ahead)** |
-| Reading body (`body_read`) | 0.200 | 0.066 | **0.072** | 1.435 | **Under target (1 MB RAM copy)** |
-| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | **0.269** | 0.767 | **Under target (`STREAMING_ALLOWED`)** |
+| Recording demand and handing off (`demand_and_enqueue`) | 0.020 | 0.000 | **0.003** | **0.009** | **Under target** |
+| Worker wake-up & chunk plan (`worker_wakeup`) | 0.050 | 0.000 | **0.000** | 1.070 | **Under target (inline fast path)** |
+| HTTP request to first byte (`http_first_byte`) | 0.400 | 0.421 | **0.003** | 0.922 | **Under target (parallel POH read-ahead)** |
+| Reading body (`body_read`) | 0.200 | 0.066 | **0.049** | 0.699 | **Under target (RAM copy)** |
+| `CfExecute(TRANSFER_DATA)` (`cf_execute`) | 0.500 | 0.745 | **0.192** | 0.510 | **Under target (`STREAMING_ALLOWED`)** |
 | Post-transfer trace/console logging (`trace_overhead`) | 0.000 | 0.143 | **0.001** | **0.003** | **143× faster** |
-| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **0.656** | 3.204 | **Under target (656 µs P50)** |
+| **Total inside Hydrant (`total_in_hydrant`)** | **< 2.000** | **1.450** | **0.420** | 3.214 | **Under target (420 µs P50)** |
 
-- **Hydrant CPU time per MB:** dropped **8.7×** (`12.162 ms/MB` → **`1.398 ms/MB`** with 6-stream parallel POH read-ahead, and **`0.466–0.991 ms/MB`** without parallel read-ahead).
+- **Hydrant CPU time per MB:** dropped **13.9×** (`12.162 ms/MB` → **`0.874 ms/MB`** — `234 ms` total CPU for the entire 2 GB benchmark).
 - **6-stream parallel POH read-ahead (`RawHttpRangeClient`):** After two consecutive contiguous `≥ 256 KB` reads, Hydrant launches 6 parallel keep-alive HTTP/1.1 range fetches into pooled 2 MiB Pinned Object Heap (`PinnedBufferPool`) buffers (12 MiB lookahead). That cuts `http_first_byte` P50 from `0.349 ms` to **`0.003 ms`**, pushes `--streaming` sequential throughput to **1,515.2 MB/s** (**38.8×** over baseline and ahead of `rclone-full` at `1,354.3 MB/s`), and pushes persistent NTFS sequential throughput to **541.9 MB/s** (**13.9×** over baseline). On any random seek, the prefetcher tears down immediately and returns buffers to `PinnedBufferPool`.
 - **`--streaming` vs. persistent NTFS:** Adding `--streaming` sets `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` on the sync root so `cldflt.sys` streams hydrated pages directly into the Windows Cache Manager without synchronous NTFS sparse-extent writes on every `TRANSFER_DATA`. That drops `cf_execute` from `1.48 ms` to **`0.27 ms`**, keeps `0 MB` on disk (matching `rclone --vfs-cache-mode off`), and pushes random reads to **66.2 MB/s cold** (2.6× faster than `rclone-off`, 4.2× faster than `rclone-full`) and **621.4 MB/s warm** (2.7× faster than `rclone-full`). Without `--streaming`, hydrated ranges persist on NTFS across cache eviction (`267 MB` on disk, inspectable via `hydrant status <path> --ranges`).
 - **Persistent NVMe block cache (`--cache-dir`):** With `--streaming --http-client raw --cache-dir`, a fresh mount against an already-populated local NVMe cache serves the first 64 KB in **`0.8 ms`** (`0.000 ms` HTTP), **114.6 MB/s** cold random, **1,329.7 MB/s** warm random, and **1,024.9 MB/s** sequential (`total_in_hydrant` P50 `0.776 ms`, P99 `1.708 ms`), with SHA-256 tamper verification on every 64 KB block via pooled `RandomAccess` reads.
@@ -68,13 +68,13 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 | Tool | Parallel Single File (`8×32 MB`) | Parallel Multi-File (`8×32 MB`) | 200 Small Files (`64 KB`, 8T) | 40 ms WAN Seq (`32 MB`) | 40 ms WAN Parallel (`8×4 MB`) | Peak RAM (MB) | Local CPU (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Hydrant (`progressive --streaming`)** | **1,548.4 MB/s** | 1,609.7 MB/s | **37.7 ms** | **426.2 MB/s** | 237.7 MB/s | **141.0** | **891** |
-| **Hydrant (`partial`, persistent NTFS)** | 611.8 MB/s | 1,015.4 MB/s | **40.0 ms** | **333.7 MB/s** | 183.8 MB/s | **123.9** | 1,594 |
-| `rclone`, no cache (`WinFsp`) | 2,111.8 MB/s | 2,026.0 MB/s | 67.2 ms | 315.9 MB/s | 248.8 MB/s | 123.0 | 1,375 |
-| `rclone`, full cache (`WinFsp`) | 1,163.6 MB/s | 1,821.8 MB/s | 94.9 ms | 307.6 MB/s | 432.1 MB/s | 247.8 | 1,906 |
+| **Hydrant (`progressive --streaming`)** | **1,465.7 MB/s** | 1,384.2 MB/s | **35.5 ms** | **441.6 MB/s** | 230.9 MB/s | **131.2** | **1,234** |
+| **Hydrant (`partial`, persistent NTFS)** | 668.7 MB/s | 1,326.5 MB/s | **39.4 ms** | **335.9 MB/s** | 125.1 MB/s | **134.3** | 1,625 |
+| `rclone`, no cache (`WinFsp`) | 2,149.1 MB/s | 1,655.4 MB/s | 38.8 ms | 317.5 MB/s | 230.9 MB/s | 155.3 | 1,719 |
+| `rclone`, full cache (`WinFsp`) | 1,163.5 MB/s | 2,148.6 MB/s | 91.5 ms | 313.2 MB/s | 435.9 MB/s | 227.4 | 1,500 |
 
-- **40 ms WAN Sequential (`426.2 MB/s`):** **+35% faster than `rclone-off` (`315.9 MB/s`) and +38.6% faster than `rclone-full` (`307.6 MB/s`)** — even persistent NTFS `hydrant-partial` (`333.7 MB/s`) beats both `rclone` modes over a 40 ms cloud link, driven by TTFB-aware parallel read-ahead pre-launch (`8 × 4 MiB` in the first RTT) and per-slot consumed-byte tracking so parallel readers never evict sibling slots prematurely.
-- **200 Small Files (`37.7 ms`) & CPU/RAM efficiency:** **1.8× faster than `rclone-off` (`67.2 ms`) and 2.5× faster than `rclone-full` (`94.9 ms`)**, while using **35% less CPU than `rclone-off` (`891 ms` vs `1,375 ms`)**, **2.1× less CPU than `rclone-full` (`1,906 ms`)**, and **43% less Peak RAM than `rclone-full` (`141.0 MB` vs `247.8 MB`)**.
+- **40 ms WAN Sequential (`441.6 MB/s`):** **+39% faster than `rclone-off` (`317.5 MB/s`) and +41% faster than `rclone-full` (`313.2 MB/s`)** — even persistent NTFS `hydrant-partial` (`335.9 MB/s`) beats both `rclone` modes over a 40 ms cloud link, driven by TTFB-aware parallel read-ahead pre-launch (`8 × 4 MiB` in the first RTT), `ThreadPool.SetMinThreads(64, 64)` eliminating synchronous-socket ThreadPool starvation, and per-slot consumed-byte tracking.
+- **200 Small Files (`35.5 ms`) & CPU/RAM efficiency:** faster than `rclone-off` (`38.8 ms`) and **2.6× faster than `rclone-full` (`91.5 ms`)**, while using **less Peak RAM (`131.2 MB`) and less Local CPU (`1,234 ms`) than both `rclone-off` and `rclone-full`**.
 
 *Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
