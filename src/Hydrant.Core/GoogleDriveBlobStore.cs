@@ -148,7 +148,8 @@ public sealed class GoogleDriveBlobStore : IBlobStore, IDisposable
         Uri? apiBaseUri = null,
         bool useRawClient = true,
         int maxDepth = 8,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        HttpClientMode? clientMode = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folderIdOrRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(accessToken);
@@ -252,7 +253,8 @@ public sealed class GoogleDriveBlobStore : IBlobStore, IDisposable
             throw new InvalidOperationException($"No mountable binary files found in Google Drive folder '{rootId}'.");
         }
 
-        var inner = HttpRangeBlobStore.FromResolved(entries, bearerToken: accessToken, useRawClient: useRawClient);
+        HttpClientMode effectiveMode = clientMode ?? (useRawClient ? HttpClientMode.Raw : HttpClientMode.Sockets);
+        var inner = HttpRangeBlobStore.FromResolved(entries, bearerToken: accessToken, clientMode: effectiveMode);
         return new GoogleDriveBlobStore(inner, skippedVirtual);
     }
 

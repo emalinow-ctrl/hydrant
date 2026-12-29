@@ -6,6 +6,7 @@ namespace Hydrant.Interop;
 [SupportedOSPlatform("windows")]
 public static unsafe partial class Advapi32Native
 {
+    public static readonly nint HkeyCurrentUser = unchecked((nint)0x80000001);
     public static readonly nint HkeyLocalMachine = unchecked((nint)0x80000002);
     public const uint KEY_READ = 0x20019;
     public const uint KEY_WRITE = 0x20006;

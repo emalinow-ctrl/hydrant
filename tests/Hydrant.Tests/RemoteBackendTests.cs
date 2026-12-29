@@ -274,4 +274,35 @@ public sealed class RemoteBackendTests
         Assert.Equal(bigStored.AsSpan(131_072, 16_384).ToArray(), exec.Files[1].AsSpan(131_072, 16_384).ToArray());
         Assert.Equal(SHA256.HashData(textDeflated), SHA256.HashData(exec.Files[2]));
     }
+
+    [Theory]
+    [InlineData(null, HttpClientMode.Raw)]
+    [InlineData("raw", HttpClientMode.Raw)]
+    [InlineData("sockets", HttpClientMode.Sockets)]
+    [InlineData("default", HttpClientMode.Sockets)]
+    [InlineData("http2", HttpClientMode.Http2)]
+    [InlineData("h2", HttpClientMode.Http2)]
+    [InlineData("http3", HttpClientMode.Http3)]
+    [InlineData("quic", HttpClientMode.Http3)]
+    [InlineData("http3-exact", HttpClientMode.Http3Exact)]
+    public void ParseHttpClientModeRecognizesAllSupportedModes(string? input, HttpClientMode expected)
+    {
+        Assert.Equal(expected, HttpRangeBlobStore.ParseHttpClientMode(input));
+    }
+
+    [Fact]
+    public void CreateDefaultHttpClientConfiguresHttp2AndHttp3VersionsAndPolicies()
+    {
+        using var h2 = HttpRangeBlobStore.CreateDefaultHttpClient(mode: HttpClientMode.Http2);
+        Assert.Equal(HttpVersion.Version20, h2.DefaultRequestVersion);
+        Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, h2.DefaultVersionPolicy);
+
+        using var h3 = HttpRangeBlobStore.CreateDefaultHttpClient(mode: HttpClientMode.Http3);
+        Assert.Equal(HttpVersion.Version30, h3.DefaultRequestVersion);
+        Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, h3.DefaultVersionPolicy);
+
+        using var h3Exact = HttpRangeBlobStore.CreateDefaultHttpClient(mode: HttpClientMode.Http3Exact);
+        Assert.Equal(HttpVersion.Version30, h3Exact.DefaultRequestVersion);
+        Assert.Equal(HttpVersionPolicy.RequestVersionExact, h3Exact.DefaultVersionPolicy);
+    }
 }

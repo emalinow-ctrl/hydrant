@@ -22,11 +22,14 @@ public sealed class MountSummaryDto
     public long CacheMisses { get; set; }
     public long QuotaEvictions { get; set; }
     public long ValidatedChunks { get; set; }
+    public string? DriveLetter { get; set; }
+    public string? IconPath { get; set; }
+    public string? Label { get; set; }
 }
 
 public sealed class DaemonStatusDto
 {
-    public string Version { get; set; } = "0.8.0";
+    public string Version { get; set; } = "0.9.0";
     public long UptimeSeconds { get; set; }
     public int ActiveMountCount { get; set; }
     public List<MountSummaryDto> Mounts { get; set; } = [];
@@ -97,6 +100,7 @@ public sealed class ControlPlaneServer : IDisposable
     private readonly IControlPlaneHandler _handler;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
+    private int _disposed;
 
     public ControlPlaneServer(IControlPlaneHandler handler, string pipeName = DefaultPipeName)
     {
@@ -249,6 +253,10 @@ public sealed class ControlPlaneServer : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
         _cts.Cancel();
         try
         {

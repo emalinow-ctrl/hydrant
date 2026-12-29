@@ -136,13 +136,16 @@ public static class S3Mount
         string secretKey,
         string? sessionToken = null,
         HttpMessageHandler? innerHandler = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        HttpClientMode clientMode = HttpClientMode.Sockets)
     {
+        HttpClientMode effectiveMode = clientMode == HttpClientMode.Raw ? HttpClientMode.Sockets : clientMode;
         var signing = new SigV4Handler(
-            innerHandler ?? new SocketsHttpHandler { MaxConnectionsPerServer = 64, PooledConnectionLifetime = TimeSpan.FromMinutes(10) },
+            innerHandler ?? HttpRangeBlobStore.CreateDefaultSocketsHandler(effectiveMode),
             accessKey, secretKey, region, sessionToken);
         var client = new HttpClient(signing) { Timeout = TimeSpan.FromSeconds(60) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.8.0 (+https://github.com/emalinow-ctrl/hydrant)");
+        HttpRangeBlobStore.ConfigureHttpVersion(client, effectiveMode);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.9.0 (+https://github.com/emalinow-ctrl/hydrant)");
 
         try
         {
@@ -174,7 +177,7 @@ public static class S3Mount
             {
                 throw new InvalidDataException($"S3 bucket '{bucket}' with prefix '{prefix}' contains no objects.");
             }
-            return HttpRangeBlobStore.FromResolved(client, true, entries);
+            return HttpRangeBlobStore.FromResolved(client, true, entries, effectiveMode);
         }
         catch
         {

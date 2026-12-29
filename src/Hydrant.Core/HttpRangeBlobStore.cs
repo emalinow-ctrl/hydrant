@@ -48,6 +48,15 @@ public sealed record RemoteHttpResolvedEntry(
     long Size,
     string? StrongETag);
 
+public enum HttpClientMode
+{
+    Raw,
+    Sockets,
+    Http2,
+    Http3,
+    Http3Exact,
+}
+
 /// <summary>
 /// Zero-dependency NativeAOT HTTP 206 Partial Content backend implementing <see cref="IBlobStore"/>.
 /// Supports direct single-file URLs, JSON URL manifests, and instant HuggingFace Hub repository mounts
@@ -60,19 +69,24 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
     private readonly RawHttpRangeClient? _rawClient;
     private readonly FrozenDictionary<string, RemoteHttpResolvedEntry> _entries;
     private readonly int _maxRetries;
+    private volatile Version? _lastNegotiatedVersion;
 
     public StoreManifest Manifest { get; }
+    public HttpClientMode ClientMode { get; }
+    public Version? LastNegotiatedVersion => _lastNegotiatedVersion;
 
     private HttpRangeBlobStore(
         HttpClient http,
         bool ownsClient,
         IReadOnlyList<RemoteHttpResolvedEntry> entries,
         int maxRetries = 3,
-        RawHttpRangeClient? rawClient = null)
+        RawHttpRangeClient? rawClient = null,
+        HttpClientMode clientMode = HttpClientMode.Sockets)
     {
         _http = http;
         _ownsClient = ownsClient;
         _rawClient = rawClient;
+        ClientMode = rawClient is not null ? HttpClientMode.Raw : clientMode;
         _maxRetries = Math.Max(0, maxRetries);
         _entries = entries.ToFrozenDictionary(e => e.IdHex, StringComparer.OrdinalIgnoreCase);
         if (_rawClient is not null && entries.Count > 0)
@@ -94,20 +108,48 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         };
     }
 
-    public static HttpRangeBlobStore FromResolved(HttpClient client, bool ownsClient, IReadOnlyList<RemoteHttpResolvedEntry> entries)
-        => new(client, ownsClient, entries);
+    public static HttpClientMode ParseHttpClientMode(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return HttpClientMode.Raw;
+        }
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "raw" => HttpClientMode.Raw,
+            "default" or "sockets" or "http1" or "h1" => HttpClientMode.Sockets,
+            "http2" or "h2" => HttpClientMode.Http2,
+            "http3" or "h3" or "quic" => HttpClientMode.Http3,
+            "http3-exact" or "h3-exact" or "quic-exact" => HttpClientMode.Http3Exact,
+            _ => throw new ArgumentException(
+                $"Unknown --http-client value '{value}'. Expected: raw, sockets, http2, http3, or http3-exact."),
+        };
+    }
+
+    public static HttpRangeBlobStore FromResolved(
+        HttpClient client,
+        bool ownsClient,
+        IReadOnlyList<RemoteHttpResolvedEntry> entries,
+        HttpClientMode clientMode = HttpClientMode.Sockets)
+        => new(client, ownsClient, entries, clientMode: clientMode);
 
     public static HttpRangeBlobStore FromResolved(
         IReadOnlyList<RemoteHttpResolvedEntry> entries,
         string? bearerToken = null,
         bool useRawClient = true)
+        => FromResolved(entries, bearerToken, useRawClient ? HttpClientMode.Raw : HttpClientMode.Sockets);
+
+    public static HttpRangeBlobStore FromResolved(
+        IReadOnlyList<RemoteHttpResolvedEntry> entries,
+        string? bearerToken,
+        HttpClientMode clientMode)
     {
-        HttpClient client = CreateDefaultHttpClient(bearerToken);
-        RawHttpRangeClient? raw = useRawClient ? new RawHttpRangeClient(bearerToken) : null;
-        return new HttpRangeBlobStore(client, ownsClient: true, entries, maxRetries: 3, rawClient: raw);
+        HttpClient client = CreateDefaultHttpClient(bearerToken, mode: clientMode);
+        RawHttpRangeClient? raw = clientMode == HttpClientMode.Raw ? new RawHttpRangeClient(bearerToken) : null;
+        return new HttpRangeBlobStore(client, ownsClient: true, entries, maxRetries: 3, rawClient: raw, clientMode: clientMode);
     }
 
-    public static HttpClient CreateDefaultHttpClient(string? bearerToken = null, TimeSpan? timeout = null)
+    public static SocketsHttpHandler CreateDefaultSocketsHandler(HttpClientMode mode = HttpClientMode.Sockets)
     {
         var handler = new SocketsHttpHandler
         {
@@ -133,16 +175,59 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
                 }
             },
         };
+
+        if (mode is HttpClientMode.Http2 or HttpClientMode.Http3 or HttpClientMode.Http3Exact)
+        {
+            handler.EnableMultipleHttp2Connections = true;
+            handler.InitialHttp2StreamWindowSize = 4 * 1024 * 1024;
+            handler.KeepAlivePingDelay = TimeSpan.FromSeconds(30);
+            handler.KeepAlivePingTimeout = TimeSpan.FromSeconds(10);
+            handler.KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests;
+        }
+
+        return handler;
+    }
+
+    public static HttpClient CreateDefaultHttpClient(
+        string? bearerToken = null,
+        TimeSpan? timeout = null,
+        HttpClientMode mode = HttpClientMode.Sockets)
+    {
+        var handler = CreateDefaultSocketsHandler(mode);
         var client = new HttpClient(handler)
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(30),
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.8.0 (+https://github.com/emalinow-ctrl/hydrant)");
+        ConfigureHttpVersion(client, mode);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.9.0 (+https://github.com/emalinow-ctrl/hydrant)");
         if (!string.IsNullOrWhiteSpace(bearerToken))
         {
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken.Trim());
         }
         return client;
+    }
+
+    internal static void ConfigureHttpVersion(HttpClient client, HttpClientMode mode)
+    {
+        switch (mode)
+        {
+            case HttpClientMode.Http2:
+                client.DefaultRequestVersion = HttpVersion.Version20;
+                client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+                break;
+            case HttpClientMode.Http3:
+                client.DefaultRequestVersion = HttpVersion.Version30;
+                client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+                break;
+            case HttpClientMode.Http3Exact:
+                client.DefaultRequestVersion = HttpVersion.Version30;
+                client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+                break;
+            default:
+                client.DefaultRequestVersion = HttpVersion.Version11;
+                client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+                break;
+        }
     }
 
     public static async Task<HttpRangeBlobStore> FromSingleUrlAsync(
@@ -151,17 +236,24 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         HttpClient? httpClient = null,
         string? bearerToken = null,
         CancellationToken cancellationToken = default,
-        bool useRawHttp = false)
+        bool useRawHttp = false,
+        HttpClientMode? clientMode = null)
     {
+        HttpClientMode effectiveMode = clientMode ?? (useRawHttp ? HttpClientMode.Raw : HttpClientMode.Sockets);
         bool owns = httpClient is null;
-        HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken);
+        HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken, mode: effectiveMode);
         try
         {
             (long size, string? etag) = await ProbeRemoteLengthAndETagAsync(client, url, cancellationToken).ConfigureAwait(false);
             string rel = string.IsNullOrWhiteSpace(relativePath) ? InferFileName(url) : NormalizeRelativePath(relativePath);
             string idHex = ComputeSyntheticId($"http:{url}:{size}:{etag}");
             var entry = new RemoteHttpResolvedEntry(idHex, rel, url, size, NormalizeStrongETag(etag));
-            return new HttpRangeBlobStore(client, owns, [entry], rawClient: useRawHttp ? new RawHttpRangeClient(bearerToken) : null);
+            return new HttpRangeBlobStore(
+                client,
+                owns,
+                [entry],
+                rawClient: effectiveMode == HttpClientMode.Raw ? new RawHttpRangeClient(bearerToken) : null,
+                clientMode: effectiveMode);
         }
         catch
         {
@@ -175,7 +267,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         HttpClient? httpClient = null,
         string? bearerToken = null,
         CancellationToken cancellationToken = default,
-        bool useRawHttp = false)
+        bool useRawHttp = false,
+        HttpClientMode? clientMode = null)
     {
         RemoteHttpManifest spec = JsonSerializer.Deserialize(json, RemoteHttpJsonContext.Default.RemoteHttpManifest)
             ?? throw new InvalidDataException("Failed to deserialize HTTP mount manifest JSON.");
@@ -184,8 +277,9 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             throw new InvalidDataException("HTTP mount manifest contains zero files.");
         }
 
+        HttpClientMode effectiveMode = clientMode ?? (useRawHttp ? HttpClientMode.Raw : HttpClientMode.Sockets);
         bool owns = httpClient is null;
-        HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken);
+        HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken, mode: effectiveMode);
         try
         {
             var resolved = new List<RemoteHttpResolvedEntry>(spec.Files.Count);
@@ -214,7 +308,12 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
                 string idHex = ComputeSyntheticId($"http:{uri}:{size}:{etag}:{rel}");
                 resolved.Add(new RemoteHttpResolvedEntry(idHex, rel, uri, size, NormalizeStrongETag(etag)));
             }
-            return new HttpRangeBlobStore(client, owns, resolved, rawClient: useRawHttp ? new RawHttpRangeClient(bearerToken) : null);
+            return new HttpRangeBlobStore(
+                client,
+                owns,
+                resolved,
+                rawClient: effectiveMode == HttpClientMode.Raw ? new RawHttpRangeClient(bearerToken) : null,
+                clientMode: effectiveMode);
         }
         catch
         {
@@ -230,7 +329,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         string? bearerToken = null,
         Uri? baseEndpoint = null,
         HttpClient? httpClient = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        HttpClientMode clientMode = HttpClientMode.Sockets)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(repoId);
         string cleanRepo = repoId.Trim().Trim('/');
@@ -243,7 +343,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         var treeUri = new Uri(root, $"api/{apiKind}/{cleanRepo}/tree/{Uri.EscapeDataString(cleanRev)}?recursive=true");
 
         bool owns = httpClient is null;
-        HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken ?? Environment.GetEnvironmentVariable("HF_TOKEN"));
+        string? effectiveToken = bearerToken ?? Environment.GetEnvironmentVariable("HF_TOKEN");
+        HttpClient client = httpClient ?? CreateDefaultHttpClient(effectiveToken, mode: clientMode);
         try
         {
             using var resp = await client.GetAsync(treeUri, cancellationToken).ConfigureAwait(false);
@@ -284,7 +385,12 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
                 throw new InvalidDataException($"HuggingFace repository '{cleanRepo}' returned zero files.");
             }
 
-            return new HttpRangeBlobStore(client, owns, resolved);
+            return new HttpRangeBlobStore(
+                client,
+                owns,
+                resolved,
+                rawClient: clientMode == HttpClientMode.Raw ? new RawHttpRangeClient(effectiveToken) : null,
+                clientMode: clientMode);
         }
         catch
         {
@@ -343,6 +449,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         int toRead = (int)Math.Min(destination.Length, entry.Size - offset);
         if (_rawClient is not null)
         {
+            _lastNegotiatedVersion = HttpVersion.Version11;
             int got = _rawClient.ReadRange(entry.Url, offset, destination.Span[..toRead], entry.StrongETag, _maxRetries, cancellationToken);
             return ValueTask.FromResult(got);
         }
@@ -354,7 +461,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             destination[..toRead],
             entry.StrongETag,
             _maxRetries,
-            cancellationToken));
+            cancellationToken,
+            v => _lastNegotiatedVersion = v));
     }
 
     internal static async Task<(long Size, string? ETag)> ProbeRemoteLengthAndETagAsync(
@@ -365,7 +473,11 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         // 1. Try HEAD first when supported
         try
         {
-            using var headReq = new HttpRequestMessage(HttpMethod.Head, url);
+            using var headReq = new HttpRequestMessage(HttpMethod.Head, url)
+            {
+                Version = client.DefaultRequestVersion,
+                VersionPolicy = client.DefaultVersionPolicy,
+            };
             using var headResp = await client.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 .ConfigureAwait(false);
             if (headResp.IsSuccessStatusCode && headResp.Content.Headers.ContentLength is { } headLen && headLen >= 0)
@@ -384,7 +496,11 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         }
 
         // 2. Fallback / Range support check via GET Range: bytes=0-0
-        using var rangeReq = new HttpRequestMessage(HttpMethod.Get, url);
+        using var rangeReq = new HttpRequestMessage(HttpMethod.Get, url)
+        {
+            Version = client.DefaultRequestVersion,
+            VersionPolicy = client.DefaultVersionPolicy,
+        };
         rangeReq.Headers.Range = new RangeHeaderValue(0, 0);
         using var rangeResp = await client.SendAsync(rangeReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
@@ -418,7 +534,8 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         Memory<byte> destination,
         string? expectedStrongETag,
         int maxRetries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<Version>? onVersionNegotiated = null)
     {
         if (destination.IsEmpty)
         {
@@ -433,11 +550,16 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                using var req = new HttpRequestMessage(HttpMethod.Get, url)
+                {
+                    Version = client.DefaultRequestVersion,
+                    VersionPolicy = client.DefaultVersionPolicy,
+                };
                 req.Headers.Range = new RangeHeaderValue(offset, endInclusive);
 
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     .ConfigureAwait(false);
+                onVersionNegotiated?.Invoke(resp.Version);
                 if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
                 {
                     stamp.FirstByteTicks = System.Diagnostics.Stopwatch.GetTimestamp();

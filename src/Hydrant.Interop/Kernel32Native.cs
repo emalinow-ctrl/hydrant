@@ -59,6 +59,11 @@ public static unsafe partial class Kernel32Native
     public const uint WAIT_OBJECT_0 = 0;
     public const uint INFINITE = 0xFFFFFFFF;
 
+    public const uint DDD_RAW_TARGET_PATH = 0x00000001;
+    public const uint DDD_REMOVE_DEFINITION = 0x00000002;
+    public const uint DDD_EXACT_MATCH_ON_REMOVE = 0x00000004;
+    public const uint DDD_NO_BROADCAST_SYSTEM = 0x00000008;
+
     public static readonly nint InvalidHandleValue = new(-1);
 
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
@@ -118,6 +123,13 @@ public static unsafe partial class Kernel32Native
 
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     public static partial int GetCurrentPackageFullName(ref uint packageFullNameLength, char* packageFullName);
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DefineDosDeviceW(uint dwFlags, string lpDeviceName, string? lpTargetPath);
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial uint QueryDosDeviceW(string lpDeviceName, char* lpTargetPath, uint ucchMax);
 
     public static bool IsCloudReparseTag(uint tag) => (tag & ~IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD;
 }

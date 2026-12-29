@@ -23,6 +23,7 @@ internal sealed class ActiveMountSession : IDisposable
     public QuotaEvictionWatcher? Quota { get; init; }
     public LiveTuiDashboard? Tui { get; init; }
     public HopTimingTracker? Timing { get; init; }
+    public ShellMountBinding? ShellBinding { get; init; }
     public IDisposable? OwnedBackend { get; init; }
 
     public MountSummaryDto ToSummary() => new()
@@ -42,6 +43,9 @@ internal sealed class ActiveMountSession : IDisposable
         CacheMisses = Cache?.Misses ?? 0,
         QuotaEvictions = Quota?.Evictions ?? 0,
         ValidatedChunks = Provider.Verifier.VerifiedChunks,
+        DriveLetter = ShellBinding?.DriveLetter,
+        IconPath = ShellBinding?.IconResource,
+        Label = ShellBinding?.Label,
     };
 
     public int DehydrateAll()
@@ -51,6 +55,7 @@ internal sealed class ActiveMountSession : IDisposable
     public void Dispose()
     {
         Tui?.Dispose();
+        ShellBinding?.Dispose();
         Quota?.Dispose();
         Provider.Dispose();
         Trace.Dispose();

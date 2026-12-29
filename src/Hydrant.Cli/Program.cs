@@ -7,7 +7,7 @@ namespace Hydrant.Cli;
 
 internal static class Program
 {
-    public const string VersionString = "0.8.0";
+    public const string VersionString = "0.9.0";
 
     private static int Main(string[] args)
     {
@@ -104,7 +104,7 @@ internal static class Program
         Console.WriteLine("  hydrant doctor [path]");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--trace-timing] [--verbose] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
@@ -292,12 +292,11 @@ internal static class Program
                     throw new InvalidOperationException("Signature verification failed.");
                 }
                 string? token = FindOptionValue(args, "--token");
-                bool useRawHttp = !string.Equals(GetStringOption(args, "--http-client", "raw"), "default", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(GetStringOption(args, "--http-client", "raw"), "sockets", StringComparison.OrdinalIgnoreCase);
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "raw"));
                 HttpRangeBlobStore store = File.Exists(source)
-                    ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token, useRawHttp: useRawHttp).GetAwaiter().GetResult()
+                    ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token, clientMode: httpClientMode).GetAwaiter().GetResult()
                     : Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-                        ? HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token, useRawHttp: useRawHttp).GetAwaiter().GetResult()
+                        ? HttpRangeBlobStore.FromSingleUrlAsync(uri, bearerToken: token, clientMode: httpClientMode).GetAwaiter().GetResult()
                         : throw new ArgumentException($"'{source}' is neither an existing JSON manifest file nor an http(s):// URL.");
                 ownedBackend = store;
                 rawBackend = store;
@@ -317,7 +316,8 @@ internal static class Program
                 string? token = FindOptionValue(args, "--token");
                 string? endpointRaw = FindOptionValue(args, "--endpoint");
                 Uri? endpoint = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-                var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(repoId, repoType, revision, token, endpoint).GetAwaiter().GetResult();
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "http2"));
+                var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(repoId, repoType, revision, token, endpoint, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
                 manifest = store.Manifest;
@@ -337,11 +337,11 @@ internal static class Program
                 string? tokenFile = FindOptionValue(args, "--token-file");
                 string? endpointRaw = FindOptionValue(args, "--endpoint");
                 Uri? apiBase = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-                bool useRaw = !string.Equals(GetStringOption(args, "--http-client", "raw"), "sockets", StringComparison.OrdinalIgnoreCase);
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "raw"));
 
                 string accessToken = GoogleDriveBlobStore.ResolveAccessTokenAsync(
                     tokenArg, oauthClient, oauthSecret, tokenFile, Console.Out).GetAwaiter().GetResult();
-                var store = GoogleDriveBlobStore.OpenAsync(folderId, accessToken, apiBase, useRawClient: useRaw).GetAwaiter().GetResult();
+                var store = GoogleDriveBlobStore.OpenAsync(folderId, accessToken, apiBase, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
                 manifest = store.Manifest;
@@ -412,7 +412,8 @@ internal static class Program
                 {
                     throw new ArgumentException("Missing S3 credentials (--access-key/--secret-key or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY).");
                 }
-                var store = S3Mount.OpenAsync(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken).GetAwaiter().GetResult();
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "http2"));
+                var store = S3Mount.OpenAsync(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
                 manifest = store.Manifest;
@@ -461,9 +462,12 @@ internal static class Program
                 long maxBytes = maxGb > 0
                     ? Math.Max(SparseNvmeCacheBlobStore.BlockSize, (long)(maxGb * 1024.0 * 1024.0 * 1024.0))
                     : Math.Max(1, GetIntOption(args, "--cache-max-mb", 1024)) * 1024L * 1024L;
-                cache = new SparseNvmeCacheBlobStore(activeBackend, cacheDir, maxBytes, asyncWriteBehind: true);
+                bool enableDedup = HasFlag(args, "--dedup");
+                cache = new SparseNvmeCacheBlobStore(activeBackend, cacheDir, maxBytes, asyncWriteBehind: true, enableDedup: enableDedup);
                 activeBackend = cache;
-                Console.WriteLine($"Enabled persistent sparse NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
+                Console.WriteLine(enableDedup
+                    ? $"Enabled persistent FastCDC deduplicating NVMe cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB)."
+                    : $"Enabled persistent sparse NVMe 64 KB block cache at '{cacheDir}' (limit={maxBytes / (1024 * 1024)} MiB).");
             }
 
             int prefetchWindow = GetIntOption(args, "--prefetch", 0);
@@ -515,6 +519,22 @@ internal static class Program
             provider.RegisterAndPopulate(manifest);
             provider.Connect();
 
+            ShellMountBinding? shellBinding = ShellMountBinding.Attach(
+                syncRoot,
+                FindOptionValue(args, "--drive-letter"),
+                FindOptionValue(args, "--icon"),
+                FindOptionValue(args, "--label"));
+            if (shellBinding is not null && !useTui)
+            {
+                string parts = string.Join(", ", new[]
+                {
+                    shellBinding.DriveLetter is not null ? $"drive={shellBinding.DriveLetter}" : null,
+                    shellBinding.IconResource is not null ? $"icon={shellBinding.IconResource}" : null,
+                    shellBinding.Label is not null ? $"label={shellBinding.Label}" : null,
+                }.Where(p => p is not null));
+                Console.WriteLine($"Enabled Windows Explorer shell integration ({parts}).");
+            }
+
             LiveTuiDashboard? tui = tuiRenderer is null
                 ? null
                 : new LiveTuiDashboard(tuiRenderer, trace, policy.ToString(), mode.ToString(), cache);
@@ -535,6 +555,7 @@ internal static class Program
                 Quota = quota,
                 Tui = tui,
                 Timing = timingTracker,
+                ShellBinding = shellBinding,
                 OwnedBackend = ownedBackend,
             };
         }
@@ -610,7 +631,9 @@ internal static class Program
             Console.WriteLine($"Hydrant {dto.Version} daemon (uptime={dto.UptimeSeconds}s, activeMounts={dto.ActiveMountCount}):");
             foreach (MountSummaryDto m in dto.Mounts)
             {
-                Console.WriteLine($"  {m.SyncRoot}  [{m.Kind}]  src={m.Source}  xfer={m.TransferredBytes:N0}B  cacheHits={m.CacheHits}  evictions={m.QuotaEvictions}");
+                string drivePart = string.IsNullOrEmpty(m.DriveLetter) ? string.Empty : $"  drive={m.DriveLetter}";
+                string labelPart = string.IsNullOrEmpty(m.Label) ? string.Empty : $"  label={m.Label}";
+                Console.WriteLine($"  {m.SyncRoot}{drivePart}{labelPart}  [{m.Kind}]  src={m.Source}  xfer={m.TransferredBytes:N0}B  cacheHits={m.CacheHits}  evictions={m.QuotaEvictions}");
             }
             return 0;
         }
