@@ -46,6 +46,45 @@ Reading the code suggests four places to look first. These are leads, not findin
 - **One chunk at a time per file.** Each file has one worker that moves one 64 KB chunk, waits for the network, transfers it, then plans the next. This fixed a real bug (pages of zeros when several workers wrote one file) but it serialises everything, and a 1 MB sequential read becomes sixteen round trips in a row.
 - **Thread hops.** A read crosses from the Windows callback thread to the channel, to a thread-pool worker, to socket completions and back. Each hop can cost a context switch and a wait for the thread pool.
 
+## Step 0, first results
+
+Measured on GitHub's Windows Server runner on December 29, 2026, on a build from before the timing and quiet console work landed in main. Times are the mean per event during the random cold phase (200 reads of 64 KB), with console output of every event on, and off:
+
+| Step | Console output on | Console output off |
+|---|---:|---:|
+| FETCH_DATA callback, before it returns to Windows | 11.2 ms | 0.03 ms |
+| Recording one trace event | 8.8 ms | 0.002 ms |
+| Waiting for the file's worker | 18.7 ms | 13.1 ms |
+| HTTP request to headers | 1.4 ms | 0.7 ms |
+| HTTP body, 64 KB | 0.2 ms | 0.2 ms |
+| `CfExecute` transfer, 64 KB | 16.7 ms | 14.1 ms |
+| One chunk, start to finish | 24.7 ms | 15.0 ms |
+
+What this shows:
+
+- **The network isn't the problem.** Fetching 64 KB over HTTP takes about 1 ms.
+- **The `CfExecute` transfer is.** Handing 64 KB to Windows takes 13 to 17 ms per call, in every phase and in both modes. That one call is most of each chunk.
+- **Console output was the second cost.** Writing every event to the console took 5 to 12 ms per event, inside the callback Windows waits on. With it off, the first 64 KB read fell from 18.9 ms to 1.9 ms. Main now keeps it off unless you pass `--verbose`.
+- **Reads queue behind each other.** Because each file has one worker moving one chunk at a time, a new read waits about 13 ms for the transfer ahead of it to finish.
+- **Warm reads still reach Hydrant.** The second pass over the same 200 offsets caused 68 to 107 new fetches, so some ranges Windows was given weren't kept.
+- **Sequential reads move 64 KB at a time.** Reading 256 MB took about 4,200 chunks of 64 KB, each paying the transfer cost.
+
+So the order of the work changes: first find out why one `CfExecute` transfer costs 13 ms (whether it grows with the chunk size, and what `cldflt.sys` and NTFS are doing during it, using the Windows Performance Recorder profile), then the console output, then parallel chunks and larger transfers.
+
+## Why one transfer costs so much on the runner
+
+A second experiment on December 29, 2026 ([Transfer experiment](../.github/workflows/transfer-experiment.yml)) answered the question from step 0:
+
+- **The runner's disk is slow for small random writes.** A plain 64 KB write at a random offset in an ordinary file on the same drive took 20 to 21 ms, before any Cloud Files code was involved. `CfExecute` has to write the data into the placeholder, so it pays the same cost. The 6 to 17 ms per transfer measured earlier is mostly this disk.
+- **Defender isn't the cause.** Real-time protection is off on the runner, and excluding the folder changed nothing beyond run-to-run noise.
+- **The cost is per call, not per byte.** A 1 MB or 4 MB transfer took about as long as a 64 KB one (6 to 15 ms). With 1 MB chunks (`--chunk-kb 1024`), sequential reads went from 7 MB/s to 89 to 93 MB/s, and the first 64 KB from about 10 ms to 1.3 ms.
+- **Warm reads still go back to Hydrant.** Between 108 and 180 chunks were fetched again on the second pass in every variant.
+
+What this means:
+
+- On a desktop with an NVMe drive, a small write costs far less, so the runner overstates Hydrant's cost. The Windows 11 results will show by how much.
+- rclone with its cache writes to disk in the background, and rclone with no cache doesn't write at all. Hydrant has to write before Windows lets the read finish, because that's how the Cloud Files API works. So the plan has to keep the number of transfers low: bigger chunks for sequential reads, combining nearby ranges, and fixing the warm reads that fetch again.
+
 ## The latency budget
 
 The goal for a cold 64 KB read from a local server is **under 2 ms end to end**, about twice as fast as rclone's measured 3.9 ms for the first read. This is how that time is meant to split. Step 0 of the plan replaces the targets with measured numbers.

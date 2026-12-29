@@ -1,0 +1,65 @@
+name: Transfer experiment
+
+# Why does one CfExecute TRANSFER_DATA call cost so much on a hosted runner? Compares plain
+# disk writes, chunk sizes and Defender scanning on and off, on the same machine.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/transfer-experiment.yml'
+      - 'scripts/bench/diskwrite.ps1'
+
+jobs:
+  experiment:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      - name: Install rclone (used as the HTTP server)
+        run: choco install rclone -y --no-progress
+
+      - name: Defender and disk status
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled | Format-List
+          Get-PhysicalDisk | Format-Table FriendlyName, MediaType, BusType
+
+      - name: A. Plain disk writes, Defender as is
+        shell: pwsh
+        run: .\scripts\bench\diskwrite.ps1
+
+      - name: A. Hydrant at 64 KB, 1 MB and 4 MB chunks
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;" + $env:Path
+          foreach ($kb in 64, 1024, 4096) {
+            Write-Host "== chunk $kb KB"
+            .\scripts\bench\compare.ps1 -HydrantExe artifacts\win-x64\hydrant.exe -SeqMB 128 -Tools hydrant `
+              -HydrantExtraArgs @("--chunk-kb", "$kb") -OutFile "bench-a-$kb.json"
+          }
+
+      - name: Exclude the benchmark folder and hydrant.exe from Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "C:\HydrantBench"
+          Add-MpPreference -ExclusionProcess "hydrant.exe"
+
+      - name: B. Plain disk writes, folder excluded
+        shell: pwsh
+        run: .\scripts\bench\diskwrite.ps1
+
+      - name: B. Hydrant at 64 KB chunks, folder excluded
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;" + $env:Path
+          .\scripts\bench\compare.ps1 -HydrantExe artifacts\win-x64\hydrant.exe -SeqMB 128 -Tools hydrant `
+            -HydrantExtraArgs @("--chunk-kb", "64") -OutFile bench-b-64.json
