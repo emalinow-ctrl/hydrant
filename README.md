@@ -7,7 +7,7 @@
 [![Latest release](https://img.shields.io/github/v/release/emalinow-ctrl/hydrant)](https://github.com/emalinow-ctrl/hydrant/releases)
 [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/)
 
-![Hydrant mounting files on Windows 11: placeholders appear instantly, and only the bytes that get read are fetched](docs/demo.gif)
+![Hydrant demo on Windows 11: 64 KB range hydration on a 2 GB file, instant dehydration, and 64-reader cancel torture test with 0 SHA-256 mismatches](docs/demo.gif)
 
 Hydrant puts remote files into a normal Windows folder. A HuggingFace model, a giant `.zip` on a web server, an S3 bucket: they all show up in Explorer right away, at full size, using no disk space. When a program reads 64 KB from the middle of a 40 GB file, Hydrant fetches those 64 KB, and nothing else.
 
