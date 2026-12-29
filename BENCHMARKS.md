@@ -76,7 +76,7 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 - **40 ms WAN Sequential (`426.2 MB/s`):** **+35% faster than `rclone-off` (`315.9 MB/s`) and +38.6% faster than `rclone-full` (`307.6 MB/s`)** — even persistent NTFS `hydrant-partial` (`333.7 MB/s`) beats both `rclone` modes over a 40 ms cloud link, driven by TTFB-aware parallel read-ahead pre-launch (`8 × 4 MiB` in the first RTT) and per-slot consumed-byte tracking so parallel readers never evict sibling slots prematurely.
 - **200 Small Files (`37.7 ms`) & CPU/RAM efficiency:** **1.8× faster than `rclone-off` (`67.2 ms`) and 2.5× faster than `rclone-full` (`94.9 ms`)**, while using **35% less CPU than `rclone-off` (`891 ms` vs `1,375 ms`)**, **2.1× less CPU than `rclone-full` (`1,906 ms`)**, and **43% less Peak RAM than `rclone-full` (`141.0 MB` vs `247.8 MB`)**.
 
-*Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1).*
+*Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
 ### GitHub's Windows Server runner
 

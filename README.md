@@ -73,6 +73,8 @@ On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external Nu
 | `rclone`, full cache | 186 | 2.1 | 15.9 | 229.7 | 1,354.3 | 138 |
 | Download first (`curl.exe`) | 4,657 | 0.2 | 812.1 | 2,092.3 | 6,033.0 | 2,048 |
 
+*We didn't bother putting OneDrive in the table — on current Windows, benchmarking OneDrive's sync client against Hydrant and rclone would be less of a comparison and more of a wellness check.*
+
 With a warm local NVMe block cache (`--streaming --cache-dir`), a fresh mount serves the first 64 KB in **`0.8 ms`** (`0.000 ms` HTTP), **`114.6 MB/s`** cold random, **`1,329.7 MB/s`** warm random, and **`1,024.9 MB/s`** sequential with per-64KB SHA-256 verification. On a simulated 40 ms cloud WAN link (Google Drive / S3 RTT), Hydrant reaches **`426.2 MB/s`** sequential (**+35–39% faster than `rclone`**) and opens `200 × 64 KB` small files in **`37.7 ms`** (**1.8–2.5× faster than `rclone`**) while using **2.1× less CPU** and **43% less RAM** than `rclone --vfs-cache-mode full`. You can run the exact same benchmarks on your own PC — see [BENCHMARKS.md](BENCHMARKS.md) and the [performance write-up](docs/posts/beating-rclone-and-fixing-cldflt.md).
 
 ---
