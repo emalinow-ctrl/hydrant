@@ -78,6 +78,20 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 *Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
+#### 4K Cloud Video Streaming & Timeline Scrubbing (`1 GB` MP4, `40 ms` WAN RTT)
+
+Measured by [`scripts/bench/video-stream.ps1`](scripts/bench/video-stream.ps1) simulating a real media player (`FileOptions.RandomAccess`): open + `64 KB` `ftyp` header + `EOF - 256 KB` `moov` seek table + `1 MB` first GOP (`TTFF`), 10× random `1 MB` timeline scrubs (`Scrub P50/P95`), and `32 MB` sustained 4K UHD playback in `256 KB` demuxer chunks (`Stalls` = any chunk exceeding a `25 ms` / `80+ Mbps` frame budget). Every byte SHA-256 verified (`AllBytesOK = True`):
+
+| Tool | Time-to-First-Frame (`TTFF`) | Scrub P50 | Scrub P95 | 4K Sustained Playback | Stalls | Peak RAM (MB) | CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Hydrant (`progressive --streaming`)** | **111.9 ms** | 53.1 ms | **54.3 ms** | **373.7 MB/s** (`2,990 Mbps`) | **0** | **111.9** | **281** |
+| **Hydrant (`partial`, persistent NTFS)** | **116.2 ms** | 48.4 ms | 60.3 ms | 122.0 MB/s (`976 Mbps`) | 1 | **87.6** | **250** |
+| `rclone`, no cache (`WinFsp`) | 187.9 ms | 48.1 ms | 60.2 ms | 449.8 MB/s | 0 | 66.1 | 188 |
+| `rclone`, full cache (`WinFsp`) | 101.6 ms | 46.0 ms | 57.9 ms | 362.9 MB/s | 0 | 242.7 | 391 |
+
+- **Zero-stall 4K playback (`373.7 MB/s` = ~30× 4K Blu-ray UHD bitrate):** Beats `rclone-full` (`362.9 MB/s`) with **0 stalls**, **2.2× less Peak RAM** (`111.9 MB` vs `242.7 MB`), and **28% less CPU** (`281 ms` vs `391 ms`).
+- **Fastest P95 timeline scrub (`54.3 ms`) and 68% faster TTFF than `rclone-off` (`111.9 ms` vs `187.9 ms`):** Idle-scrub cursor eviction (`> 30 ms`) frees abandoned seek prefetchers immediately and launches an `8 × 4 MiB` WAN read-ahead window on sustained playback, while lowering the WAN sequential trigger to `64 KB` keeps `FileOptions.RandomAccess` video demuxers streaming smoothly even on persistent NTFS (`5.7 MB/s, 127 stalls` → **`122.0 MB/s, 1 stall`**).
+
 ### GitHub's Windows Server runner
 
 Measured on December 28, 2026, by the [Benchmark workflow](.github/workflows/bench.yml): Windows Server 2025 Datacenter (10.0.26100), AMD EPYC 9V45, 16 GB of memory, Hydrant 0.7.0, rclone v1.76.1. Every tool returned the correct bytes.

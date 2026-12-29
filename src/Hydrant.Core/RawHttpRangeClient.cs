@@ -649,21 +649,30 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         long nextOffset = offset + requestedLength;
+        long nowTick = Environment.TickCount64;
         ParallelReadAhead? evictedPrefetcher = null;
+        List<ParallelReadAhead>? stalePrefetchers = null;
 
         lock (tracker.Sync)
         {
             int activePrefetchers = 0;
-            for (int i = 0; i < tracker.Cursors.Count; i++)
+            for (int i = tracker.Cursors.Count - 1; i >= 0; i--)
             {
                 StreamCursor c = tracker.Cursors[i];
                 if (c.ActivePrefetcher is { } p)
                 {
-                    activePrefetchers++;
                     if (p.CanServe(nextOffset, expectedStrongETag))
                     {
                         return; // Already covered by an active prefetcher
                     }
+                    if (nowTick - c.LastAccessTick > 30)
+                    {
+                        stalePrefetchers ??= new List<ParallelReadAhead>(4);
+                        stalePrefetchers.Add(p);
+                        tracker.Cursors.RemoveAt(i);
+                        continue;
+                    }
+                    activePrefetchers++;
                 }
             }
 
@@ -700,16 +709,17 @@ public sealed class RawHttpRangeClient : IDisposable
             }
             else
             {
-                // Cold non-zero WAN stripe (e.g. 8 parallel threads each reading 4 MiB):
-                // fetch 1 x 3 MiB right after the 1 MiB initial read -> 4 MiB total in 1 RTT with zero overlap!
-                slotSize = 3 * 1024 * 1024;
-                numSlots = 1;
+                // Cold non-zero WAN seek (e.g. video player scrub-then-play or parallel stripes):
+                // launch 8 x 4 MiB (32 MiB) when single-stream for zero-stall 4K playback,
+                // or 2 x 4 MiB when many parallel stripes are active.
+                slotSize = 4 * 1024 * 1024;
+                numSlots = activePrefetchers <= 1 ? 8 : 2;
             }
             var fresh = new StreamCursor
             {
                 LastEnd = nextOffset,
                 ConsecutiveHits = 2,
-                LastAccessTick = Environment.TickCount64,
+                LastAccessTick = nowTick,
                 ActivePrefetcher = new ParallelReadAhead(
                     this,
                     url,
@@ -724,6 +734,13 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         evictedPrefetcher?.Dispose();
+        if (stalePrefetchers is not null)
+        {
+            for (int i = 0; i < stalePrefetchers.Count; i++)
+            {
+                stalePrefetchers[i].Dispose();
+            }
+        }
     }
 
     private void RecordSequentialProgress(
@@ -736,13 +753,17 @@ public sealed class RawHttpRangeClient : IDisposable
         int got,
         string? expectedStrongETag)
     {
-        if (got <= 0 || got < requestedLength || requestedLength < 256 * 1024 || Volatile.Read(ref _disposed) != 0)
+        if (got <= 0 || got < requestedLength || requestedLength < 64 * 1024 || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
         bool isWan = rttMs >= 8.0;
+        if (!isWan && requestedLength < 256 * 1024)
+        {
+            return;
+        }
         ParallelReadAhead? evictedPrefetcher = null;
 
         lock (tracker.Sync)
