@@ -169,6 +169,16 @@ public sealed class HttpTransportContractTests
 
         private async Task RespondAsync(NetworkStream ns, string request, byte[] payload)
         {
+            if (request.StartsWith("HEAD ", StringComparison.Ordinal))
+            {
+                // RawHttpRangeClient.WarmUp probes with HEAD: headers only, never a body.
+                string head =
+                    $"HTTP/1.1 200 OK\r\nContent-Length: {payload.Length}\r\nETag: {ETag}\r\n" +
+                    "Accept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n";
+                await ns.WriteAsync(Encoding.ASCII.GetBytes(head), _cts.Token);
+                return;
+            }
+
             string? rangeLine = request.Split("\r\n")
                 .FirstOrDefault(l => l.StartsWith("Range:", StringComparison.OrdinalIgnoreCase));
             int s = 0;
