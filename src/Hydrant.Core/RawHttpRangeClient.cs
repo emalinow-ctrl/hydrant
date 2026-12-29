@@ -20,6 +20,7 @@ public sealed class RawHttpRangeClient : IDisposable
     private readonly int _timeoutMs;
     private readonly ConcurrentDictionary<EndpointKey, ConcurrentBag<PooledConn>> _pools = new();
     private readonly ConcurrentDictionary<string, byte[]> _requestPrefixCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Uri> _resolvedRedirects = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
     private long _lastRttTicks;
     private int _warmUpStarted;
@@ -148,10 +149,15 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         long endInclusive = offset + destination.Length - 1;
-        bool isHttps = string.Equals(url.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-        var endpoint = new EndpointKey(url.Host, url.Port, isHttps);
-        byte[] prefix = GetOrBuildPrefix(url);
-        SeqTracker tracker = _seqTrackers.GetOrAdd(url.AbsoluteUri, static _ => new SeqTracker());
+        Uri originalUrl = url;
+        bool usedCachedRedirect = _resolvedRedirects.TryGetValue(originalUrl.AbsoluteUri, out Uri? effectiveUrl);
+        effectiveUrl ??= originalUrl;
+        bool allowAuth = !usedCachedRedirect || SameOrigin(originalUrl, effectiveUrl);
+
+        bool isHttps = string.Equals(effectiveUrl.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var endpoint = new EndpointKey(effectiveUrl.Host, effectiveUrl.Port, isHttps);
+        byte[] prefix = GetOrBuildPrefix(effectiveUrl, allowAuth);
+        SeqTracker tracker = _seqTrackers.GetOrAdd(originalUrl.AbsoluteUri, static _ => new SeqTracker());
 
         // Fast path 1: continue reading directly from an already-open streaming HTTP/1.1 cursor
         // (zero HTTP headers, zero extra RTT, zero extra memcpy, zero background threads).
@@ -164,7 +170,7 @@ public sealed class RawHttpRangeClient : IDisposable
         // open a 64 MiB streaming HTTP/1.1 range response directly into destination and keep the
         // TCP stream open for subsequent contiguous reads (1 HTTP request per 64 MiB!).
         if (destination.Length >= 256 * 1024 &&
-            TryOpenAndReadStreamingConn(tracker, url, endpoint, prefix, offset, destination, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
+            TryOpenAndReadStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
         {
             return openedStreamBytes;
         }
@@ -177,11 +183,12 @@ public sealed class RawHttpRangeClient : IDisposable
 
         // Pre-launch parallel read-ahead IN PARALLEL with this first large read so WAN links
         // (e.g. 40 ms Google Drive / S3 RTT) fetch the next 4–32 MiB in the exact same RTT!
-        PreLaunchReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, expectedStrongETag);
+        PreLaunchReadAhead(tracker, effectiveUrl, endpoint, prefix, offset, destination.Length, expectedStrongETag);
 
         ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
 
         int delayMs = 50;
+        int redirectsFollowed = 0;
         for (int attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -203,7 +210,22 @@ public sealed class RawHttpRangeClient : IDisposable
                 int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
-                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks);
+                int got = ReadResponse(conn, effectiveUrl, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks, out Uri? redirectTarget);
+                if (redirectTarget is not null && redirectsFollowed < 5)
+                {
+                    conn.Dispose();
+                    conn = null;
+                    redirectsFollowed++;
+                    effectiveUrl = redirectTarget;
+                    _resolvedRedirects[originalUrl.AbsoluteUri] = effectiveUrl;
+                    allowAuth = SameOrigin(originalUrl, effectiveUrl);
+                    isHttps = string.Equals(effectiveUrl.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+                    endpoint = new EndpointKey(effectiveUrl.Host, effectiveUrl.Port, isHttps);
+                    prefix = GetOrBuildPrefix(effectiveUrl, allowAuth);
+                    pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
+                    attempt--; // Redirects don't consume retry budget
+                    continue;
+                }
                 long ttfbTicks = firstByteTicks - reqStartTicks;
                 if (ttfbTicks > 0)
                 {
@@ -221,7 +243,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     }
                     throw new CloudStoreException(
                         CloudStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
-                        $"HTTP {retryStatus} fetching range [{offset}..{endInclusive}] from '{url}'.");
+                        $"HTTP {retryStatus} fetching range [{offset}..{endInclusive}] from '{effectiveUrl}'.");
                 }
 
                 if (keepAlive && Volatile.Read(ref _disposed) == 0)
@@ -233,8 +255,22 @@ public sealed class RawHttpRangeClient : IDisposable
                     conn.Dispose();
                 }
                 conn = null;
-                RecordSequentialProgress(tracker, url, endpoint, prefix, offset, destination.Length, got, expectedStrongETag);
+                RecordSequentialProgress(tracker, effectiveUrl, endpoint, prefix, offset, destination.Length, got, expectedStrongETag);
                 return got;
+            }
+            catch (CloudStoreException ex) when (usedCachedRedirect && ex.CloudStatusCode == CloudStatus.STATUS_CLOUD_FILE_ACCESS_DENIED)
+            {
+                // Pre-signed redirect URL may have expired; evict cache and re-resolve from originalUrl once.
+                conn?.Dispose();
+                usedCachedRedirect = false;
+                _resolvedRedirects.TryRemove(originalUrl.AbsoluteUri, out _);
+                effectiveUrl = originalUrl;
+                allowAuth = true;
+                isHttps = string.Equals(effectiveUrl.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+                endpoint = new EndpointKey(effectiveUrl.Host, effectiveUrl.Port, isHttps);
+                prefix = GetOrBuildPrefix(effectiveUrl, allowAuth);
+                pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
+                continue;
             }
             catch (CloudStoreException)
             {
@@ -298,17 +334,23 @@ public sealed class RawHttpRangeClient : IDisposable
         }
     }
 
-    private byte[] GetOrBuildPrefix(Uri url)
+    private static bool SameOrigin(Uri a, Uri b) =>
+        string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) &&
+        a.Port == b.Port;
+
+    private byte[] GetOrBuildPrefix(Uri url, bool includeAuth = true)
     {
-        return _requestPrefixCache.GetOrAdd(url.AbsoluteUri, _ =>
+        string cacheKey = includeAuth || _bearerToken is null ? url.AbsoluteUri : $"noauth:{url.AbsoluteUri}";
+        return _requestPrefixCache.GetOrAdd(cacheKey, _ =>
         {
             string hostHeader = url.IsDefaultPort ? url.Host : $"{url.Host}:{url.Port}";
             var sb = new StringBuilder(256);
             sb.Append("GET ").Append(url.PathAndQuery).Append(" HTTP/1.1\r\n");
             sb.Append("Host: ").Append(hostHeader).Append("\r\n");
             sb.Append("Connection: keep-alive\r\n");
-            sb.Append("User-Agent: Hydrant/0.8.0\r\n");
-            if (_bearerToken is not null)
+            sb.Append("User-Agent: Hydrant/0.9.0\r\n");
+            if (includeAuth && _bearerToken is not null)
             {
                 sb.Append("Authorization: Bearer ").Append(_bearerToken).Append("\r\n");
             }
@@ -341,11 +383,13 @@ public sealed class RawHttpRangeClient : IDisposable
         string? expectedStrongETag,
         out bool keepAlive,
         out int retryStatus,
-        out long firstByteTicks)
+        out long firstByteTicks,
+        out Uri? redirectTarget)
     {
         keepAlive = true;
         retryStatus = 0;
         firstByteTicks = 0;
+        redirectTarget = null;
 
         byte[] hdr = conn.HdrBuf;
         int filled = 0;
@@ -387,6 +431,7 @@ public sealed class RawHttpRangeClient : IDisposable
         long contentLength = -1;
         bool chunked = false;
         ReadOnlySpan<byte> actualETag = default;
+        ReadOnlySpan<byte> locationVal = default;
 
         ReadOnlySpan<byte> remaining = firstLineEnd >= 0 ? headerBlock[(firstLineEnd + 2)..] : default;
         while (!remaining.IsEmpty)
@@ -425,6 +470,22 @@ public sealed class RawHttpRangeClient : IDisposable
             else if (expectedStrongETag is not null && EqualsAsciiIgnoreCase(name, "ETag"u8))
             {
                 actualETag = val;
+            }
+            else if (EqualsAsciiIgnoreCase(name, "Location"u8))
+            {
+                locationVal = val;
+            }
+        }
+
+        if (statusCode is 301 or 302 or 303 or 307 or 308 && !locationVal.IsEmpty)
+        {
+            string locStr = Encoding.ASCII.GetString(locationVal);
+            if (Uri.TryCreate(url, locStr, out Uri? resolved) &&
+                (resolved.Scheme == Uri.UriSchemeHttp || resolved.Scheme == Uri.UriSchemeHttps))
+            {
+                keepAlive = false;
+                redirectTarget = resolved;
+                return 0;
             }
         }
 
@@ -575,7 +636,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
-                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks);
+                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks, out _);
                 long ttfbTicks = firstByteTicks - reqStartTicks;
                 if (ttfbTicks > 0)
                 {

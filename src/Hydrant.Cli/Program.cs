@@ -104,7 +104,7 @@ internal static class Program
         Console.WriteLine("  hydrant doctor [path]");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--verbose] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
@@ -452,6 +452,12 @@ internal static class Program
             HopTimingTracker? timingTracker = traceTiming ? new HopTimingTracker() : null;
 
             IBlobStore activeBackend = rawBackend;
+            double maxMbps = GetDoubleOption(args, "--max-mbps", 0);
+            if (maxMbps > 0)
+            {
+                activeBackend = new RateLimitedBlobStore(activeBackend, maxMbps);
+                Console.WriteLine($"Enabled upstream bandwidth cap ({maxMbps:0.##} MB/s).");
+            }
             SparseNvmeCacheBlobStore? cache = null;
             AdaptivePrefetchBlobStore? prefetcher = null;
 

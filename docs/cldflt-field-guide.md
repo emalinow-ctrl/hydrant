@@ -126,12 +126,23 @@ On Windows 11, `cldflt.sys` has a sharp kernel quirk when a placeholder is **par
 | `PROGRESSIVE` + `STREAMING_ALLOWED` | FAIL while resident (`Win32 327`); PASS once evicted (`OnDiskData=0`) | PASS | **PASS (byte-exact)** |
 | `FULL` | PASS (byte-exact) | PASS | **PASS (byte-exact)** |
 
-This proves error `327` lives in `cldflt.sys`'s **split-read completion path whenever an `offset % 4 != 0` cached read straddles a resident 4 KB page into a newly-hydrated 4 KB page** (see [`repros/msft-cldflt-327/`](../repros/msft-cldflt-327/)). Because `STREAMING_ALLOWED` commits `0` bytes to NTFS sparse extents, it avoids permanent on-disk sparse boundaries across cache evictions, whereas persistent `PARTIAL`/`PROGRESSIVE` leaves permanent boundaries on disk.
+This proves error `327` is a **`cldflt.sys` kernel bug** in Windows' split-read completion path whenever an `offset % 4 != 0` cached read straddles a resident 4 KB page into a newly-hydrated 4 KB page (see [`repros/msft-cldflt-327/`](../repros/msft-cldflt-327/)).
+
+**Root-cause mechanism (confirmed via OSR kernel filesystem analysis):**
+1. Data is hydrated cleanly into the placeholder (`CfExecute(TRANSFER_DATA)` returns `S_OK`).
+2. `cldflt.sys` builds a partial MDL describing the application's buffer range that needs to be read in and sends that MDL as a non-cached paging read down to NTFS.
+3. NTFS sees a non-sector-aligned non-cached I/O and checks the request against the underlying adapter's alignment requirement:
+   ```c
+   (BufferVA - (Offset % SectorSize)) & AlignmentRequirement != 0
+   ```
+4. Because `cldflt.sys` did not satisfy the alignment requirement when issuing the non-cached I/O, NTFS rightly rejects it with `STATUS_INVALID_OFFSET_ALIGNMENT` (Win32 error `327`).
+
+Because `STREAMING_ALLOWED` commits `0` bytes to NTFS sparse extents, it avoids permanent on-disk sparse boundaries across cache evictions, whereas persistent `PARTIAL`/`PROGRESSIVE` leaves permanent boundaries on disk.
 
 **Practical guidance:**
 - Use `CF_HYDRATION_POLICY_PARTIAL` (with or without `--streaming`) when your consumers read 4-byte / 4-KB aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders).
-- Use `CF_HYDRATION_POLICY_FULL` on stock Windows 11 when arbitrary Win32 callers issue `offset % 4 != 0` `ReadFile` calls across partially-hydrated files.
-- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) when you want true persistent `CF_HYDRATION_POLICY_PARTIAL` *and* 100% arbitrary odd-offset sync/overlapped `ReadFile` support.
+- Use `CF_HYDRATION_POLICY_FULL` on stock Windows 11 when arbitrary Win32 callers issue `offset % 4 != 0` `ReadFile` calls across partially-hydrated files (avoids `cldflt.sys` building partial MDLs for the user buffer).
+- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) when you want true persistent `CF_HYDRATION_POLICY_PARTIAL` *and* 100% arbitrary odd-offset sync/overlapped `ReadFile` support (bounces unaligned reads through a page-aligned `NonPagedPoolNx` buffer before `CldFlt` sees them).
 
 ---
 

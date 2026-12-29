@@ -26,6 +26,7 @@ These are plans, not promises. Order and scope will change as people use Hydrant
 | 0.6 | Kernel-enforced data validation and a live tamper test |
 | 0.7 | Multi-mount daemon, named-pipe control, Windows service, quota-based eviction |
 | 0.8 | `.NET 11` NativeAOT speed plan (**1,515 MB/s** sequential, beating `rclone-full`), `--streaming`, `--http-client raw` 6-stream POH read-ahead, `status --ranges`, optimized NVMe cache (`1,025 MB/s`), experimental hardened `hydrantflt.sys` kernel minifilter |
+| 0.9 | Zero-copy `StreamingConn` HTTP/1.1 cursors, `FormatAwarePrefetchBlobStore` (4K cloud video `72.8 ms` TTFF, 0 stalls, `24.4 MB` RAM), native `mount-gdrive` (Drive API v3 + OAuth2 Device Flow), HTTP/2 & HTTP/3 (QUIC) `--http-client`, `SparseNvmeCacheBlobStore` + FastCDC `--dedup` (`94.2%` reuse), and `--drive-letter` / `--icon` / `--label` Windows Explorer shell integration |
 
 ---
 

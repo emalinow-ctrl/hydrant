@@ -169,4 +169,107 @@ public sealed class RawHttpRangeClientTests
             try { await serverTask; } catch { }
         }
     }
+
+    [Fact]
+    public async Task FollowsAndCaches302RedirectAndStripsBearerOnCrossOrigin()
+    {
+        byte[] payload = new byte[128 * 1024];
+        new Random(302).NextBytes(payload);
+
+        using var originListener = new TcpListener(IPAddress.Loopback, 0);
+        using var cdnListener = new TcpListener(IPAddress.Loopback, 0);
+        originListener.Start();
+        cdnListener.Start();
+        int originPort = ((IPEndPoint)originListener.LocalEndpoint).Port;
+        int cdnPort = ((IPEndPoint)cdnListener.LocalEndpoint).Port;
+
+        using var cts = new CancellationTokenSource();
+        int originHits = 0;
+        bool cdnSawAuthHeader = false;
+
+        Task originTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await originListener.AcceptTcpClientAsync(cts.Token); } catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var s = client.GetStream())
+                    {
+                        byte[] buf = new byte[4096];
+                        int n = await s.ReadAsync(buf, cts.Token);
+                        if (n <= 0) return;
+                        Interlocked.Increment(ref originHits);
+                        string resp = $"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdnPort}/cdn/model.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        await s.WriteAsync(Encoding.ASCII.GetBytes(resp), cts.Token);
+                    }
+                });
+            }
+        });
+
+        Task cdnTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await cdnListener.AcceptTcpClientAsync(cts.Token); } catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var s = client.GetStream())
+                    {
+                        byte[] buf = new byte[4096];
+                        while (!cts.IsCancellationRequested)
+                        {
+                            int n = await s.ReadAsync(buf, cts.Token);
+                            if (n <= 0) break;
+                            string reqText = Encoding.ASCII.GetString(buf, 0, n);
+                            if (reqText.Contains("Authorization:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                cdnSawAuthHeader = true;
+                            }
+                            string rangeLine = reqText.Split("\r\n").First(l => l.StartsWith("Range:", StringComparison.OrdinalIgnoreCase));
+                            string[] parts = rangeLine.Split('=')[1].Split('-');
+                            int start = int.Parse(parts[0]);
+                            int end = Math.Min(payload.Length - 1, int.Parse(parts[1]));
+                            int len = end - start + 1;
+                            string hdr = $"HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{payload.Length}\r\nConnection: keep-alive\r\n\r\n";
+                            await s.WriteAsync(Encoding.ASCII.GetBytes(hdr), cts.Token);
+                            await s.WriteAsync(payload.AsMemory(start, len), cts.Token);
+                        }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            using var raw = new RawHttpRangeClient(bearerToken: "secret-origin-token");
+            var originUrl = new Uri($"http://127.0.0.1:{originPort}/resolve/main/model.bin");
+
+            byte[] b1 = new byte[32_768];
+            int r1 = raw.ReadRange(originUrl, 0, b1, null, maxRetries: 1, CancellationToken.None);
+            Assert.Equal(32_768, r1);
+            Assert.Equal(payload[..32_768], b1);
+
+            byte[] b2 = new byte[32_768];
+            int r2 = raw.ReadRange(originUrl, 32_768, b2, null, maxRetries: 1, CancellationToken.None);
+            Assert.Equal(32_768, r2);
+            Assert.Equal(payload[32_768..65_536], b2);
+
+            // Second read used the cached redirect target without hitting origin again!
+            Assert.Equal(1, Volatile.Read(ref originHits));
+            // Cross-origin redirect must NOT leak the origin Bearer token to the CDN!
+            Assert.False(cdnSawAuthHeader);
+        }
+        finally
+        {
+            cts.Cancel();
+            originListener.Stop();
+            cdnListener.Stop();
+            try { await Task.WhenAll(originTask, cdnTask); } catch { }
+        }
+    }
 }
