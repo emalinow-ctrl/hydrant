@@ -28,13 +28,18 @@ SS = 2                      # supersampling, so motion lands between pixels
 W, H = OUT_W * SS, OUT_H * SS
 FPS = 60
 
-BG = (16, 17, 18)
-TEXT = (236, 236, 234)
-MUTED = (138, 143, 152)
-FAINT = (70, 74, 80)        # decoration only, never text
-LINE = (38, 40, 43)
-TRACK = (24, 25, 27)
-ACCENT = (232, 85, 58)      # hydrant red; only used for bytes that are on disk
+# A cool, dashboard-style dark theme in the spirit of .NET tooling. Two colours carry
+# meaning and nothing else does: .NET purple for Hydrant at work (reads in flight, the
+# app bar), and hydrant red only for bytes that are on disk.
+BG = (19, 18, 26)
+BAR = (25, 24, 34)
+TEXT = (237, 236, 244)
+MUTED = (146, 143, 165)
+FAINT = (74, 71, 92)        # decoration only, never text
+LINE = (44, 42, 58)
+TRACK = (28, 27, 38)
+PURPLE = (151, 128, 229)    # .NET purple, lightened for a dark background
+ACCENT = (230, 52, 62)      # hydrant red; only used for bytes that are on disk
 RADIUS = 6
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -267,7 +272,7 @@ def scene_stress(c, t):
                 c.rect(lx0, y, lx0 + (lx1 - lx0) * stop, y + lh,
                        fill=fade(FAINT, la * linger), r=0)
             else:
-                c.rect(lx0, y, lx0 + (lx1 - lx0) * q, y + lh, fill=fade(MUTED, la), r=0)
+                c.rect(lx0, y, lx0 + (lx1 - lx0) * q, y + lh, fill=fade(PURPLE, la), r=0)
 
     sx = 780
     c.text(sx, 128 + dy, "elapsed", MONO, 14, MUTED, a)
@@ -292,7 +297,8 @@ def scene_end(c, t):
     if a <= 0:
         return
     dy = 14 * (1 - a)
-    c.text(M, 210 + dy, "Hydrant", SANS_SB, 72, TEXT, a)
+    c.rect(M, 244 + dy, M + 22, 266 + dy, fill=fade(PURPLE, a), r=4)
+    c.text(M + 40, 210 + dy, "Hydrant", SANS_SB, 72, TEXT, a)
     b = span(t, END_IN + 0.12, 0.5)
     dyb = 14 * (1 - b)
     c.text(M, 318 + dyb, "Remote files as a normal Windows folder.", SANS, 30, TEXT, b)
@@ -305,12 +311,26 @@ def scene_end(c, t):
     cw = c.width(cmd, MONO, 20)
     c.rect(M, 440 + dye, M + cw + 48, 492 + dye, fill=fade(TRACK, e), outline=fade(LINE, e))
     c.text(M + 24, 466 + dye, cmd, MONO, 20, TEXT, e, anchor="lm")
-    c.text(M, 548 + dye, "github.com/emalinow-ctrl/hydrant", MONO, 18, MUTED,
+    c.text(M, 548 + dye, "github.com/emalinow-ctrl/hydrant   ·   built on .NET 11", MONO, 18, MUTED,
            span(t, END_IN + 0.45, 0.5))
+
+
+def app_bar(c, t):
+    """A thin top bar, like a dev dashboard's header, present for the whole take."""
+    a = span(t, 0.0, 0.4)
+    c.rect(0, 0, OUT_W, 44, fill=fade(BAR, a), r=0)
+    c.rect(0, 43, OUT_W, 44, fill=fade(LINE, a), r=0)
+    c.rect(M, 17, M + 10, 27, fill=fade(PURPLE, a), r=2)
+    c.text(M + 22, 22, "Hydrant", SANS_SB, 16, TEXT, a, anchor="lm")
+    if t < END_IN:
+        view = "C:\\Hydrant\\media" if t < PART1_OUT + 0.1 else "torture"
+        c.text(M + 22 + c.width("Hydrant", SANS_SB, 16) + 18, 22, view, MONO, 14, MUTED, a, anchor="lm")
+    c.text(OUT_W - M, 22, "net11.0  ·  NativeAOT  ·  win-x64", MONO, 14, MUTED, a, anchor="rm")
 
 
 def render(t):
     c = Canvas()
+    app_bar(c, t)
     scene_file(c, t)
     scene_stress(c, t)
     scene_end(c, t)
