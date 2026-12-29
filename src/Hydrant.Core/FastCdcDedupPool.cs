@@ -47,7 +47,7 @@ public readonly record struct ChunkLocation(long PackOffset, int Length);
 /// Shared cross-mount content-addressed NVMe chunk pack (<c>cdc-chunks.dat</c> + <c>cdc-chunks.idx</c>).
 /// Deduplicates identical FastCDC chunks across different blobs, versions, and remounts by SHA-256.
 /// </summary>
-public sealed class FastCdcDedupPool : IDisposable
+public sealed class FastCdcDedupPool : IDisposable, IChunkStore
 {
     private const int IndexRecordBytes = 32 + 8 + 4; // 32B SHA-256 + 8B pack offset + 4B length
 
@@ -192,6 +192,17 @@ public sealed class FastCdcDedupPool : IDisposable
 
     public bool TryGetLocation(ChunkDigest digest, out ChunkLocation location)
         => _index.TryGetValue(digest, out location);
+
+    bool IChunkStore.Contains(ChunkDigest digest) => _index.ContainsKey(digest);
+
+    ChunkDigest IChunkStore.Put(ReadOnlySpan<byte> chunk, out bool alreadyStored)
+    {
+        PutChunk(chunk, out ChunkDigest digest, out alreadyStored);
+        return digest;
+    }
+
+    bool IChunkStore.TryRead(ChunkDigest digest, Span<byte> destination, out int bytesRead)
+        => TryReadVerifiedChunk(digest, destination, out bytesRead);
 
     public bool TryReadVerifiedChunk(ChunkDigest digest, Span<byte> destination, out int bytesRead)
     {
