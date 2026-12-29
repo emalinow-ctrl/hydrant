@@ -291,7 +291,8 @@ internal static class Program
                     throw new InvalidOperationException("Signature verification failed.");
                 }
                 string? token = FindOptionValue(args, "--token");
-                bool useRawHttp = string.Equals(GetStringOption(args, "--http-client", "default"), "raw", StringComparison.OrdinalIgnoreCase);
+                bool useRawHttp = !string.Equals(GetStringOption(args, "--http-client", "raw"), "default", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(GetStringOption(args, "--http-client", "raw"), "sockets", StringComparison.OrdinalIgnoreCase);
                 HttpRangeBlobStore store = File.Exists(source)
                     ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token, useRawHttp: useRawHttp).GetAwaiter().GetResult()
                     : Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
@@ -417,7 +418,7 @@ internal static class Program
             bool traceTiming = HasFlag(args, "--trace-timing");
             bool verbose = HasFlag(args, "--verbose");
             bool useDedicatedWorkers = HasFlag(args, "--dedicated-workers") ||
-                string.Equals(GetStringOption(args, "--http-client", "default"), "raw", StringComparison.OrdinalIgnoreCase);
+                string.Equals(GetStringOption(args, "--http-client", "raw"), "raw", StringComparison.OrdinalIgnoreCase);
             bool useTui = allowTui && HasFlag(args, "--tui");
             HopTimingTracker? timingTracker = traceTiming ? new HopTimingTracker() : null;
 

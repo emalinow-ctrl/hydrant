@@ -61,9 +61,19 @@ Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10
 
 ## How fast is it?
 
-[BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` and with downloading the file first, reading the same 2 GB file the same way, with every byte checked. On GitHub's Windows Server runner, Hydrant makes the file available in 68 to 77 ms, sooner than rclone (157 to 242 ms) and far sooner than downloading it first (8.5 to 16 seconds). It also stores only what was read.
+[BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` (`--vfs-cache-mode off` and `full`) and with downloading the file first, reading the same 2 GB file the same way, with every byte SHA-256 checked.
 
-Reads are a different story today: Hydrant's random reads run at about 1.2 to 1.5 MB/s, where rclone manages 11 to 34 MB/s, and its sequential reads are much slower too. Closing that gap is first on the [roadmap](ROADMAP.md#up-next-speed). Windows 11 results are pending, and you can run the same benchmark on your own PC with one command.
+On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, and sequential throughput:
+
+| Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Hydrant 0.8.0 (`--policy progressive --streaming`)** | **77** | 9.8 | **66.2** | **621.4** | **1,515.2** | **0** |
+| **Hydrant 0.8.0 (`--policy partial`, persistent NTFS)** | **58** | **2.9** | 22.7 | 168.3 | **541.9** | 267 |
+| `rclone`, no cache | 166 | 2.7 | 25.0 | 27.2 | 515.8 | 0 |
+| `rclone`, full cache | 186 | 2.1 | 15.9 | 229.7 | 1,354.3 | 138 |
+| Download first (`curl.exe`) | 4,657 | 0.2 | 812.1 | 2,092.3 | 6,033.0 | 2,048 |
+
+With a warm local NVMe block cache (`--streaming --cache-dir`), a fresh mount serves the first 64 KB in **`0.8 ms`** (`0.000 ms` HTTP), **`114.6 MB/s`** cold random, **`1,329.7 MB/s`** warm random, and **`1,024.9 MB/s`** sequential with per-64KB SHA-256 verification. You can run the exact same benchmark on your own PC with one command — see [BENCHMARKS.md](BENCHMARKS.md) and the [performance write-up](docs/posts/beating-rclone-and-fixing-cldflt.md).
 
 ---
 
