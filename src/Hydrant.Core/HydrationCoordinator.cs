@@ -229,6 +229,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 if (_useDedicatedWorkers)
                 {
                     if (!state.WorkerOwned &&
+                        !state.InlineActive &&
                         state.InFlight.IsEmpty &&
                         state.LiveRequests.Count <= 1 &&
                         !_wholeFileBaseline &&
@@ -236,8 +237,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         state.ActiveDemand.ContainsRange(aligned))
                     {
                         // Zero-alloc inline fast path: serve synchronously right on the cldflt.sys
-                        // callback thread with 0 thread hops and 0 async state-machine allocations.
-                        state.WorkerOwned = true;
+                        // callback thread with 0 thread hops. Leave WorkerOwned=false so if a 2nd
+                        // concurrent reader arrives mid-fetch, a dedicated worker starts immediately!
+                        state.InlineActive = true;
                         state.LastPlannedEnd = aligned.End;
                         CancellationTokenSource inlineCts = state.RentCts();
                         inlineClaim = new InFlightClaim(aligned, inlineCts);
@@ -392,7 +394,11 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                 {
                     try
                     {
-                        int hr = _executor.TransferData(ctx, claim.Range.Start, rentedBuffer.AsMemory(0, localLength));
+                        int hr;
+                        lock (state.TransferSync)
+                        {
+                            hr = _executor.TransferData(ctx, claim.Range.Start, rentedBuffer.AsMemory(0, localLength));
+                        }
                         long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
 
                         _trace.Record(new HydrationEvent(
@@ -439,7 +445,11 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     if (localLength <= 0) continue;
                     try
                     {
-                        int hr = _executor.TransferData(ctx, slice.Start, rentedBuffer.AsMemory(localOffset, localLength));
+                        int hr;
+                        lock (state.TransferSync)
+                        {
+                            hr = _executor.TransferData(ctx, slice.Start, rentedBuffer.AsMemory(localOffset, localLength));
+                        }
                         _trace.Record(new HydrationEvent(
                             DateTimeOffset.UtcNow,
                             hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
@@ -472,19 +482,16 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             PinnedBufferPool.Return(rentedBuffer);
             lock (state.Sync)
             {
+                state.InlineActive = false;
                 state.InFlight.Subtract(claim.Range);
                 state.InFlightClaims.Remove(claim);
                 PruneServedRequestsLocked(state);
                 state.ReturnCts(claim.Cts);
 
-                if (!state.Retired && !state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
+                if (!state.WorkerOwned && !state.Retired && !state.ActiveDemand.FindFirstUncovered(state.InFlight).IsEmpty)
                 {
-                    // More demand arrived concurrently while we ran inline; keep WorkerOwned=true and hand off!
+                    state.WorkerOwned = true;
                     handedOff = true;
-                }
-                else
-                {
-                    state.WorkerOwned = false;
                 }
             }
 
@@ -727,7 +734,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     private async Task ProcessFileWorkOwnedAsync(FileHydrationState state, CancellationToken shutdownToken)
     {
         bool released = false;
-        var pipeline = new Queue<PipelinedChunk>(_pipelineDepth);
+        var pipeline = new List<PipelinedChunk>(_pipelineDepth);
 
         try
         {
@@ -802,7 +809,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                             claim.Cts.Token,
                             httpStamp);
 
-                    pipeline.Enqueue(new PipelinedChunk(
+                    pipeline.Add(new PipelinedChunk(
                         claim,
                         ctx,
                         rentedBuffer,
@@ -824,8 +831,71 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     return;
                 }
 
-                // 2. Await the head (lowest-offset) pipelined chunk and transfer in strict file order.
-                PipelinedChunk head = pipeline.Dequeue();
+                // 2. Pick any already-completed pipelined chunk whose contiguous predecessor is not
+                //    still pending (preserves strict in-order delivery within a sequential run while
+                //    eliminating head-of-line blocking across disjoint parallel stripes).
+                int readyIdx = -1;
+                for (int i = 0; i < pipeline.Count; i++)
+                {
+                    if (pipeline[i].ReadTask.IsCompleted && IsOrderEligible(pipeline, i))
+                    {
+                        readyIdx = i;
+                        break;
+                    }
+                }
+                if (readyIdx < 0)
+                {
+                    if (pipeline.Count == 1)
+                    {
+                        readyIdx = 0;
+                    }
+                    else
+                    {
+                        var eligibleIndices = new List<int>(pipeline.Count);
+                        var eligibleTasks = new List<Task<ChunkReadOutcome>>(pipeline.Count);
+                        for (int i = 0; i < pipeline.Count; i++)
+                        {
+                            if (IsOrderEligible(pipeline, i))
+                            {
+                                eligibleIndices.Add(i);
+                                eligibleTasks.Add(pipeline[i].ReadTask);
+                            }
+                        }
+                        if (eligibleTasks.Count == 1)
+                        {
+                            readyIdx = eligibleIndices[0];
+                        }
+                        else
+                        {
+                            Task<ChunkReadOutcome> done = await Task.WhenAny(eligibleTasks).ConfigureAwait(false);
+                            for (int k = 0; k < eligibleTasks.Count; k++)
+                            {
+                                if (ReferenceEquals(eligibleTasks[k], done))
+                                {
+                                    readyIdx = eligibleIndices[k];
+                                    break;
+                                }
+                            }
+                            if (readyIdx < 0) readyIdx = eligibleIndices[0];
+                        }
+                    }
+                }
+
+                static bool IsOrderEligible(List<PipelinedChunk> list, int idx)
+                {
+                    long start = list[idx].Claim.Range.Start;
+                    for (int j = 0; j < idx; j++)
+                    {
+                        if (list[j].Claim.Range.End == start)
+                        {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+
+                PipelinedChunk head = pipeline[readyIdx];
+                pipeline.RemoveAt(readyIdx);
                 try
                 {
                     ChunkReadOutcome outcome = await head.ReadTask.ConfigureAwait(false);
@@ -900,10 +970,14 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         {
                             try
                             {
-                                int hr = _executor.TransferData(
-                                    head.Context,
-                                    head.Claim.Range.Start,
-                                    head.Buffer.AsMemory(0, localLength));
+                                int hr;
+                                lock (state.TransferSync)
+                                {
+                                    hr = _executor.TransferData(
+                                        head.Context,
+                                        head.Claim.Range.Start,
+                                        head.Buffer.AsMemory(0, localLength));
+                                }
                                 long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
 
                                 _trace.Record(new HydrationEvent(
@@ -1000,7 +1074,11 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                     continue;
                                 }
 
-                                int hr = _executor.TransferData(target, part.Start, head.Buffer.AsMemory(localOffset, localLength));
+                                int hr;
+                                lock (state.TransferSync)
+                                {
+                                    hr = _executor.TransferData(target, part.Start, head.Buffer.AsMemory(localOffset, localLength));
+                                }
                                 long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
                                 if (IsRequestGone(hr))
                                 {
@@ -1044,7 +1122,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         {
             while (pipeline.Count > 0)
             {
-                PipelinedChunk orphan = pipeline.Dequeue();
+                int lastIdx = pipeline.Count - 1;
+                PipelinedChunk orphan = pipeline[lastIdx];
+                pipeline.RemoveAt(lastIdx);
                 try { orphan.Claim.Cts.Cancel(); } catch (ObjectDisposedException) { }
                 try { await orphan.ReadTask.ConfigureAwait(false); } catch { }
                 CompleteClaimCleanup(state, in orphan);
@@ -1475,6 +1555,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
         public long TransferKey { get; } = transferKey;
         public Lock Sync { get; } = new();
+        public Lock TransferSync { get; } = new();
         public TransferContext? LatestContext { get; set; } = initialContext;
         public long FileSize { get; set; } = initialContext?.FileSize ?? 0;
         public IntervalSet ActiveDemand { get; } = new();
@@ -1485,6 +1566,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public Dictionary<long, LiveRequest> LiveRequests { get; } = [];
 
         public bool WorkerOwned { get; set; }
+        public bool InlineActive { get; set; }
         public bool Retired { get; set; }
         public long LastPlannedEnd { get; set; } = -1;
         public int SequentialRunCount { get; set; }

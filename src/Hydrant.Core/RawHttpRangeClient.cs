@@ -22,6 +22,7 @@ public sealed class RawHttpRangeClient : IDisposable
     private readonly ConcurrentDictionary<string, byte[]> _requestPrefixCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
     private long _lastRttTicks;
+    private int _activePrefetchers;
     private int _disposed;
 
     public RawHttpRangeClient(string? bearerToken = null, int timeoutMs = 30_000)
@@ -96,6 +97,10 @@ public sealed class RawHttpRangeClient : IDisposable
             return streamedBytes;
         }
 
+        // Pre-launch parallel read-ahead IN PARALLEL with this first large read so WAN links
+        // (e.g. 40 ms Google Drive / S3 RTT) fetch the next 4–32 MiB in the exact same RTT!
+        PreLaunchReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, expectedStrongETag);
+
         ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
 
         int delayMs = 50;
@@ -120,11 +125,11 @@ public sealed class RawHttpRangeClient : IDisposable
                 int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
-                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus);
-                long reqElapsedTicks = Stopwatch.GetTimestamp() - reqStartTicks;
-                if (reqElapsedTicks > 0)
+                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks);
+                long ttfbTicks = firstByteTicks - reqStartTicks;
+                if (ttfbTicks > 0)
                 {
-                    Volatile.Write(ref _lastRttTicks, reqElapsedTicks);
+                    Volatile.Write(ref _lastRttTicks, ttfbTicks);
                 }
                 if (retryStatus != 0)
                 {
@@ -185,7 +190,7 @@ public sealed class RawHttpRangeClient : IDisposable
         }
     }
 
-    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 1024 * 1024)
+    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 2 * 1024 * 1024)
     {
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp)
         {
@@ -257,10 +262,12 @@ public sealed class RawHttpRangeClient : IDisposable
         Span<byte> destination,
         string? expectedStrongETag,
         out bool keepAlive,
-        out int retryStatus)
+        out int retryStatus,
+        out long firstByteTicks)
     {
         keepAlive = true;
         retryStatus = 0;
+        firstByteTicks = 0;
 
         byte[] hdr = conn.HdrBuf;
         int filled = 0;
@@ -283,9 +290,11 @@ public sealed class RawHttpRangeClient : IDisposable
             if (!stampedFirstByte)
             {
                 stampedFirstByte = true;
+                long now = Stopwatch.GetTimestamp();
+                firstByteTicks = now;
                 if (HttpTimingStamp.Current is { } stamp && stamp.FirstByteTicks == 0)
                 {
-                    stamp.FirstByteTicks = Stopwatch.GetTimestamp();
+                    stamp.FirstByteTicks = now;
                 }
             }
             filled += n;
@@ -488,11 +497,11 @@ public sealed class RawHttpRangeClient : IDisposable
                 int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
-                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus);
-                long reqElapsedTicks = Stopwatch.GetTimestamp() - reqStartTicks;
-                if (reqElapsedTicks > 0)
+                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks);
+                long ttfbTicks = firstByteTicks - reqStartTicks;
+                if (ttfbTicks > 0)
                 {
-                    Volatile.Write(ref _lastRttTicks, reqElapsedTicks);
+                    Volatile.Write(ref _lastRttTicks, ttfbTicks);
                 }
                 if (retryStatus != 0)
                 {
@@ -593,16 +602,120 @@ public sealed class RawHttpRangeClient : IDisposable
             return true;
         }
 
+        if (prefetcher.HasFailed)
+        {
+            lock (tracker.Sync)
+            {
+                if (ReferenceEquals(matchedCursor.ActivePrefetcher, prefetcher))
+                {
+                    matchedCursor.ActivePrefetcher = null;
+                    matchedCursor.ConsecutiveHits = 0;
+                }
+            }
+            prefetcher.Dispose();
+        }
+        return false;
+    }
+
+    private void PreLaunchReadAhead(
+        SeqTracker tracker,
+        Uri url,
+        EndpointKey endpoint,
+        byte[] prefix,
+        long offset,
+        int requestedLength,
+        string? expectedStrongETag)
+    {
+        if (requestedLength < 256 * 1024 || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
+        bool isWan = rttMs >= 8.0;
+        // On offset 0 (cold sequential file start) or ANY large read on a true WAN link (TTFB >= 8 ms),
+        // pre-launch lookahead immediately in parallel with the first chunk to eliminate an entire RTT.
+        if (offset != 0 && !isWan)
+        {
+            return;
+        }
+
+        long nextOffset = offset + requestedLength;
+        ParallelReadAhead? evictedPrefetcher = null;
+
         lock (tracker.Sync)
         {
-            if (ReferenceEquals(matchedCursor.ActivePrefetcher, prefetcher))
+            int activePrefetchers = 0;
+            for (int i = 0; i < tracker.Cursors.Count; i++)
             {
-                matchedCursor.ActivePrefetcher = null;
-                matchedCursor.ConsecutiveHits = 0;
+                StreamCursor c = tracker.Cursors[i];
+                if (c.ActivePrefetcher is { } p)
+                {
+                    activePrefetchers++;
+                    if (p.CanServe(nextOffset, expectedStrongETag))
+                    {
+                        return; // Already covered by an active prefetcher
+                    }
+                }
             }
+
+            if (offset == 0 && activePrefetchers > 0)
+            {
+                return;
+            }
+
+            if (tracker.Cursors.Count >= SeqTracker.MaxCursors)
+            {
+                int oldestIdx = 0;
+                long oldestTick = tracker.Cursors[0].LastAccessTick;
+                for (int i = 1; i < tracker.Cursors.Count; i++)
+                {
+                    if (tracker.Cursors[i].LastAccessTick < oldestTick)
+                    {
+                        oldestTick = tracker.Cursors[i].LastAccessTick;
+                        oldestIdx = i;
+                    }
+                }
+                evictedPrefetcher = tracker.Cursors[oldestIdx].ActivePrefetcher;
+                tracker.Cursors.RemoveAt(oldestIdx);
+            }
+
+            int slotSize;
+            int numSlots;
+            if (offset == 0)
+            {
+                // Cold start at byte 0: fetch 8 x 4 MiB = 32 MiB in 1 RTT on WAN (or first request),
+                // or 2-4 x 2 MiB on known-fast localhost.
+                bool likelyWan = isWan || rttMs == 0;
+                slotSize = likelyWan ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+                numSlots = likelyWan ? 8 : (Volatile.Read(ref _activePrefetchers) >= 4 ? 2 : 4);
+            }
+            else
+            {
+                // Cold non-zero WAN stripe (e.g. 8 parallel threads each reading 4 MiB):
+                // fetch 1 x 3 MiB right after the 1 MiB initial read -> 4 MiB total in 1 RTT with zero overlap!
+                slotSize = 3 * 1024 * 1024;
+                numSlots = 1;
+            }
+            var fresh = new StreamCursor
+            {
+                LastEnd = nextOffset,
+                ConsecutiveHits = 2,
+                LastAccessTick = Environment.TickCount64,
+                ActivePrefetcher = new ParallelReadAhead(
+                    this,
+                    url,
+                    endpoint,
+                    prefix,
+                    nextOffset,
+                    expectedStrongETag,
+                    slotSize,
+                    numSlots),
+            };
+            tracker.Cursors.Add(fresh);
         }
-        prefetcher.Dispose();
-        return false;
+
+        evictedPrefetcher?.Dispose();
     }
 
     private void RecordSequentialProgress(
@@ -621,7 +734,7 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
-        bool isWan = rttMs >= 5.0;
+        bool isWan = rttMs >= 8.0;
         ParallelReadAhead? evictedPrefetcher = null;
 
         lock (tracker.Sync)
@@ -649,7 +762,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 if (cursor.ConsecutiveHits >= 2 && cursor.ActivePrefetcher is null)
                 {
                     int slotSize = isWan ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
-                    int numSlots = activePrefetchers == 0 ? 6 : 2;
+                    int numSlots = activePrefetchers == 0 && (isWan || Volatile.Read(ref _activePrefetchers) < 4) ? 6 : 2;
                     cursor.ActivePrefetcher = new ParallelReadAhead(
                         this,
                         url,
@@ -802,6 +915,7 @@ public sealed class RawHttpRangeClient : IDisposable
             _slotSize = slotSize;
             _numSlots = numSlots;
             _slots = new Slot[numSlots];
+            Interlocked.Increment(ref owner._activePrefetchers);
 
             for (int i = 0; i < _numSlots; i++)
             {
@@ -810,6 +924,9 @@ public sealed class RawHttpRangeClient : IDisposable
                 DispatchFetch(slot, startOffset + (long)i * _slotSize);
             }
         }
+
+        private volatile bool _hasFailed;
+        public bool HasFailed => _hasFailed;
 
         public bool CanServe(long offset, string? expectedStrongETag)
         {
@@ -822,8 +939,8 @@ public sealed class RawHttpRangeClient : IDisposable
                 return false;
             }
             long block = (offset - _baseOffset) / _slotSize;
-            long cursor = Volatile.Read(ref _cursorBlock);
-            return block >= cursor && block < cursor + _numSlots;
+            long blockStart = _baseOffset + block * _slotSize;
+            return _slots[block % _numSlots].MatchesBlock(blockStart);
         }
 
         public bool TryRead(long offset, Span<byte> destination, CancellationToken cancellationToken, out int totalCopied)
@@ -870,7 +987,10 @@ public sealed class RawHttpRangeClient : IDisposable
                     curOff += take;
                     remaining -= take;
 
-                    exhaustedSlot = (inSlotOffset + take) >= _slotSize;
+                    bool allConsumed = slot.RecordConsumedAndCheckExhausted(take, _slotSize);
+                    bool inOrderTail = (inSlotOffset + take) >= _slotSize &&
+                                       block == Volatile.Read(ref _cursorBlock);
+                    exhaustedSlot = allConsumed || inOrderTail;
                     if (validLen < _slotSize && (inSlotOffset + take) >= validLen)
                     {
                         // Short slot = EOF reached
@@ -884,7 +1004,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
                 if (exhaustedSlot && !_disposed)
                 {
-                    Volatile.Write(ref _cursorBlock, block + 1);
+                    Interlocked.CompareExchange(ref _cursorBlock, block + 1, block);
                     long nextBlockStart = blockStart + (long)_numSlots * _slotSize;
                     DispatchFetch(slot, nextBlockStart);
                 }
@@ -931,10 +1051,12 @@ public sealed class RawHttpRangeClient : IDisposable
             catch (CloudStoreException ex) when (ex.CloudStatusCode == CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC)
             {
                 // 416 at EOF or ETag mismatch: fail slot so caller falls back cleanly
+                _hasFailed = true;
                 slot.CompleteFetch(startOffset, failed: true, validLen: 0);
             }
             catch
             {
+                _hasFailed = true;
                 slot.CompleteFetch(startOffset, failed: true, validLen: 0);
             }
         }
@@ -946,6 +1068,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 return;
             }
             _disposed = true;
+            Interlocked.Decrement(ref _owner._activePrefetchers);
             for (int i = 0; i < _numSlots; i++)
             {
                 _slots[i].Dispose();
@@ -958,9 +1081,27 @@ public sealed class RawHttpRangeClient : IDisposable
             private readonly object _monitor = new();
             private long _startOffset = -1;
             private int _validLen;
+            private int _consumedBytes;
             private int _state; // 0 = idle, 1 = filling, 2 = ready, 3 = failed
             private int _refs = 1; // 1 for Dispose; +1 per in-flight fetch or active reader
             private bool _disposed;
+
+            public bool MatchesBlock(long expectedStart)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                if (Volatile.Read(ref _startOffset) != expectedStart)
+                {
+                    return false;
+                }
+                int st = Volatile.Read(ref _state);
+                return st == 1 || st == 2;
+            }
+
+            public bool RecordConsumedAndCheckExhausted(int bytes, int slotSize)
+                => Interlocked.Add(ref _consumedBytes, bytes) >= slotSize;
 
             public bool BeginFetch(long startOffset)
             {
@@ -972,6 +1113,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     }
                     _startOffset = startOffset;
                     _validLen = 0;
+                    _consumedBytes = 0;
                     _state = 1;
                     _refs++;
                     return true;

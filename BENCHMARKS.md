@@ -68,10 +68,13 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 | Tool | Parallel Single File (`8×32 MB`) | Parallel Multi-File (`8×32 MB`) | 200 Small Files (`64 KB`, 8T) | 40 ms WAN Seq (`32 MB`) | 40 ms WAN Parallel (`8×4 MB`) | Peak RAM (MB) | Local CPU (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Hydrant (`progressive --streaming`)** | **1,656.2 MB/s** | 1,464.3 MB/s | **39.5 ms** | 222.2 MB/s | 164.8 MB/s | **172.3** | **1,094** |
-| **Hydrant (`partial`, persistent NTFS)** | 648.2 MB/s | 989.2 MB/s | **39.7 ms** | 177.2 MB/s | 133.1 MB/s | 173.1 | 1,469 |
-| `rclone`, no cache (`WinFsp`) | 2,065.3 MB/s | 1,501.0 MB/s | 34.3 ms | 309.4 MB/s | 248.4 MB/s | 175.3 | 1,781 |
-| `rclone`, full cache (`WinFsp`) | 1,182.1 MB/s | 1,783.9 MB/s | 99.8 ms | 314.1 MB/s | 492.9 MB/s | 246.3 | 2,188 |
+| **Hydrant (`progressive --streaming`)** | **1,548.4 MB/s** | 1,609.7 MB/s | **37.7 ms** | **426.2 MB/s** | 237.7 MB/s | **141.0** | **891** |
+| **Hydrant (`partial`, persistent NTFS)** | 611.8 MB/s | 1,015.4 MB/s | **40.0 ms** | **333.7 MB/s** | 183.8 MB/s | **123.9** | 1,594 |
+| `rclone`, no cache (`WinFsp`) | 2,111.8 MB/s | 2,026.0 MB/s | 67.2 ms | 315.9 MB/s | 248.8 MB/s | 123.0 | 1,375 |
+| `rclone`, full cache (`WinFsp`) | 1,163.6 MB/s | 1,821.8 MB/s | 94.9 ms | 307.6 MB/s | 432.1 MB/s | 247.8 | 1,906 |
+
+- **40 ms WAN Sequential (`426.2 MB/s`):** **+35% faster than `rclone-off` (`315.9 MB/s`) and +38.6% faster than `rclone-full` (`307.6 MB/s`)** — even persistent NTFS `hydrant-partial` (`333.7 MB/s`) beats both `rclone` modes over a 40 ms cloud link, driven by TTFB-aware parallel read-ahead pre-launch (`8 × 4 MiB` in the first RTT) and per-slot consumed-byte tracking so parallel readers never evict sibling slots prematurely.
+- **200 Small Files (`37.7 ms`) & CPU/RAM efficiency:** **1.8× faster than `rclone-off` (`67.2 ms`) and 2.5× faster than `rclone-full` (`94.9 ms`)**, while using **35% less CPU than `rclone-off` (`891 ms` vs `1,375 ms`)**, **2.1× less CPU than `rclone-full` (`1,906 ms`)**, and **43% less Peak RAM than `rclone-full` (`141.0 MB` vs `247.8 MB`)**.
 
 *Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1).*
 

@@ -142,6 +142,7 @@ This is the hardest phase, and it should start with design notes and a prototype
 | Write-back to S3-compatible storage for new and changed files | L | Needs Windows |
 | Conflict handling that keeps both copies and tells the user | L | Needs Windows |
 | Explorer polish: thumbnails, custom states, "Always keep on this device" | M | Needs Windows |
+| Native Windows 11 `.NET 11` desktop GUI (experimental separate local fork, unpublished): customize mount drive name, custom `.ico` drive icon, and drive letter assignment alongside live mount telemetry | L | Kept local in a separate experimental fork until ready. **Needs Windows** |
 
 ---
 

@@ -116,6 +116,27 @@ public sealed class IntervalSet
         return changed;
     }
 
+    public bool Intersects(ByteRange range)
+    {
+        if (range.IsEmpty || _ranges.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _ranges.Count; i++)
+        {
+            if (_ranges[i].Overlaps(range))
+            {
+                return true;
+            }
+            if (_ranges[i].Start >= range.End)
+            {
+                break;
+            }
+        }
+        return false;
+    }
+
     public List<ByteRange> Intersect(ByteRange range)
     {
         var result = new List<ByteRange>();
