@@ -39,7 +39,7 @@ FAINT = (74, 71, 92)        # decoration only, never text
 LINE = (44, 42, 58)
 TRACK = (28, 27, 38)
 PURPLE = (151, 128, 229)    # .NET purple, lightened for a dark background
-ACCENT = (230, 52, 62)      # hydrant red; only used for bytes that are on disk
+ACCENT = (255, 51, 71)      # hydrant red; only used for bytes that are on disk
 RADIUS = 6
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -203,7 +203,7 @@ def scene_file(c, t):
         bx = BAR_X0 + (BAR_X1 - BAR_X0) * off / FILE_SIZE
         h = (BAR_H - 8) * g * (1 - drain)
         if h > 0.2:
-            c.rect(bx - 1.5, y + BAR_H - 4 - h, bx + 1.5, y + BAR_H - 4, fill=fade(ACCENT, a), r=1)
+            c.rect(bx - 2, y + BAR_H - 4 - h, bx + 2, y + BAR_H - 4, fill=fade(ACCENT, a), r=1)
 
     # Log: newest line at the bottom, earlier lines ease upward.
     top, step, rows = 372, 30, 8
@@ -352,7 +352,7 @@ def main():
                         "-tune", "animation", "-r", str(FPS), "-movflags", "+faststart", mp4],
                        check=True)
         vf = ("fps=30,scale=960:-1:flags=lanczos,split[a][b];"
-              "[a]palettegen=max_colors=64:stats_mode=diff[p];"
+              "[a]palettegen=max_colors=128:stats_mode=full[p];"
               "[b][p]paletteuse=dither=none:diff_mode=rectangle")
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", mp4, "-vf", vf,
                         "-loop", "0", gif], check=True)
