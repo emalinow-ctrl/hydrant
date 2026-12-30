@@ -328,7 +328,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
             return;
         }
         _selfHandle = GCHandle.Alloc(this);
-        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[8];
+        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[12];
         int idx = 0;
         callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
@@ -353,12 +353,20 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
                 Callback = CfCallbackBridge.ValidateDataPtr,
             };
         }
-        if (_onFileClosed is not null)
+        if (_onFileClosed is not null || _changes.HasSubscribers)
         {
             callbacks[idx++] = new CF_CALLBACK_REGISTRATION
             {
                 Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
                 Callback = CfCallbackBridge.CloseCompletionPtr,
+            };
+        }
+        if (_changes.HasSubscribers)
+        {
+            callbacks[idx++] = new CF_CALLBACK_REGISTRATION
+            {
+                Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION,
+                Callback = CfCallbackBridge.RenameCompletionPtr,
             };
         }
         if (_lazyTreeEnabled)
@@ -658,6 +666,35 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
                     null,
                     DateTime.UtcNow.Ticks));
             }
+        }
+    }
+
+    public unsafe void OnRenameCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_RENAME_COMPLETION parameters)
+    {
+        if (!_changes.HasSubscribers)
+        {
+            return;
+        }
+
+        // NormalizedPath is where the file is now; SourcePath is where it was. A move into or out of the
+        // sync root resolves only one side: record it as the delete or the close of a new file it is to the root.
+        string? volDos = info.VolumeDosName != null ? Marshal.PtrToStringUni((nint)info.VolumeDosName) : null;
+        string? newPath = info.NormalizedPath != null ? Marshal.PtrToStringUni((nint)info.NormalizedPath) : null;
+        string? oldPath = parameters.SourcePath != null ? Marshal.PtrToStringUni((nint)parameters.SourcePath) : null;
+        bool hasOld = LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, oldPath, out string oldRel);
+        bool hasNew = LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, newPath, out string newRel);
+        long now = DateTime.UtcNow.Ticks;
+        if (hasOld && hasNew)
+        {
+            _changes.Publish(new HostChange(HostChangeKind.Renamed, IVfsHost.NormalizeRelativePath(oldRel), IVfsHost.NormalizeRelativePath(newRel), now));
+        }
+        else if (hasOld)
+        {
+            _changes.Publish(new HostChange(HostChangeKind.Deleted, IVfsHost.NormalizeRelativePath(oldRel), null, now));
+        }
+        else if (hasNew)
+        {
+            _changes.Publish(new HostChange(HostChangeKind.Closed, IVfsHost.NormalizeRelativePath(newRel), null, now));
         }
     }
 

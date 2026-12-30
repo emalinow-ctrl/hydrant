@@ -395,7 +395,7 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
         return inflated;
     }
 
-    private static int FindEocdOffset(ReadOnlySpan<byte> tail)
+    internal static int FindEocdOffset(ReadOnlySpan<byte> tail)
     {
         for (int i = tail.Length - 22; i >= 0; i--)
         {
@@ -419,7 +419,7 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
         return -1;
     }
 
-    private static List<RemoteZipEntryInfo> ParseCentralDirectory(Uri zipUrl, ReadOnlySpan<byte> cd)
+    internal static List<RemoteZipEntryInfo> ParseCentralDirectory(Uri zipUrl, ReadOnlySpan<byte> cd)
     {
         var list = new List<RemoteZipEntryInfo>();
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -460,6 +460,12 @@ public sealed class RemoteZipBlobStore : IBlobStore, IDisposable
             }
 
             pos = headerEnd;
+
+            // A ZIP64 field above long.MaxValue reads as negative; such an entry cannot be served.
+            if (uncompSize < 0 || compSize < 0 || localOffset < 0)
+            {
+                continue;
+            }
 
             // Skip directory entries and unsafe relative paths
             if (string.IsNullOrWhiteSpace(rawName) || rawName.EndsWith('/') || rawName.EndsWith('\\'))

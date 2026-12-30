@@ -96,6 +96,12 @@ public sealed class ControlPlaneServer : IDisposable
 {
     public const string DefaultPipeName = "hydrant-ctl";
 
+    /// <summary>Largest request line the server reads. Every real command is far smaller.</summary>
+    public const int MaxRequestBytes = 64 * 1024;
+
+    /// <summary>How long a connected client has to send its whole request line.</summary>
+    public static readonly TimeSpan RequestReadTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string _pipeName;
     private readonly IControlPlaneHandler _handler;
     private readonly CancellationTokenSource _cts = new();
@@ -142,9 +148,18 @@ public sealed class ControlPlaneServer : IDisposable
                     await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
                     next = CreateServerInstance();
 
-                    using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
-                    string? rawLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                    string responseJson = DispatchLine(rawLine);
+                    string responseJson;
+                    using (var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        // One client at a time is served, so a client that never finishes its line must not hold the pipe.
+                        readTimeout.CancelAfter(RequestReadTimeout);
+                        BoundedLine request = await ReadBoundedLineAsync(server, MaxRequestBytes, readTimeout.Token).ConfigureAwait(false);
+                        responseJson = request.TooLong
+                            ? JsonSerializer.Serialize(
+                                new ControlActionDto { Ok = false, Action = string.Empty, Message = $"IPC request is larger than {MaxRequestBytes} bytes." },
+                                ControlPlaneJsonContext.Default.ControlActionDto)
+                            : DispatchLine(request.Line);
+                    }
                     byte[] respBytes = Encoding.UTF8.GetBytes(responseJson + "\n");
                     await server.WriteAsync(respBytes, ct).ConfigureAwait(false);
                     await server.FlushAsync(ct).ConfigureAwait(false);
@@ -183,6 +198,48 @@ public sealed class ControlPlaneServer : IDisposable
             if (next is not null)
             {
                 await next.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>A request line read with a size cap. <see cref="Line"/> is null when the client closed before sending anything.</summary>
+    public readonly record struct BoundedLine(string? Line, bool TooLong);
+
+    /// <summary>
+    /// Reads UTF-8 bytes up to the first newline, stopping once <paramref name="maxBytes"/> have arrived without one,
+    /// so a hostile client cannot make the server buffer an unbounded line.
+    /// </summary>
+    public static async Task<BoundedLine> ReadBoundedLineAsync(Stream stream, int maxBytes, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxBytes, 1);
+        byte[] buffer = new byte[Math.Min(maxBytes + 1, 4096)];
+        using var collected = new MemoryStream();
+        while (true)
+        {
+            int n = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (n == 0)
+            {
+                return collected.Length == 0
+                    ? new BoundedLine(null, false)
+                    : new BoundedLine(Encoding.UTF8.GetString(collected.GetBuffer(), 0, (int)collected.Length), false);
+            }
+            int nl = Array.IndexOf(buffer, (byte)'\n', 0, n);
+            int take = nl >= 0 ? nl : n;
+            if (collected.Length + take > maxBytes)
+            {
+                return new BoundedLine(null, true);
+            }
+            collected.Write(buffer, 0, take);
+            if (nl >= 0)
+            {
+                int len = (int)collected.Length;
+                byte[] raw = collected.GetBuffer();
+                if (len > 0 && raw[len - 1] == (byte)'\r')
+                {
+                    len--;
+                }
+                return new BoundedLine(Encoding.UTF8.GetString(raw, 0, len), false);
             }
         }
     }

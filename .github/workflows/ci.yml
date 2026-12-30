@@ -67,6 +67,13 @@ jobs:
           $exe = Get-Item "artifacts/${{ matrix.rid }}/hydrant.exe"
           Write-Host "NativeAOT (${{ matrix.rid }}): $($exe.Length) bytes ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
 
+      - name: Sync journal crash test (kill the writer at random points)
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          & .\artifacts\win-x64\hydrant.exe journal-crash-test --rounds 50
+          if ($LASTEXITCODE -ne 0) { throw "journal-crash-test lost acknowledged appends" }
+
       - name: Setup MSVC x64 for Windows SDK <cfapi.h> ABI Proof
         if: matrix.rid == 'win-x64'
         uses: ilammy/msvc-dev-cmd@v1

@@ -114,6 +114,9 @@ public enum JournalRecordKind : byte
     Committed = 7,
     RemoteChanged = 8,
     Conflict = 9,
+
+    /// <summary>Changes may have been missed (the USN journal wrapped or was recreated); the sync root must be rescanned.</summary>
+    RescanNeeded = 10,
 }
 
 /// <summary>
