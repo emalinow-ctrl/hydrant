@@ -524,6 +524,7 @@ internal static class Program
                 streamingAllowed: streamingAllowed);
             FileSyncJournal? journal = null;
             ChangeJournalRecorder? journalRecorder = null;
+            UsnBackstopTimer? usnBackstop = null;
             string? journalDir = FindOptionValue(args, "--journal");
             if (journalDir is not null)
             {
@@ -535,6 +536,8 @@ internal static class Program
                     string torn = journal.RecoveredTornBytes > 0 ? $", recovered from an interrupted write ({journal.RecoveredTornBytes} B cut)" : string.Empty;
                     Console.WriteLine($"Recording changes to the sync journal in '{journalDir}' (next LSN {journal.NextLsn}{torn}).");
                 }
+
+                usnBackstop = UsnBackstopTimer.Start(syncRoot, Path.GetFullPath(journalDir), journal, useTui ? null : Console.WriteLine);
             }
 
             provider.RegisterAndPopulate(manifest);
@@ -579,6 +582,7 @@ internal static class Program
                 ShellBinding = shellBinding,
                 OwnedBackend = ownedBackend,
                 JournalRecorder = journalRecorder,
+                UsnBackstop = usnBackstop,
                 Journal = journal,
             };
         }
