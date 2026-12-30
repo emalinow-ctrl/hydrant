@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.Versioning;
 using Microsoft.Win32;
 
@@ -68,11 +69,15 @@ internal static class DoctorCommand
             failures++;
         }
 
-        // 4. CldFlt service registration
+        // 4. CldFlt service registration + driver version
         int? cldFltStart = ReadRegDword(@"SYSTEM\CurrentControlSet\Services\CldFlt", "Start");
+        string cldFltPath = Path.Combine(Environment.SystemDirectory, "drivers", "cldflt.sys");
+        string cldFltVer = File.Exists(cldFltPath)
+            ? (FileVersionInfo.GetVersionInfo(cldFltPath).FileVersion ?? "unknown")
+            : "missing";
         if (cldFltStart is not null && cldFltStart != 4)
         {
-            Pass($"cldflt.sys kernel filter registered (Start={cldFltStart})");
+            Pass($"cldflt.sys kernel filter registered (Start={cldFltStart}, version={cldFltVer})");
         }
         else if (cldFltStart == 4)
         {
