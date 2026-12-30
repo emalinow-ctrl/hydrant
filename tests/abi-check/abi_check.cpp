@@ -80,6 +80,8 @@ int main()
     std::printf("offsetof.CF_CALLBACK_PARAMETERS.ValidateData=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, ValidateData));
     std::printf("offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, FetchPlaceholders));
     std::printf("offsetof.CF_CALLBACK_PARAMETERS.CloseCompletion=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, CloseCompletion));
+    std::printf("offsetof.CF_CALLBACK_PARAMETERS.RenameCompletion=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, RenameCompletion));
+    std::printf("offsetof.CF_CALLBACK_PARAMETERS.RenameCompletion.SourcePath=%zu\n", offsetof(CF_CALLBACK_PARAMETERS, RenameCompletion.SourcePath));
     std::printf("offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders=%zu\n", offsetof(CF_OPERATION_PARAMETERS, TransferPlaceholders));
 
     std::printf("sizeof.CF_FILE_RANGE=%zu\n", sizeof(CF_FILE_RANGE));

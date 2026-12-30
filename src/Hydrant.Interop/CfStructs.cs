@@ -173,6 +173,15 @@ public struct CF_CALLBACK_CLOSE_COMPLETION
     public CF_CALLBACK_CLOSE_COMPLETION_FLAGS Flags;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct CF_CALLBACK_RENAME_COMPLETION
+{
+    public CF_CALLBACK_RENAME_COMPLETION_FLAGS Flags;
+
+    /// <summary>The file's path before the rename, relative to its volume like <c>CF_CALLBACK_INFO.NormalizedPath</c>.</summary>
+    public char* SourcePath;
+}
+
 [StructLayout(LayoutKind.Explicit)]
 public struct CF_CALLBACK_PARAMETERS
 {
@@ -193,6 +202,9 @@ public struct CF_CALLBACK_PARAMETERS
 
     [FieldOffset(8)]
     public CF_CALLBACK_CLOSE_COMPLETION CloseCompletion;
+
+    [FieldOffset(8)]
+    public CF_CALLBACK_RENAME_COMPLETION RenameCompletion;
 
     [FieldOffset(8)]
     public CF_CALLBACK_DEHYDRATE Dehydrate;
@@ -458,6 +470,8 @@ public static unsafe class CfAbi
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.ValidateData={Off(&cbp, &cbp.ValidateData)}");
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.FetchPlaceholders={Off(&cbp, &cbp.FetchPlaceholders)}");
         lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.CloseCompletion={Off(&cbp, &cbp.CloseCompletion)}");
+        lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.RenameCompletion={Off(&cbp, &cbp.RenameCompletion)}");
+        lines.Add($"offsetof.CF_CALLBACK_PARAMETERS.RenameCompletion.SourcePath={Off(&cbp, &cbp.RenameCompletion.SourcePath)}");
         lines.Add($"offsetof.CF_OPERATION_PARAMETERS.TransferPlaceholders={Off(&cop, &cop.TransferPlaceholders)}");
 
         lines.Add($"sizeof.CF_FILE_RANGE={sizeof(CF_FILE_RANGE)}");
