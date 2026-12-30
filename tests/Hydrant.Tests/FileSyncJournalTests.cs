@@ -207,16 +207,7 @@ public sealed class FileSyncJournalAccessTests
             Assert.True(Directory.Exists(dir));
             if (OperatingSystem.IsWindows())
             {
-                var security = new DirectoryInfo(dir).GetAccessControl();
-                Assert.True(security.AreAccessRulesProtected);
-                var rules = security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
-                    .Cast<System.Security.AccessControl.FileSystemAccessRule>()
-                    .Select(r => r.IdentityReference.Value)
-                    .ToHashSet();
-                using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
-                Assert.Contains(me.User!.Value, rules);
-                Assert.Contains("S-1-5-18", rules);
-                Assert.Equal(2, rules.Count);
+                AssertWindowsFolderIsPrivate(dir);
             }
             else
             {
@@ -228,5 +219,22 @@ public sealed class FileSyncJournalAccessTests
         {
             try { Directory.Delete(Path.GetDirectoryName(dir)!, recursive: true); } catch { }
         }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void AssertWindowsFolderIsPrivate(string dir)
+    {
+        var security = new DirectoryInfo(dir).GetAccessControl();
+        Assert.True(security.AreAccessRulesProtected);
+        var rules = new HashSet<string>();
+        foreach (System.Security.AccessControl.FileSystemAccessRule rule in
+            security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+        {
+            rules.Add(rule.IdentityReference.Value);
+        }
+        using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
+        Assert.Contains(me.User!.Value, rules);
+        Assert.Contains("S-1-5-18", rules);
+        Assert.Equal(2, rules.Count);
     }
 }
