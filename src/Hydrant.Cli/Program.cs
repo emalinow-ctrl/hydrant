@@ -292,7 +292,7 @@ internal static class Program
                     throw new InvalidOperationException("Signature verification failed.");
                 }
                 string? token = FindOptionValue(args, "--token");
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "raw"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.Http)));
                 HttpRangeBlobStore store = File.Exists(source)
                     ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token, clientMode: httpClientMode).GetAwaiter().GetResult()
                     : Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
@@ -316,7 +316,7 @@ internal static class Program
                 string? token = FindOptionValue(args, "--token");
                 string? endpointRaw = FindOptionValue(args, "--endpoint");
                 Uri? endpoint = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "http2"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.HuggingFace)));
                 var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(repoId, repoType, revision, token, endpoint, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
@@ -337,7 +337,7 @@ internal static class Program
                 string? tokenFile = FindOptionValue(args, "--token-file");
                 string? endpointRaw = FindOptionValue(args, "--endpoint");
                 Uri? apiBase = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "raw"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.GoogleDrive)));
 
                 string accessToken = GoogleDriveBlobStore.ResolveAccessTokenAsync(
                     tokenArg, oauthClient, oauthSecret, tokenFile, Console.Out).GetAwaiter().GetResult();
@@ -412,7 +412,7 @@ internal static class Program
                 {
                     throw new ArgumentException("Missing S3 credentials (--access-key/--secret-key or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY).");
                 }
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "http2"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.S3)));
                 var store = S3Mount.OpenAsync(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
