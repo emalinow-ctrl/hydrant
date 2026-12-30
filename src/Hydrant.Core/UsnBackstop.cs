@@ -18,7 +18,7 @@ public readonly record struct UsnCatchUpResult(int RecordsRead, int ChangesRecor
 /// mounts rely on the Cloud Files notices alone.
 /// </remarks>
 [SupportedOSPlatform("windows")]
-public sealed unsafe partial class UsnBackstop : IDisposable
+public sealed partial class UsnBackstop : IDisposable
 {
     public const string Detail = "usn";
 
@@ -61,7 +61,7 @@ public sealed unsafe partial class UsnBackstop : IDisposable
     public bool Unprivileged => _readFsctl == FsctlReadUnprivilegedUsnJournal;
 
     /// <summary>Opens the backstop for <paramref name="syncRoot"/>, or returns null with the reason when the USN journal cannot be read.</summary>
-    public static UsnBackstop? Open(string syncRoot, string cursorDir, ISyncJournal journal, out string? unavailableReason)
+    public static unsafe UsnBackstop? Open(string syncRoot, string cursorDir, ISyncJournal journal, out string? unavailableReason)
     {
         ArgumentNullException.ThrowIfNull(journal);
         unavailableReason = null;
@@ -206,7 +206,7 @@ public sealed unsafe partial class UsnBackstop : IDisposable
         return rel;
     }
 
-    private string? PathFromFileId(UInt128 id)
+    private unsafe string? PathFromFileId(UInt128 id)
     {
         FILE_ID_DESCRIPTOR desc = default;
         desc.Size = (uint)sizeof(FILE_ID_DESCRIPTOR);
@@ -228,7 +228,7 @@ public sealed unsafe partial class UsnBackstop : IDisposable
         }
     }
 
-    private static string? FinalPath(nint handle)
+    private static unsafe string? FinalPath(nint handle)
     {
         char* buf = stackalloc char[1024];
         uint n = GetFinalPathNameByHandleW(handle, buf, 1024, 0);
@@ -243,7 +243,7 @@ public sealed unsafe partial class UsnBackstop : IDisposable
 
     private readonly record struct JournalInfo(ulong JournalId, long FirstUsn, long NextUsn);
 
-    private static bool TryQuery(SafeHandleWrapper volume, out JournalInfo info, out int error)
+    private static unsafe bool TryQuery(SafeHandleWrapper volume, out JournalInfo info, out int error)
     {
         info = default;
         byte* outBuf = stackalloc byte[80];
@@ -261,7 +261,7 @@ public sealed unsafe partial class UsnBackstop : IDisposable
         return true;
     }
 
-    private bool TryRead(long startUsn, ulong journalId, byte[] buffer, out int got, out int error)
+    private unsafe bool TryRead(long startUsn, ulong journalId, byte[] buffer, out int got, out int error)
     {
         // READ_USN_JOURNAL_DATA_V1: StartUsn, ReasonMask, ReturnOnlyOnClose, Timeout, BytesToWaitFor, UsnJournalID,
         // MinMajorVersion, MaxMajorVersion. Versions 2 and 3 cover NTFS and ReFS.
@@ -323,17 +323,17 @@ public sealed unsafe partial class UsnBackstop : IDisposable
     }
 
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    private static partial nint CreateFileW(string name, uint access, uint share, void* security, uint disposition, uint flags, nint template);
+    private static unsafe partial nint CreateFileW(string name, uint access, uint share, void* security, uint disposition, uint flags, nint template);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DeviceIoControl(nint device, uint code, void* inBuf, uint inSize, void* outBuf, uint outSize, out uint returned, void* overlapped);
+    private static unsafe partial bool DeviceIoControl(nint device, uint code, void* inBuf, uint inSize, void* outBuf, uint outSize, out uint returned, void* overlapped);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial nint OpenFileById(nint volumeHint, FILE_ID_DESCRIPTOR* id, uint access, uint share, void* security, uint flags);
+    private static unsafe partial nint OpenFileById(nint volumeHint, FILE_ID_DESCRIPTOR* id, uint access, uint share, void* security, uint flags);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial uint GetFinalPathNameByHandleW(nint file, char* path, uint chars, uint flags);
+    private static unsafe partial uint GetFinalPathNameByHandleW(nint file, char* path, uint chars, uint flags);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
