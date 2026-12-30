@@ -51,6 +51,7 @@ Administrator or kernel-level attackers are out of scope.
 | Another local user drives the control pipe | Pipe created with `CurrentUserOnly` | In place |
 | Oversized or never-ending control message | Requests capped at 64 KiB; a client has 5 seconds to send its line | In place |
 | Silent overwrite of a newer remote version | Every remote write carries a precondition (`If-Match` or must-not-exist); conflicts keep both copies | Contract in place; enforced when uploads land (Phase 3) |
+| Other local users read the journal, which names every changed file | A journal folder Hydrant creates is private to its owner (protected ACL for the user and SYSTEM, or mode 0700) | In place |
 | Lost local edits after a crash | Write-ahead journal with per-record CRC, flush before acknowledgement, torn-tail recovery | Journal in place (Phase 2.1); wired to changes in Phase 2.2 |
 | Forged or edited journal records | CRC catches damage, not forgery: anything running as the user can write a valid record | **Accepted.** Same-user malware is out of scope; the journal never holds credentials |
 | Upload resume token leaks | Tokens are stored only in the journal, which holds no credentials | Planned check when uploads land |
@@ -85,5 +86,4 @@ Each parser gets a harness in `tests/` (never in `src/`, which stays free of pac
 ## Open items
 
 - Validate every field of a control request before any write command exists.
-- Decide whether the journal directory needs its own ACL, separate from the sync root.
 - Review SFTP before it ships: an SSH stack written for Hydrant is the largest new attack surface on the roadmap.
