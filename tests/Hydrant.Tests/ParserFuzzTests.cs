@@ -210,14 +210,21 @@ public sealed class ParserFuzzTests
             Fuzz("sync-journal", seed, 6001, b =>
             {
                 File.WriteAllBytes(log, b);
-                using FileSyncJournal j = FileSyncJournal.Open(dir);
-                long count = 0;
-                var e = j.ReplayAsync(0, default).GetAsyncEnumerator();
-                while (e.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+                FileSyncJournal j = FileSyncJournal.Open(dir);
+                try
                 {
-                    count++;
+                    long count = 0;
+                    var e = j.ReplayAsync(0, default).GetAsyncEnumerator();
+                    while (e.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+                    {
+                        count++;
+                    }
+                    Assert.True(count <= 6);
                 }
-                Assert.True(count <= 6);
+                finally
+                {
+                    j.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                }
             }, typeof(InvalidDataException));
         }
         finally
@@ -232,7 +239,7 @@ public sealed class ParserFuzzTests
         byte[] sha = new byte[32];
         new Random(7).NextBytes(sha);
         Fuzz("file-identity", FileIdentityCodec.Encode(123_456, sha), 7001, b => FileIdentityCodec.TryDecode(b, out _));
-        Fuzz("dir-identity", FileIdentityCodec.EncodeDirectoryIdentity("models/sub"), 7002, b => LazyTreeIndex.TryDecodeDirectoryIdentity(b, out _));
+        Fuzz("dir-identity", LazyTreeIndex.EncodeDirectoryIdentity("models/sub"), 7002, b => LazyTreeIndex.TryDecodeDirectoryIdentity(b, out _));
     }
 
     [Fact]
