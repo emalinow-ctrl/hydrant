@@ -53,6 +53,9 @@ internal static class Program
 
         switch (cmd)
         {
+            case "journal": return JournalCommands.Dump(args[1..]);
+            case "journal-crash-test": return JournalCommands.CrashTest(args[1..]);
+            case "journal-crash-child": return JournalCommands.CrashChild(args[1..]);
             case "keygen-pq": return PqCommands.KeygenPq(args[1..]);
             case "pack-pq": return PqCommands.PackPq(args[1..]);
             case "sign":
@@ -104,6 +107,8 @@ internal static class Program
         Console.WriteLine("  hydrant doctor [path]");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
+        Console.WriteLine("  hydrant journal <dir> [--from LSN]                    print a sync journal");
+        Console.WriteLine("  hydrant journal-crash-test [--rounds N]                kill a journal writer at random points and check no acknowledged append is lost");
         Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
