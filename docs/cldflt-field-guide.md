@@ -137,6 +137,11 @@ This proves error `327` is a **`cldflt.sys` kernel bug** in Windows' split-read 
    ```
 4. Because `cldflt.sys` did not satisfy the alignment requirement when issuing the non-cached I/O, NTFS rightly rejects it with `STATUS_INVALID_OFFSET_ALIGNMENT` (Win32 error `327`).
 
+**Microsoft Q&A #6114488 findings (Windows 11 `26200` vs `26300.9457`):**
+- Official Microsoft documentation confirms there is **no** 4-byte offset alignment requirement for ordinary cached `ReadFile` calls (`FILE_FLAG_NO_BUFFERING` sector-alignment rules do not apply, and `CF_OPERATION_PARAMETERS` 4 KB alignment applies only to the provider's `TRANSFER_DATA` call).
+- Although the `CF_HYDRATION_POLICY_PRIMARY` docs note that `CF_HYDRATION_POLICY_PARTIAL` is *"not currently supported"*, the same Error `327` failure reproduces under `CF_HYDRATION_POLICY_PROGRESSIVE` on build `26200`.
+- On **Windows 11 Pro x64 build `26300.9457` (`cldflt.sys 10.0.26100.9444`)**, testing the same `73,729`-byte repro observed the entire file hydrating during the initial `CreateFileW` call (even when `[28672, 45056)` was pre-hydrated via `CfHydratePlaceholder`), leaving no partial hydration boundary at `ReadFile` time and allowing all 20/20 reads (`42905` and `42904`) to pass. When reproducing on newer builds, check `CfGetPlaceholderRangeInfo` right after `CreateFileW` to verify whether Defender/AV or `cldflt.sys` already hydrated the whole file before `ReadFile`.
+
 Because `STREAMING_ALLOWED` commits `0` bytes to NTFS sparse extents, it avoids permanent on-disk sparse boundaries across cache evictions, whereas persistent `PARTIAL`/`PROGRESSIVE` leaves permanent boundaries on disk.
 
 **Practical guidance:**

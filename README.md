@@ -1,13 +1,25 @@
-# Hydrant
+<div align="center">
 
-**Open a 40 GB file on Windows and only download the part you actually read.**
+<img src="docs/brand/hydrant.svg" width="96" alt="Hydrant logo">
 
-[![CI](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml/badge.svg)](https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest release](https://img.shields.io/github/v/release/emalinow-ctrl/hydrant)](https://github.com/emalinow-ctrl/hydrant/releases)
-[![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/)
+<h1>Hydrant</h1>
 
-![Hydrant demo on Windows 11: 64 KB range hydration on a 2 GB file, instant dehydration, and 64-reader cancel torture test with 0 SHA-256 mismatches](docs/demo.gif)
+<p><strong>Open a 40 GB file on Windows and only download the part you actually read.</strong></p>
+
+<p>
+  <a href="https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml"><img src="https://github.com/emalinow-ctrl/hydrant/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/emalinow-ctrl/hydrant/releases"><img src="https://img.shields.io/github/v/release/emalinow-ctrl/hydrant" alt="Latest release"></a>
+  <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-11-512BD4" alt=".NET 11"></a>
+</p>
+
+<p>
+  <img src="docs/demo.gif" alt="Hydrant demo on Windows 11: 64 KB range hydration on a 2 GB file, instant dehydration, and 64-reader cancel torture test with 0 SHA-256 mismatches">
+</p>
+
+<p><sub>Watch the <a href="docs/demo.mp4">60 fps version</a>.</sub></p>
+
+</div>
 
 Hydrant puts remote files into a normal Windows folder. A HuggingFace model, a giant `.zip` on a web server, an S3 bucket: they all show up in Explorer right away, at full size, using no disk space. When a program reads 64 KB from the middle of a 40 GB file, Hydrant fetches those 64 KB, and nothing else.
 
@@ -43,12 +55,15 @@ You need Windows 10 (version 1709 or later) or Windows 11, on an NTFS drive.
 
 ```powershell
 # A HuggingFace model, file by file, without downloading it
-.\hydrant.exe mount-hf openai-community/gpt2 C:\Models\gpt2
+.\hydrant.exe mount-hf openai-community/gpt2 C:\Models\gpt2 --streaming --drive-letter H:
+
+# A Google Drive folder or root via Drive API v3 (OAuth2 device flow)
+.\hydrant.exe mount-gdrive root C:\Cloud\GDrive --streaming --cache-dir C:\Cache\hydrant --dedup
 
 # A remote .zip: only its table of contents is fetched up front
 .\hydrant.exe mount-zip https://example.com/datasets/archive.zip C:\Archive
 
-# Any web file that supports range requests
+# Any web file that supports range requests (HTTP/1.1 raw, HTTP/2, or HTTP/3 QUIC)
 .\hydrant.exe mount-http https://example.com/weights/shard-00.safetensors C:\Weights
 ```
 
@@ -63,19 +78,19 @@ Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10
 
 [BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` (`--vfs-cache-mode off` and `full`) and with downloading the file first, reading the same 2 GB file the same way, with every byte SHA-256 checked.
 
-On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, and sequential throughput:
+On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, 4K cloud video scrubbing, RAM, and CPU:
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
+| **Hydrant 0.9.0 (`--streaming`)** | **73** | 8.2 | **74.2** | **604.7** | **925.1** | **0** |
 | **Hydrant 0.8.0 (`--policy progressive --streaming`)** | **49** | 9.0 | **96.6** | **625.1** | **1,558.7** | **0** |
-| **Hydrant 0.8.0 (`--policy partial`, persistent NTFS)** | **78** | **6.9** | **43.1** | 178.4 | **548.3** | 267 |
-| `rclone`, no cache (`WinFsp`) | 130 | 2.9 | 35.2 | 36.5 | 781.9 | 0 |
-| `rclone`, full cache (`WinFsp`) | 127 | 2.1 | 18.0 | 283.5 | 1,566.5 | 0–138 |
-| Download first (`curl.exe`) | 3,523 | 0.1 | 1,078.8 | 3,247.5 | 8,904.8 | 2,048 |
+| `rclone`, no cache (`WinFsp`) | 139 | 3.2 | 22.8 | 25.4 | 550.5 | 0 |
+| `rclone`, full cache (`WinFsp`) | 193 | 2.9 | 13.3 | 179.4 | 751.8 | 575.1 |
+| Download first (`curl.exe`) | 4,579 | 0.2 | 946.8 | 2,255.3 | 6,699.8 | 2,048 |
 
-*We didn't bother putting OneDrive in the table — on current Windows, benchmarking OneDrive's sync client against Hydrant and rclone would be less of a comparison and more of a wellness check.*
+*We didn't bother putting OneDrive in the table: on current Windows, benchmarking OneDrive's sync client against Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
-With a warm local NVMe block cache (`--streaming --cache-dir`), a fresh mount serves the first 64 KB in **`0.8 ms`** (`0.000 ms` HTTP), **`114.6 MB/s`** cold random, **`1,329.7 MB/s`** warm random, and **`1,024.9 MB/s`** sequential with per-64KB SHA-256 verification. On a simulated 40 ms cloud WAN link (Google Drive / S3 RTT), Hydrant reaches **`441.6 MB/s`** sequential (**+39–41% faster than `rclone`**) and opens `200 × 64 KB` small files in **`35.5 ms`** while using **less RAM and less CPU** than both `rclone` modes. You can run the exact same benchmarks on your own PC — see [BENCHMARKS.md](BENCHMARKS.md) and the [performance write-up](docs/posts/beating-rclone-and-fixing-cldflt.md).
+On a simulated 40 ms cloud WAN link, Hydrant streams 1 GB 4K MP4 video at **`72.8 ms` TTFF**, **`43.5 / 44.4 ms` Scrub P50/P95**, **`354.4 MB/s` sustained 4K playback with 0 stalls**, **`24.4 MB` Peak RAM** (10× less than `rclone-full`), and **`109 ms` CPU**. With a warm sparse NVMe cache (`--cache-dir --dedup`), FastCDC deduplication reuses **94.2%** of chunks across shifted checkpoint versions at **`629.1 MB/s`** warm read. You can run the exact same suites on your own PC (`compare.ps1`, `suite.ps1`, `video-stream.ps1`, `cloud-matrix.ps1`); see [BENCHMARKS.md](BENCHMARKS.md) and the [performance write-up](docs/posts/beating-rclone-and-fixing-cldflt.md).
 
 ---
 
@@ -100,7 +115,7 @@ Several mounts can run in one background process (`hydrant daemon`), and Hydrant
 
 Every push runs on Linux and Windows in GitHub Actions:
 
-- About 70 unit and property tests, plus a 64-reader stress suite that runs five times on each OS with injected disk and network errors.
+- **148** unit, property, and security tests (including SSRF, path traversal, ZIP bomb, DPAPI, and FastCDC dedup coverage), plus a 64-reader stress suite that runs five times on each OS with injected disk and network errors.
 - Live jobs that mount real sync roots against `cldflt.sys` on a Windows runner and check every byte: a 64-reader torture run with cancels and dehydration, an exact-range check, a remote `.zip` mount, a lazy directory tree, and a tamper test for verified data.
 - A C++ program built against the real Windows SDK header that must agree with Hydrant's struct layouts byte for byte.
 
