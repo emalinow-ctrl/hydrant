@@ -19,6 +19,9 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
     public int Requests;
     public int PartRequests;
     public bool IgnorePreconditions;
+    public int FailPartsAfter = int.MaxValue;
+    public int PutObjectRequests;
+    public int CopyRequests;
     public string? LastAuthorization;
 
     public byte[]? Get(string key) { lock (_gate) { return _objects.TryGetValue(key, out var o) ? o.Data : null; } }
@@ -82,7 +85,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
 
             if (request.Method == HttpMethod.Put && q.TryGetValue("partNumber", out string? pn) && q.TryGetValue("uploadId", out string? upId))
             {
-                Interlocked.Increment(ref PartRequests);
+                if (Interlocked.Increment(ref PartRequests) > FailPartsAfter) return Error(HttpStatusCode.ServiceUnavailable, "SlowDown");
                 if (!_uploads.TryGetValue(upId, out var up)) return Error(HttpStatusCode.NotFound, "NoSuchUpload");
                 string etag = ETag(body);
                 up.Parts[int.Parse(pn)] = (body, etag);
@@ -129,6 +132,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
             if (request.Method == HttpMethod.Put && Header(request, "x-amz-copy-source") is { } source)
             {
                 string srcKey = Uri.UnescapeDataString(source)[prefix.Length..];
+                Interlocked.Increment(ref CopyRequests);
                 if (!_objects.TryGetValue(srcKey, out var src)) return Error(HttpStatusCode.NotFound, "NoSuchKey");
                 string? srcIfMatch = Header(request, "x-amz-copy-source-if-match");
                 if (!IgnorePreconditions && ((srcIfMatch is not null && srcIfMatch != src.ETag) || (ifNoneMatch == "*" && exists)))
@@ -141,6 +145,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
 
             if (request.Method == HttpMethod.Put)
             {
+                Interlocked.Increment(ref PutObjectRequests);
                 if (!preconditionOk) return Error(HttpStatusCode.PreconditionFailed, "PreconditionFailed");
                 string etag = ETag(body);
                 _objects[key] = (body, etag);
