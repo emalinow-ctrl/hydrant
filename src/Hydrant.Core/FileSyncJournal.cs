@@ -66,7 +66,10 @@ public sealed class FileSyncJournal : ISyncJournal
     public static FileSyncJournal Open(string directory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
-        Directory.CreateDirectory(directory);
+        if (!Directory.Exists(directory))
+        {
+            CreatePrivateDirectory(directory);
+        }
         string logPath = Path.Combine(directory, LogFileName);
 
         var log = new FileStream(logPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.None);
@@ -273,6 +276,45 @@ public sealed class FileSyncJournal : ISyncJournal
         }
         _log.Dispose();
         return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Creates the journal folder so that only the current user (and SYSTEM, on Windows) can open it.
+    /// The journal names every file the user changes, which other local users have no reason to see.
+    /// A folder that already exists keeps the access rules it has.
+    /// </summary>
+    internal static void CreatePrivateDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var security = new System.Security.AccessControl.DirectorySecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            const System.Security.AccessControl.InheritanceFlags inherit =
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit;
+            using System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent();
+            foreach (System.Security.Principal.SecurityIdentifier sid in new[]
+            {
+                me.User!,
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+            })
+            {
+                security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    sid,
+                    System.Security.AccessControl.FileSystemRights.FullControl,
+                    inherit,
+                    System.Security.AccessControl.PropagationFlags.None,
+                    System.Security.AccessControl.AccessControlType.Allow));
+            }
+            string? parent = Path.GetDirectoryName(Path.GetFullPath(directory));
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+            new DirectoryInfo(directory).Create(security);
+            return;
+        }
+
+        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     private static long ReadCheckpoint(string path)

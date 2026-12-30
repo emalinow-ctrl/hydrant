@@ -192,3 +192,41 @@ public sealed class FileSyncJournalTests : IDisposable
         Assert.Throws<InvalidDataException>(() => FileSyncJournal.Open(_dir));
     }
 }
+
+public sealed class FileSyncJournalAccessTests
+{
+    [Fact]
+    public async Task NewJournalFolderIsPrivateToTheUser()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "hydrant-journal-acl-" + Guid.NewGuid().ToString("N"), "nested");
+        try
+        {
+            await using (FileSyncJournal.Open(dir))
+            {
+            }
+            Assert.True(Directory.Exists(dir));
+            if (OperatingSystem.IsWindows())
+            {
+                var security = new DirectoryInfo(dir).GetAccessControl();
+                Assert.True(security.AreAccessRulesProtected);
+                var rules = security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+                    .Cast<System.Security.AccessControl.FileSystemAccessRule>()
+                    .Select(r => r.IdentityReference.Value)
+                    .ToHashSet();
+                using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
+                Assert.Contains(me.User!.Value, rules);
+                Assert.Contains("S-1-5-18", rules);
+                Assert.Equal(2, rules.Count);
+            }
+            else
+            {
+                UnixFileMode mode = File.GetUnixFileMode(dir);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(Path.GetDirectoryName(dir)!, recursive: true); } catch { }
+        }
+    }
+}
