@@ -22,6 +22,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
     public int FailPartsAfter = int.MaxValue;
     public int PutObjectRequests;
     public int CopyRequests;
+    public int ListPageSize = 1000;
     public string? LastAuthorization;
 
     public byte[]? Get(string key) { lock (_gate) { return _objects.TryGetValue(key, out var o) ? o.Data : null; } }
@@ -52,6 +53,28 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
 
         string path = Uri.UnescapeDataString(request.RequestUri!.AbsolutePath);
         string prefix = "/" + bucket + "/";
+        if (request.Method == HttpMethod.Get && (path == "/" + bucket || path == prefix) && request.RequestUri.Query.Contains("list-type=2"))
+        {
+            var lq = ParseQuery(request.RequestUri.Query);
+            string listPrefix = lq.GetValueOrDefault("prefix") ?? string.Empty;
+            int start = lq.TryGetValue("continuation-token", out string? ct) ? int.Parse(ct) : 0;
+            List<(string Key, byte[] Data, string ETag)> page;
+            lock (_gate)
+            {
+                page = [.. _objects.Where(kv => kv.Key.StartsWith(listPrefix, StringComparison.Ordinal))
+                    .OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => (kv.Key, kv.Value.Data, kv.Value.ETag))];
+            }
+            var sb = new StringBuilder("<ListBucketResult>");
+            int end = Math.Min(page.Count, start + ListPageSize);
+            for (int i = start; i < end; i++)
+            {
+                sb.Append($"<Contents><Key>{System.Security.SecurityElement.Escape(page[i].Key)}</Key><Size>{page[i].Data.Length}</Size><ETag>{System.Security.SecurityElement.Escape(page[i].ETag)}</ETag></Contents>");
+            }
+            bool more = end < page.Count;
+            sb.Append($"<IsTruncated>{(more ? "true" : "false")}</IsTruncated>");
+            if (more) sb.Append($"<NextContinuationToken>{end}</NextContinuationToken>");
+            return Xml(sb.Append("</ListBucketResult>").ToString());
+        }
         if (!path.StartsWith(prefix, StringComparison.Ordinal))
         {
             return Error(HttpStatusCode.NotFound, "NoSuchBucket");
@@ -165,6 +188,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
             if (request.Method == HttpMethod.Get)
             {
                 if (!exists) return Error(HttpStatusCode.NotFound, "NoSuchKey");
+                if (!preconditionOk) return Error(HttpStatusCode.PreconditionFailed, "PreconditionFailed");
                 var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(current.Data) };
                 r.Headers.TryAddWithoutValidation("ETag", current.ETag);
                 return r;

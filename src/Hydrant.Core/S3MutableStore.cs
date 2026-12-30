@@ -20,7 +20,7 @@ namespace Hydrant.Core;
 /// the source conditioned the same way. A server that ignores these headers cannot give the no-overwrite
 /// guarantee; <see cref="VerifyPreconditionSupportAsync"/> checks before sync starts.</para>
 /// </remarks>
-public sealed class S3MutableStore : IMutableBlobStore, IDisposable
+public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, IDisposable
 {
     public const long SinglePutThreshold = 8L * 1024 * 1024;
     public const long MinPartSize = 5L * 1024 * 1024;
@@ -86,6 +86,72 @@ public sealed class S3MutableStore : IMutableBlobStore, IDisposable
     {
         string key = _prefix + path.Replace('\\', '/').TrimStart('/');
         return "/" + Uri.EscapeDataString(_bucket) + "/" + string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
+    }
+
+    public async Task<IReadOnlyList<RemoteObject>> ListAsync(CancellationToken cancellationToken)
+    {
+        var all = new List<RemoteObject>();
+        string? token = null;
+        do
+        {
+            var query = new StringBuilder("list-type=2");
+            if (_prefix.Length > 0)
+            {
+                query.Append("&prefix=").Append(Uri.EscapeDataString(_prefix));
+            }
+            if (token is not null)
+            {
+                query.Append("&continuation-token=").Append(Uri.EscapeDataString(token));
+            }
+            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(_endpoint, $"/{Uri.EscapeDataString(_bucket)}?{query}"));
+            using HttpResponseMessage resp = await _http.SendAsync(req, cancellationToken).ConfigureAwait(false);
+            await EnsureOkAsync(resp, "ListObjectsV2", _prefix, cancellationToken).ConfigureAwait(false);
+            XElement root = await ReadXmlAsync(resp, cancellationToken).ConfigureAwait(false);
+            token = ParseListing(root, _prefix, all);
+        }
+        while (token is not null);
+        return all;
+    }
+
+    internal static string? ParseListing(XElement root, string prefix, List<RemoteObject> into)
+    {
+        foreach (XElement item in root.Elements().Where(e => e.Name.LocalName == "Contents"))
+        {
+            string? key = Child(item, "Key");
+            if (string.IsNullOrEmpty(key) || key.EndsWith('/') || !key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            string rel = key[prefix.Length..].TrimStart('/');
+            if (rel.Length == 0)
+            {
+                continue;
+            }
+            if (!long.TryParse(Child(item, "Size"), NumberStyles.None, CultureInfo.InvariantCulture, out long size))
+            {
+                throw new InvalidDataException($"S3 listing has an invalid size for key '{key}'.");
+            }
+            into.Add(new RemoteObject(rel, new RemoteVersion(Child(item, "ETag") ?? string.Empty, size)));
+        }
+        bool truncated = string.Equals(Child(root, "IsTruncated"), "true", StringComparison.OrdinalIgnoreCase);
+        return truncated ? Child(root, "NextContinuationToken") : null;
+    }
+
+    public async Task DownloadAsync(string path, RemoteVersion expected, Stream destination, CancellationToken cancellationToken)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, ObjectUri(path));
+        if (!expected.IsNone)
+        {
+            req.Headers.TryAddWithoutValidation("If-Match", expected.Value);
+        }
+        using HttpResponseMessage resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.PreconditionFailed)
+        {
+            throw await PreconditionFailureAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        await EnsureOkAsync(resp, "GetObject", path, cancellationToken).ConfigureAwait(false);
+        await using Stream body = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        await body.CopyToAsync(destination, 1024 * 1024, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The object's current version, or null when it does not exist.</summary>

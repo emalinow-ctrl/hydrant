@@ -108,6 +108,10 @@ public sealed class UploadPipelineTests : IDisposable
         Assert.Equal(theirs, _s3.Get("report.docx"));
         const string copy = "report.conflict-laptop-20261230T150405Z.docx";
         Assert.Equal(mine, _s3.Get(copy));
+        Assert.Equal(mine, File.ReadAllBytes(Path.Combine(_root, copy)));
+        Assert.False(File.Exists(Path.Combine(_root, "report.docx"))); // the pull side brings theirs down
+        Assert.False(rig.State.TryGet("report.docx", out _));
+        Assert.True(rig.State.TryGet(copy, out _));
         Assert.Contains(rig.Events, e => e.Kind == SyncEventKind.Conflict && e.OtherPath == copy);
         Assert.Equal(0, _s3.OpenUploads);
     }

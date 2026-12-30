@@ -24,6 +24,12 @@ public sealed record UploadPipelineOptions
     /// <summary>Called after each commit so the host can mark the placeholder in sync. Must not throw.</summary>
     public Action<string, RemoteVersion>? OnCommitted { get; init; }
 
+    /// <summary>
+    /// Host hook for a remote change: turn the local file into a placeholder of the new version instead of
+    /// downloading it. Returns false to fall back to a download.
+    /// </summary>
+    public Func<string, RemoteVersion, CancellationToken, Task<bool>>? UpdatePlaceholder { get; init; }
+
     public Func<DateTime> UtcNow { get; init; } = static () => DateTime.UtcNow;
 }
 
@@ -34,6 +40,8 @@ public enum SyncEventKind : byte
     Renamed,
     Conflict,
     Failed,
+    Pulled,
+    DeletedLocal,
 }
 
 /// <summary>One thing the pipeline did, for progress output and the control pipe's event stream.</summary>
@@ -66,8 +74,8 @@ public sealed record UploadRunResult(
 /// </remarks>
 public sealed class UploadPipeline
 {
-    private const string DeletedDetail = "deleted";
-    private const string RenameDetail = "rename";
+    private const string DeletedDetail = SyncStateFolding.DeletedDetail;
+    private const string RenameDetail = SyncStateFolding.RenameDetail;
 
     private readonly ISyncJournal _journal;
     private readonly IMutableBlobStore _store;
@@ -145,7 +153,10 @@ public sealed class UploadPipeline
                     break;
                 case JournalRecordKind.Committed:
                     started.Remove(path);
-                    ApplyCommitted(path, r);
+                    SyncStateFolding.Apply(_state, r);
+                    break;
+                case JournalRecordKind.RemoteChanged:
+                    SyncStateFolding.Apply(_state, r);
                     break;
             }
         }
@@ -211,7 +222,7 @@ public sealed class UploadPipeline
         {
             return;
         }
-        if (path.Length > 0)
+        if (IsSyncablePath(path))
         {
             into.Add(path);
         }
@@ -230,7 +241,11 @@ public sealed class UploadPipeline
             var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
             foreach (string f in Directory.EnumerateFiles(full, "*", opts))
             {
-                into.Add(Path.GetRelativePath(_root, f).Replace('\\', '/'));
+                string rel = Path.GetRelativePath(_root, f).Replace('\\', '/');
+                if (IsSyncablePath(rel))
+                {
+                    into.Add(rel);
+                }
             }
         }
     }
@@ -258,7 +273,7 @@ public sealed class UploadPipeline
             {
                 RemoteVersion moved = await _store.RenameAsync(oldPath, newPath, Precondition.IfMatch(f.Remote), ct).ConfigureAwait(false);
                 await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, newPath, oldPath, moved,
-                    $"{RenameDetail}|{FormatLocal(f.LocalSize, f.LocalWriteTicks)}|{f.ContentSha256}", Now()), ct).ConfigureAwait(false);
+                    SyncStateFolding.FormatSynced(RenameDetail, f.LocalSize, f.LocalWriteTicks, f.ContentSha256), Now()), ct).ConfigureAwait(false);
                 _state.Remove(oldPath);
                 _state.Set(newPath, f with { Remote = moved });
                 _options.OnCommitted?.Invoke(newPath, moved);
@@ -306,12 +321,17 @@ public sealed class UploadPipeline
             }
             catch (PreconditionFailedException conflict)
             {
+                // Keep both: this version moves aside to a conflict copy, here and on the remote, and the pull side
+                // brings the remote version down to the original name.
                 string copy = ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
-                await UploadAsync(path, copy, new FileInfo(info.FullName), Precondition.IfAbsent, default, c, recordAsSynced: false, ct).ConfigureAwait(false);
+                string copyFull = LocalPath(copy);
+                File.Move(info.FullName, copyFull, overwrite: false);
                 await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Conflict, path, copy, conflict.Actual,
                     "upload-vs-remote-change", Now()), ct).ConfigureAwait(false);
+                _state.Remove(path);
+                await UploadAsync(copy, copy, new FileInfo(copyFull), Precondition.IfAbsent, default, c, recordAsSynced: true, ct).ConfigureAwait(false);
                 lock (c) { c.Conflicts++; }
-                Raise(new SyncEvent(SyncEventKind.Conflict, path, copy, 0, "The remote copy changed; your version was uploaded beside it."));
+                Raise(new SyncEvent(SyncEventKind.Conflict, path, copy, 0, "The remote copy changed; your version was kept beside it."));
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -457,7 +477,7 @@ public sealed class UploadPipeline
                 if (recordAsSynced)
                 {
                     await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, remotePath, null, version,
-                        $"{FormatLocal(size, ticks)}|{sha}", Now()), ct).ConfigureAwait(false);
+                        SyncStateFolding.FormatSynced(null, size, ticks, sha), Now()), ct).ConfigureAwait(false);
                     _state.Set(remotePath, new SyncedFile(version, size, ticks, sha));
                     _options.OnCommitted?.Invoke(remotePath, version);
                 }
@@ -490,30 +510,6 @@ public sealed class UploadPipeline
         }
     }
 
-    private void ApplyCommitted(string path, JournalRecord r)
-    {
-        if (r.Detail == DeletedDetail)
-        {
-            _state.Remove(path);
-            return;
-        }
-        string detail = r.Detail ?? string.Empty;
-        if (detail.StartsWith(RenameDetail + "|", StringComparison.Ordinal))
-        {
-            if (r.OtherPath is not null)
-            {
-                _state.Remove(r.OtherPath);
-            }
-            detail = detail[(RenameDetail.Length + 1)..];
-        }
-        string[] f = detail.Split('|');
-        if (f.Length == 3 && long.TryParse(f[0], NumberStyles.None, CultureInfo.InvariantCulture, out long size) &&
-            long.TryParse(f[1], NumberStyles.None, CultureInfo.InvariantCulture, out long ticks))
-        {
-            _state.Set(path, new SyncedFile(r.Version, size, ticks, f[2]));
-        }
-    }
-
     private static bool TryParseStarted(string? detail, out StartedUpload s)
     {
         s = default;
@@ -539,6 +535,17 @@ public sealed class UploadPipeline
         string ext = dot > 0 ? file[dot..] : string.Empty;
         string safeDevice = new([.. (string.IsNullOrWhiteSpace(device) ? "device" : device).Select(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_')]);
         return $"{dir}{stem}.conflict-{safeDevice}-{utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture)}{ext}";
+    }
+
+    /// <summary>False for paths sync never touches: unsafe ones and Hydrant's own partial downloads.</summary>
+    internal static bool IsSyncablePath(string path)
+    {
+        if (!IsSafeRelative(path) || path.Length == 0)
+        {
+            return false;
+        }
+        string name = path[(path.LastIndexOf('/') + 1)..];
+        return !(name.StartsWith(RemoteChangePuller.TempPrefix, StringComparison.Ordinal) && name.EndsWith(RemoteChangePuller.TempSuffix, StringComparison.Ordinal));
     }
 
     private static bool IsSafeRelative(string path)

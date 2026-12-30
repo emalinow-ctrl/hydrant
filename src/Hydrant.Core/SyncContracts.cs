@@ -105,6 +105,22 @@ public interface IMutableBlobStore
     ValueTask DeleteAsync(string path, Precondition precondition, CancellationToken cancellationToken);
 }
 
+/// <summary>One object as a remote listing reports it.</summary>
+public readonly record struct RemoteObject(string Path, RemoteVersion Version);
+
+/// <summary>Read side of two-way sync: what is on the remote now, and its bytes.</summary>
+public interface IRemoteSnapshotSource
+{
+    /// <summary>Every object under the sync prefix, with its current version.</summary>
+    Task<IReadOnlyList<RemoteObject>> ListAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Copies the object to <paramref name="destination"/> if it is still at <paramref name="expected"/>.
+    /// Throws <see cref="PreconditionFailedException"/> when it has changed since it was listed.
+    /// </summary>
+    Task DownloadAsync(string path, RemoteVersion expected, Stream destination, CancellationToken cancellationToken);
+}
+
 /// <summary>Kinds of record in the write-ahead sync journal.</summary>
 public enum JournalRecordKind : byte
 {
