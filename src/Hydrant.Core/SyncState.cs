@@ -143,7 +143,11 @@ public sealed class SyncStateStore
             for (int i = 0; i < count; i++)
             {
                 string path = r.ReadString();
-                var remote = new RemoteVersion(r.ReadString(), r.ReadInt64());
+                string remoteValue = r.ReadString();
+                long remoteSize = r.ReadInt64();
+                var remote = string.IsNullOrEmpty(remoteValue)
+                    ? RemoteVersion.None
+                    : new RemoteVersion(remoteValue, remoteSize);
                 into[path] = new SyncedFile(remote, r.ReadInt64(), r.ReadInt64(), r.ReadString());
             }
         }
