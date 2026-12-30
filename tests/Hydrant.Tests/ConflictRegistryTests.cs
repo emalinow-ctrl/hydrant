@@ -158,7 +158,7 @@ public sealed class ConflictRegistryTests : IDisposable
         await sub.WriteAsync("subscribe\n"u8.ToArray());
         await sub.FlushAsync();
         using var reader = new StreamReader(sub, Encoding.UTF8, leaveOpen: true);
-        string? hello = await reader.ReadLineAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        string? hello = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains("\"ok\":true", hello);
 
         // While a stream is open, ordinary requests are still served.
@@ -167,7 +167,7 @@ public sealed class ConflictRegistryTests : IDisposable
 
         Assert.Equal(1, host.Subscribers);
         host.Raise(new SyncEvent(SyncEventKind.Uploaded, "dir/a.bin", null, 42, null));
-        string? line = await reader.ReadLineAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        string? line = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
         SyncEventDto dto = JsonSerializer.Deserialize(line!, ControlPlaneJsonContext.Default.SyncEventDto)!;
         Assert.Equal(("uploaded", "dir/a.bin", 42L), (dto.Kind, dto.Path, dto.Bytes));
     }

@@ -123,7 +123,7 @@ public sealed class RemoteChangePullerTests : IDisposable
         await _engine.RunOnceAsync(default);
 
         _s3.Put("root/keep.txt", B("k")); // new version, same bytes, then deleted below
-        Assert.True(_s3.Keys.Contains("root/gone.txt"));
+        Assert.Contains("root/gone.txt", _s3.Keys);
         await _store.DeleteAsync("gone.txt", Precondition.Unconditional, default);
         await _store.DeleteAsync("keep.txt", Precondition.Unconditional, default);
         WriteLocal("keep.txt", B("k, edited here"), minute: 2);

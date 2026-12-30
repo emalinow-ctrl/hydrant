@@ -158,7 +158,7 @@ public sealed class UploadPipelineTests : IDisposable
         Assert.Equal((parts, puts), (_s3.PartRequests, _s3.PutObjectRequests));
         Assert.Equal(x, _s3.Get("new/x.bin"));
         Assert.Equal(y, _s3.Get("new/sub/y.bin"));
-        Assert.Empty(_s3.Keys.Where(k => k.StartsWith("old/", StringComparison.Ordinal)));
+        Assert.DoesNotContain(_s3.Keys, k => k.StartsWith("old/", StringComparison.Ordinal));
         Assert.True(rig.State.TryGet("new/sub/y.bin", out _));
         Assert.False(rig.State.TryGet("old/sub/y.bin", out _));
     }
