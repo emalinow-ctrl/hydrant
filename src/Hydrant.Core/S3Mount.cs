@@ -216,7 +216,10 @@ public static class S3Mount
             }
 
             string sizeRaw = item.Elements().FirstOrDefault(e => e.Name.LocalName == "Size")?.Value ?? "0";
-            long size = long.Parse(sizeRaw, CultureInfo.InvariantCulture);
+            if (!long.TryParse(sizeRaw, NumberStyles.None, CultureInfo.InvariantCulture, out long size))
+            {
+                throw new InvalidDataException($"S3 listing has an invalid size '{sizeRaw}' for key '{key}'.");
+            }
             string? etag = item.Elements().FirstOrDefault(e => e.Name.LocalName == "ETag")?.Value;
 
             string rel = string.IsNullOrEmpty(prefix) ? key.TrimStart('/') : key[prefix.Length..].TrimStart('/');
