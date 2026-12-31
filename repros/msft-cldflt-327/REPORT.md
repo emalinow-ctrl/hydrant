@@ -62,6 +62,34 @@ repro_cldflt_327.exe
 
 ---
 
+## Instrumented Rerun, 2026-12-31 (build `26200.10251`, `cldflt.sys 10.0.26100.10248`)
+
+The repro now logs every `FETCH_DATA` (requesting PID and image, `RequiredFileOffset`/`RequiredLength`, transferred
+range, `CfExecute` result) and calls `CfGetPlaceholderRangeInfo(CF_PLACEHOLDER_RANGE_INFO_ONDISK)` right after the
+second `CreateFileW` and right before the test `ReadFile`. Raw logs and the full table are in
+[`results-2026-12-31/`](results-2026-12-31/SUMMARY.md). `hydrantflt` was not loaded.
+
+| Run | Microsoft Defender | On disk right before `ReadFile(42905)` (on-demand policies) | `@42905` sync / `&ov` | `@42904` |
+|---|---|---|---|---|
+| A | not running | `[28672, 49152)` | `327` / `327` in all 4 policies | PASS |
+| A2 | real-time scanning, no exclusion | whole file `[0, 73729)` | PASS in all 4 policies | PASS |
+| B | real-time scanning, test folder excluded | `[28672, 45056)` | `327` / `327` in all 4 policies | PASS |
+
+`FULL` passed in all three runs. Observed in the logs:
+
+- Every `FETCH_DATA` in all three runs names the reader process (`repro_cldflt_327.exe`) as the requester.
+- In A2 each placeholder gets one whole-file `FETCH_DATA` during the first open/read, so no partial boundary is left.
+  This happens only with Defender scanning the folder; it does not happen with Defender off (A) or with the folder
+  excluded (B). This matches the full hydration the Microsoft Q&A reviewer saw on build `26300.9457`; her Defender
+  state is not known.
+- With the boundary intact at `ReadFile` (B), the odd-offset read fails with `327` and the 4-byte-aligned control passes.
+- The `FETCH_DATA` log line is written after `CfExecute` returns, and the transfer the failing read needed is logged
+  after `ReadFile` has returned `327`. These logs therefore do not establish that `CfExecute` completed before the failure.
+- The overlapped tail (`@3901`) and mid (`@37391`) cells were not stable across runs: tail passed in A and failed with
+  `327` in B; mid failed with `379` in A and passed in B.
+
+---
+
 ## Root-Cause Analysis & Proposed Fix Inside `cldflt.sys`
 
 ### Proven Facts

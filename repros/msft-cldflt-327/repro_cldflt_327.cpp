@@ -21,6 +21,23 @@
  *
  * Build (MSVC x64 Developer Command Prompt):
  *   cl.exe /nologo /W4 /WX /EHsc /O2 repro_cldflt_327.cpp /link cldapi.lib
+ *
+ * Usage:
+ *   repro_cldflt_327.exe [--log <diag-log-path>] [--root <base-dir>]
+ *
+ *   stdout carries the policy matrix only (format unchanged). Per-event diagnostics go to the
+ *   diag log (default: repro_cldflt_327.diag.log in the current directory), written by both the
+ *   provider process and every reader child, each line stamped with a QueryPerformanceCounter
+ *   time in microseconds (system-wide, so lines from different processes can be ordered):
+ *     - FETCH_DATA   one line per callback: requesting ProcessId + ImagePath
+ *                    (CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO), RequiredFileOffset/RequiredLength,
+ *                    the 4 KB-aligned range transferred and the CfExecute HRESULT.
+ *     - RANGES       CfGetPlaceholderRangeInfo(CF_PLACEHOLDER_RANGE_INFO_ONDISK, 0, fileSize)
+ *                    in the reader child at point (i) immediately after the second CreateFileW
+ *                    returns and point (ii) immediately before the test ReadFile.
+ *     - CASE / READER markers for each matrix cell (child PID, open/read/close results).
+ *   --root sets the directory under which the per-row sync roots are created
+ *   (default: %TEMP%), so a single antivirus path exclusion can cover exactly the test roots.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +48,7 @@ typedef LONG NTSTATUS;
 #include <ntstatus.h>
 #include <cfapi.h>
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -46,6 +64,85 @@ namespace {
 
 constexpr DWORD kPageSize = 4096;
 
+/* ---- Diagnostics log (shared by the provider process and reader children) ---- */
+
+HANDLE g_diag = INVALID_HANDLE_VALUE;
+const char* g_role = "provider";
+LONGLONG g_qpcFreq = 0;
+
+void DiagOpen(const std::wstring& path) {
+    LARGE_INTEGER f = {};
+    QueryPerformanceFrequency(&f);
+    g_qpcFreq = f.QuadPart;
+    g_diag = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+LONGLONG DiagNowMicros() {
+    LARGE_INTEGER c = {};
+    QueryPerformanceCounter(&c);
+    if (g_qpcFreq <= 0) {
+        return 0;
+    }
+    return (c.QuadPart / g_qpcFreq) * 1000000LL + ((c.QuadPart % g_qpcFreq) * 1000000LL) / g_qpcFreq;
+}
+
+/* One WriteFile per line on an append-only handle, so lines from concurrent processes do not interleave. */
+void DiagLog(const char* fmt, ...) {
+    if (g_diag == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char line[2048];
+    int n = std::snprintf(line, sizeof(line), "t_us=%lld pid=%lu tid=%lu %s ",
+                          DiagNowMicros(),
+                          static_cast<unsigned long>(GetCurrentProcessId()),
+                          static_cast<unsigned long>(GetCurrentThreadId()),
+                          g_role);
+    if (n < 0) {
+        return;
+    }
+    size_t used = static_cast<size_t>(n);
+    va_list ap;
+    va_start(ap, fmt);
+    int m = std::vsnprintf(line + used, sizeof(line) - used, fmt, ap);
+    va_end(ap);
+    if (m > 0) {
+        used += static_cast<size_t>(m);
+    }
+    if (used > sizeof(line) - 3) {
+        used = sizeof(line) - 3;
+    }
+    line[used++] = '\r';
+    line[used++] = '\n';
+    DWORD written = 0;
+    WriteFile(g_diag, line, static_cast<DWORD>(used), &written, nullptr);
+}
+
+/* Prints every on-disk (hydrated) range of the placeholder behind `h`. */
+void LogOnDiskRanges(HANDLE h, LONGLONG fileSize, const char* point) {
+    CF_FILE_RANGE ranges[128] = {};
+    DWORD returned = 0;
+    LARGE_INTEGER start = {};
+    LARGE_INTEGER len = {};
+    start.QuadPart = 0;
+    len.QuadPart = fileSize;
+    HRESULT hr = CfGetPlaceholderRangeInfo(h, CF_PLACEHOLDER_RANGE_INFO_ONDISK, start, len,
+                                           ranges, static_cast<DWORD>(sizeof(ranges)), &returned);
+    DWORD count = returned / static_cast<DWORD>(sizeof(CF_FILE_RANGE));
+    if (count > 128) {
+        count = 128;
+    }
+    DiagLog("RANGES point=%s class=ONDISK query=[0,%lld) hr=0x%08lX returnedBytes=%lu count=%lu",
+            point, fileSize, static_cast<unsigned long>(hr),
+            static_cast<unsigned long>(returned), static_cast<unsigned long>(count));
+    for (DWORD i = 0; i < count; ++i) {
+        LONGLONG s0 = ranges[i].StartingOffset.QuadPart;
+        LONGLONG l0 = ranges[i].Length.QuadPart;
+        DiagLog("RANGE  point=%s #%lu [%lld, %lld) len=%lld",
+                point, static_cast<unsigned long>(i), s0, s0 + l0, l0);
+    }
+}
+
 struct BlobFixture {
     const wchar_t* name;
     std::vector<uint8_t> bytes;
@@ -53,6 +150,7 @@ struct BlobFixture {
 
 struct ProviderContext {
     std::vector<BlobFixture> files;
+    const char* rowLabel = "";
     volatile LONG fetchCount = 0;
     volatile LONG lastCfExecuteHr = 0;
 };
@@ -117,6 +215,24 @@ void CALLBACK OnFetchData(
 
     HRESULT hr = CfExecute(&opInfo, &opParams);
     InterlockedExchange(&ctx->lastCfExecuteHr, static_cast<LONG>(hr));
+
+    unsigned long reqPid = 0;
+    const wchar_t* reqImage = L"(no ProcessInfo)";
+    if (info->ProcessInfo != nullptr) {
+        reqPid = static_cast<unsigned long>(info->ProcessInfo->ProcessId);
+        if (info->ProcessInfo->ImagePath != nullptr) {
+            reqImage = info->ProcessInfo->ImagePath;
+        } else {
+            reqImage = L"(null ImagePath)";
+        }
+    }
+    DiagLog("FETCH_DATA row=\"%s\" file=%ls fileSize=%lld requestingPid=%lu requestingImage=\"%ls\" "
+            "RequiredFileOffset=%lld RequiredLength=%lld transfer=[%lld, %lld) CfExecute=0x%08lX",
+            ctx->rowLabel, ctx->files[fileIdx].name, fileSize, reqPid, reqImage,
+            params->FetchData.RequiredFileOffset.QuadPart,
+            params->FetchData.RequiredLength.QuadPart,
+            alignedStart, alignedStart + transferLen,
+            static_cast<unsigned long>(hr));
 }
 
 void DeleteTreeBestEffort(const std::wstring& dir) {
@@ -166,7 +282,11 @@ CaseResult RunSyncReadAtOffset(
         DWORD got1 = 0;
         BOOL ok1 = ReadFile(h1, buf1.data(), hydrateLen, &got1, nullptr);
         DWORD err1 = ok1 ? 0 : GetLastError();
+        DiagLog("READER step1 ReadFile offset=%lld len=%lu ok=%d got=%lu err=%lu",
+                hydrateOff, static_cast<unsigned long>(hydrateLen), ok1 ? 1 : 0,
+                static_cast<unsigned long>(got1), static_cast<unsigned long>(err1));
         CloseHandle(h1);
+        DiagLog("READER step1 handle closed");
         if (!ok1 || got1 != hydrateLen) {
             return { false, err1 ? err1 : ERROR_READ_FAULT, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
         }
@@ -176,15 +296,23 @@ CaseResult RunSyncReadAtOffset(
     HANDLE h2 = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h2 == INVALID_HANDLE_VALUE) {
-        return { false, GetLastError(), static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+        DWORD openErr = GetLastError();
+        DiagLog("READER step2 CreateFileW FAILED err=%lu", static_cast<unsigned long>(openErr));
+        return { false, openErr, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
     }
+    DiagLog("READER step2 CreateFileW returned (cached synchronous handle)");
+    LogOnDiskRanges(h2, static_cast<LONGLONG>(expected.size()), "i_after_second_CreateFileW");
     LARGE_INTEGER pos2;
     pos2.QuadPart = testOff;
     SetFilePointerEx(h2, pos2, nullptr, FILE_BEGIN);
     std::vector<uint8_t> buf2(testLen);
     DWORD got2 = 0;
+    LogOnDiskRanges(h2, static_cast<LONGLONG>(expected.size()), "ii_before_ReadFile");
     BOOL ok2 = ReadFile(h2, buf2.data(), testLen, &got2, nullptr);
     DWORD err2 = ok2 ? 0 : GetLastError();
+    DiagLog("READER step2 ReadFile offset=%lld len=%lu ok=%d got=%lu err=%lu",
+            testOff, static_cast<unsigned long>(testLen), ok2 ? 1 : 0,
+            static_cast<unsigned long>(got2), static_cast<unsigned long>(err2));
     CloseHandle(h2);
 
     HRESULT cfHr = static_cast<HRESULT>(ctx.lastCfExecuteHr);
@@ -196,6 +324,7 @@ CaseResult RunSyncReadAtOffset(
         want = expected.size() - static_cast<size_t>(testOff);
     }
     if (got2 != want || std::memcmp(buf2.data(), expected.data() + testOff, want) != 0) {
+        DiagLog("READER step2 DATA MISMATCH got=%lu want=%zu", static_cast<unsigned long>(got2), want);
         return { false, ERROR_DATA_CHECKSUM_ERROR, cfHr };
     }
     return { true, 0, cfHr };
@@ -223,7 +352,11 @@ CaseResult RunSyncPReadWithOverlappedStruct(
         DWORD got1 = 0;
         BOOL ok1 = ReadFile(h1, buf1.data(), hydrateLen, &got1, &ov1);
         DWORD err1 = ok1 ? 0 : GetLastError();
+        DiagLog("READER step1 ReadFile(&ov) offset=%lld len=%lu ok=%d got=%lu err=%lu",
+                hydrateOff, static_cast<unsigned long>(hydrateLen), ok1 ? 1 : 0,
+                static_cast<unsigned long>(got1), static_cast<unsigned long>(err1));
         CloseHandle(h1);
+        DiagLog("READER step1 handle closed");
         if (!ok1 || got1 != hydrateLen) {
             return { false, err1 ? err1 : ERROR_READ_FAULT, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
         }
@@ -233,15 +366,23 @@ CaseResult RunSyncPReadWithOverlappedStruct(
     HANDLE h2 = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h2 == INVALID_HANDLE_VALUE) {
-        return { false, GetLastError(), static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+        DWORD openErr = GetLastError();
+        DiagLog("READER step2 CreateFileW FAILED err=%lu", static_cast<unsigned long>(openErr));
+        return { false, openErr, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
     }
+    DiagLog("READER step2 CreateFileW returned (cached synchronous handle)");
+    LogOnDiskRanges(h2, static_cast<LONGLONG>(expected.size()), "i_after_second_CreateFileW");
     OVERLAPPED ov2 = {};
     ov2.Offset = static_cast<DWORD>(testOff & 0xFFFFFFFFULL);
     ov2.OffsetHigh = static_cast<DWORD>((static_cast<uint64_t>(testOff) >> 32) & 0xFFFFFFFFULL);
     std::vector<uint8_t> buf2(testLen);
     DWORD got2 = 0;
+    LogOnDiskRanges(h2, static_cast<LONGLONG>(expected.size()), "ii_before_ReadFile");
     BOOL ok2 = ReadFile(h2, buf2.data(), testLen, &got2, &ov2);
     DWORD err2 = ok2 ? 0 : GetLastError();
+    DiagLog("READER step2 ReadFile(&ov) offset=%lld len=%lu ok=%d got=%lu err=%lu",
+            testOff, static_cast<unsigned long>(testLen), ok2 ? 1 : 0,
+            static_cast<unsigned long>(got2), static_cast<unsigned long>(err2));
     CloseHandle(h2);
 
     HRESULT cfHr = static_cast<HRESULT>(ctx.lastCfExecuteHr);
@@ -253,6 +394,7 @@ CaseResult RunSyncPReadWithOverlappedStruct(
         want = expected.size() - static_cast<size_t>(testOff);
     }
     if (got2 != want || std::memcmp(buf2.data(), expected.data() + testOff, want) != 0) {
+        DiagLog("READER step2 DATA MISMATCH got=%lu want=%zu", static_cast<unsigned long>(got2), want);
         return { false, ERROR_DATA_CHECKSUM_ERROR, cfHr };
     }
     return { true, 0, cfHr };
@@ -280,7 +422,11 @@ CaseResult RunOverlappedOddRead(
         DWORD got1 = 0;
         BOOL ok1 = ReadFile(h1, buf1.data(), hydrateLen, &got1, nullptr);
         DWORD err1 = ok1 ? 0 : GetLastError();
+        DiagLog("READER step1 ReadFile offset=%lld len=%lu ok=%d got=%lu err=%lu",
+                hydrateOff, static_cast<unsigned long>(hydrateLen), ok1 ? 1 : 0,
+                static_cast<unsigned long>(got1), static_cast<unsigned long>(err1));
         CloseHandle(h1);
+        DiagLog("READER step1 handle closed");
         if (!ok1 || got1 != hydrateLen) {
             return { false, err1 ? err1 : ERROR_READ_FAULT, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
         }
@@ -289,8 +435,12 @@ CaseResult RunOverlappedOddRead(
     HANDLE h2 = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (h2 == INVALID_HANDLE_VALUE) {
-        return { false, GetLastError(), static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+        DWORD openErr = GetLastError();
+        DiagLog("READER step2 CreateFileW FAILED err=%lu", static_cast<unsigned long>(openErr));
+        return { false, openErr, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
     }
+    DiagLog("READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)");
+    LogOnDiskRanges(h2, static_cast<LONGLONG>(expected.size()), "i_after_second_CreateFileW");
     HANDLE hEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     OVERLAPPED ov = {};
     ov.Offset = static_cast<DWORD>(testOff & 0xFFFFFFFFULL);
@@ -299,6 +449,7 @@ CaseResult RunOverlappedOddRead(
 
     std::vector<uint8_t> buf2(testLen);
     DWORD got2 = 0;
+    LogOnDiskRanges(h2, static_cast<LONGLONG>(expected.size()), "ii_before_ReadFile");
     BOOL ok2 = ReadFile(h2, buf2.data(), testLen, &got2, &ov);
     DWORD err2 = 0;
     if (!ok2) {
@@ -312,6 +463,9 @@ CaseResult RunOverlappedOddRead(
             }
         }
     }
+    DiagLog("READER step2 ReadFile(overlapped) offset=%lld len=%lu ok=%d got=%lu err=%lu",
+            testOff, static_cast<unsigned long>(testLen), ok2 ? 1 : 0,
+            static_cast<unsigned long>(got2), static_cast<unsigned long>(err2));
     CloseHandle(hEvt);
     CloseHandle(h2);
 
@@ -324,10 +478,14 @@ CaseResult RunOverlappedOddRead(
         want = expected.size() - static_cast<size_t>(testOff);
     }
     if (got2 != want || std::memcmp(buf2.data(), expected.data() + testOff, want) != 0) {
+        DiagLog("READER step2 DATA MISMATCH got=%lu want=%zu", static_cast<unsigned long>(got2), want);
         return { false, ERROR_DATA_CHECKSUM_ERROR, cfHr };
     }
     return { true, 0, cfHr };
 }
+
+std::wstring g_diagPath;
+std::wstring g_rootBase;
 
 CaseResult SpawnReaderChild(
     const wchar_t* mode,
@@ -343,23 +501,34 @@ CaseResult SpawnReaderChild(
     wchar_t selfExe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
 
-    wchar_t cmdLine[1024] = {};
-    std::swprintf(cmdLine, 1024,
-                  L"\"%s\" --reader %s \"%s\" %lld %lu %lld %lu %u %zu",
+    wchar_t cmdLine[2048] = {};
+    std::swprintf(cmdLine, 2048,
+                  L"\"%s\" --reader %s \"%s\" %lld %lu %lld %lu %u %zu \"%s\"",
                   selfExe, mode, path.c_str(),
                   hydrateOff, static_cast<unsigned long>(hydrateLen),
                   testOff, static_cast<unsigned long>(testLen),
-                  seed, fileSize);
+                  seed, fileSize, g_diagPath.c_str());
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     if (!CreateProcessW(selfExe, cmdLine, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        return { false, GetLastError(), static_cast<HRESULT>(ctx.lastCfExecuteHr) };
+        DWORD spawnErr = GetLastError();
+        DiagLog("CASE row=\"%s\" mode=%ls file=%ls CreateProcessW FAILED err=%lu",
+                ctx.rowLabel, mode, path.c_str(), static_cast<unsigned long>(spawnErr));
+        return { false, spawnErr, static_cast<HRESULT>(ctx.lastCfExecuteHr) };
     }
+    DiagLog("CASE begin row=\"%s\" mode=%ls file=%ls readerPid=%lu hydrate=[%lld, %lld) test=[%lld, %lld) fileSize=%zu",
+            ctx.rowLabel, mode, path.c_str(), static_cast<unsigned long>(pi.dwProcessId),
+            hydrateOff, hydrateOff + static_cast<LONGLONG>(hydrateLen),
+            testOff, testOff + static_cast<LONGLONG>(testLen), fileSize);
     WaitForSingleObject(pi.hProcess, 30000);
     DWORD exitCode = ERROR_GEN_FAILURE;
     GetExitCodeProcess(pi.hProcess, &exitCode);
+    DiagLog("CASE end   row=\"%s\" mode=%ls file=%ls readerPid=%lu exitCode=%lu lastCfExecute=0x%08lX",
+            ctx.rowLabel, mode, path.c_str(), static_cast<unsigned long>(pi.dwProcessId),
+            static_cast<unsigned long>(exitCode),
+            static_cast<unsigned long>(ctx.lastCfExecuteHr));
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
@@ -382,15 +551,14 @@ void RunPolicyMatrixRow(
     CF_HYDRATION_POLICY_MODIFIER modifier,
     int rowIndex)
 {
-    wchar_t tempBase[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, tempBase);
     wchar_t rootDir[MAX_PATH] = {};
     std::swprintf(rootDir, MAX_PATH, L"%scldflt-repro-%lu-%d",
-                  tempBase, GetCurrentProcessId(), rowIndex);
+                  g_rootBase.c_str(), GetCurrentProcessId(), rowIndex);
     DeleteTreeBestEffort(rootDir);
     CreateDirectoryW(rootDir, nullptr);
 
     ProviderContext ctx;
+    ctx.rowLabel = label;
     ctx.files.push_back({ L"repro327_odd.bin",   MakeDeterministicBytes(73729,  327u) });
     ctx.files.push_back({ L"repro327_pread.bin", MakeDeterministicBytes(73729,  329u) });
     ctx.files.push_back({ L"repro327_even.bin",  MakeDeterministicBytes(73729,  328u) });
@@ -420,6 +588,9 @@ void RunPolicyMatrixRow(
     policies.PlaceholderManagement = CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT;
 
     HRESULT hr = CfRegisterSyncRoot(rootDir, &reg, &policies, CF_REGISTER_FLAG_NONE);
+    DiagLog("ROW begin row=\"%s\" syncRoot=%ls primary=%d modifier=0x%X CfRegisterSyncRoot=0x%08lX",
+            label, rootDir, static_cast<int>(primary), static_cast<unsigned>(modifier),
+            static_cast<unsigned long>(hr));
     if (FAILED(hr)) {
         std::printf("| %-30s | CfRegisterSyncRoot FAILED (0x%08lX) |\n",
                     label, static_cast<unsigned long>(hr));
@@ -433,7 +604,7 @@ void RunPolicyMatrixRow(
     };
 
     CF_CONNECTION_KEY connKey = {};
-    hr = CfConnectSyncRoot(rootDir, table, &ctx, CF_CONNECT_FLAG_NONE, &connKey);
+    hr = CfConnectSyncRoot(rootDir, table, &ctx, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, &connKey);
     if (FAILED(hr)) {
         std::printf("| %-30s | CfConnectSyncRoot FAILED (0x%08lX) |\n",
                     label, static_cast<unsigned long>(hr));
@@ -505,7 +676,9 @@ void RunPolicyMatrixRow(
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
-    if (argc == 10 && std::wcscmp(argv[1], L"--reader") == 0) {
+    if (argc == 11 && std::wcscmp(argv[1], L"--reader") == 0) {
+        g_role = "reader";
+        DiagOpen(argv[10]);
         const wchar_t* mode = argv[2];
         std::wstring path = argv[3];
         LONGLONG hydOff = _wtoi64(argv[4]);
@@ -516,6 +689,7 @@ int wmain(int argc, wchar_t* argv[]) {
         size_t fileSize = static_cast<size_t>(_wtoi64(argv[9]));
 
         std::vector<uint8_t> expected = MakeDeterministicBytes(fileSize, seed);
+        DiagLog("READER start mode=%ls file=%ls", mode, path.c_str());
         ProviderContext dummy;
         CaseResult res;
         if (std::wcscmp(mode, L"async") == 0) {
@@ -525,8 +699,39 @@ int wmain(int argc, wchar_t* argv[]) {
         } else {
             res = RunSyncReadAtOffset(path, expected, hydOff, hydLen, testOff, testLen, dummy);
         }
+        DiagLog("READER exit passed=%d win32Err=%lu", res.passed ? 1 : 0,
+                static_cast<unsigned long>(res.win32Err));
         return res.passed ? 0 : static_cast<int>(res.win32Err ? res.win32Err : ERROR_GEN_FAILURE);
     }
+
+    std::wstring diagPath = L"repro_cldflt_327.diag.log";
+    std::wstring rootBase;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (std::wcscmp(argv[i], L"--log") == 0) {
+            diagPath = argv[i + 1];
+        } else if (std::wcscmp(argv[i], L"--root") == 0) {
+            rootBase = argv[i + 1];
+        }
+    }
+    {
+        wchar_t full[MAX_PATH] = {};
+        if (GetFullPathNameW(diagPath.c_str(), MAX_PATH, full, nullptr) != 0) {
+            diagPath = full;
+        }
+    }
+    if (rootBase.empty()) {
+        wchar_t tempBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempBase);
+        rootBase = tempBase;
+    } else {
+        CreateDirectoryW(rootBase.c_str(), nullptr);
+    }
+    if (rootBase.back() != L'\\') {
+        rootBase += L'\\';
+    }
+    g_diagPath = diagPath;
+    g_rootBase = rootBase;
+    DiagOpen(g_diagPath);
     OSVERSIONINFOEXW osvi = {};
     osvi.dwOSVersionInfoSize = sizeof(osvi);
     typedef LONG(WINAPI* RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
@@ -537,6 +742,9 @@ int wmain(int argc, wchar_t* argv[]) {
             fn(reinterpret_cast<PRTL_OSVERSIONINFOW>(&osvi));
         }
     }
+
+    DiagLog("PROVIDER start kernel=%lu.%lu.%lu rootBase=%ls",
+            osvi.dwMajorVersion, osvi.dwMinorVersion, osvi.dwBuildNumber, g_rootBase.c_str());
 
     std::printf("cldflt.sys Partial-Hydration Unaligned Read Repro (pure Win32 + cfapi.h / cldapi.lib)\n");
     std::printf("Windows Kernel Version: %lu.%lu.%lu\n\n",

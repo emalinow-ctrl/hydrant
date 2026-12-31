@@ -1,0 +1,3 @@
+Exclusion path: C:\Users\Julie\AppData\Local\Temp\cldflt327-test
+Present before Run B: True (2026-12-31T12:46:10.0996970-05:00)
+Present after removal: False (2026-12-31T12:46:10.6892122-05:00)

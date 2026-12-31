@@ -1,0 +1,58 @@
+Recorded 2026-12-31T12:28:26.9132443-05:00
+== [Environment]::OSVersion
+
+Platform      : Win32NT
+ServicePack   : 
+Version       : 10.0.26200.0
+VersionString : Microsoft Windows NT 10.0.26200.0
+
+== CurrentVersion registry
+ProductName=Windows 10 Pro
+DisplayVersion=25H2
+CurrentBuild=26200
+UBR=10251
+BuildLabEx=26100.1.amd64fre.ge_release.240331-1435
+
+== cldflt.sys version
+FileVersion=10.0.26100.10248 (WinBuild.160101.0800)
+FileVersionRaw=10.0.26100.10248
+ProductVersion=10.0.26100.10248
+LastWriteTimeUtc=2026-12-09T09:37:36.6435521Z
+
+== fltmc filters (before)
+
+Filter Name                     Num Instances    Altitude    Frame
+------------------------------  -------------  ------------  -----
+bindflt                                 1       409800         0
+UCPD                                    7       385250.5       0
+storqosflt                              1       244000         0
+wcifs                                   0       189900         0
+gameflt                                 2       189850         0
+CldFlt                                  4       180451         0
+bfs                                     9       150000         0
+FileCrypt                               0       141100         0
+luafv                                   1       135000         0
+UnionFS                                 0       130850         0
+npsvctrig                               1        46000         0
+Wof                                     5        40700         0
+FileInfo                                7        40500         0
+
+== hydrantflt loaded
+No
+
+== Defender status
+
+AMProductVersion          : 4.18.26100.4
+AMEngineVersion           : 0.0.0.0
+AntivirusSignatureVersion : 
+AMRunningMode             : Not running
+RealTimeProtectionEnabled : False
+OnAccessProtectionEnabled : False
+IsTamperProtected         : False
+
+== Test sync-root base folder
+C:\Users\Julie\AppData\Local\Temp\cldflt327-test
+
+== repro_cldflt_327.exe SHA256
+3531CF6EA6671756FB2E19421E9C8D8CE927FB089E93E9AA8E1391FBFFAB38D4
+

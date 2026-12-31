@@ -1,0 +1,14 @@
+cldflt.sys Partial-Hydration Unaligned Read Repro (pure Win32 + cfapi.h / cldapi.lib)
+Windows Kernel Version: 10.0.26200
+
+| Hydration Policy         | Sync Seek @42905       | Sync &ov @42905        | Ctrl @42904     | Async Tail @3901       | Async Mid @37391       |
+|--------------------------|------------------------|------------------------|-----------------|------------------------|------------------------|
+| PARTIAL (persistent)     | PASS (0x00000000)      | PASS (0x00000000)      | PASS (0x00000000) | PASS (0x00000000)      | PASS (0x00000000)      |
+| PROGRESSIVE (persistent) | PASS (0x00000000)      | PASS (0x00000000)      | PASS (0x00000000) | PASS (0x00000000)      | PASS (0x00000000)      |
+| PARTIAL + STREAMING      | PASS (0x00000000)      | PASS (0x00000000)      | PASS (0x00000000) | PASS (0x00000000)      | PASS (0x00000000)      |
+| PROGRESSIVE + STREAMING  | PASS (0x00000000)      | PASS (0x00000000)      | PASS (0x00000000) | PASS (0x00000000)      | PASS (0x00000000)      |
+| FULL (control)           | PASS (0x00000000)      | PASS (0x00000000)      | PASS (0x00000000) | PASS (0x00000000)      | PASS (0x00000000)      |
+
+Note: If an alignment minifilter (e.g. hydrantflt.sys) is attached above CldFlt,
+unload it first ('fltmc unload hydrantflt') to observe raw cldflt.sys behavior.
+exit code: 0

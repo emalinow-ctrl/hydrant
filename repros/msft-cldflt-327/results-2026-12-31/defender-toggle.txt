@@ -1,0 +1,17 @@
+2026-12-31T12:35:48.7963567-05:00  -ToggleDefender: starting state recorded
+2026-12-31T12:35:48.7987524-05:00  Starting state
+
+ServiceStatus                   : Stopped
+ServiceStartType                : Disabled
+ServiceRegistryStart            : 4
+AMRunningMode                   : Not running
+RealTimeProtectionEnabled       : False
+IsTamperProtected               : False
+PrefDisableRealtimeMonitoring   : Unavailable (Operation failed with the following error: 0x800106ba)
+PolicyDisableAntiSpyware        : 1
+PolicyDisableAntiVirus          : 1
+PolicyDisableRealtimeMonitoring : 1
+2026-12-31T12:35:48.8074164-05:00  Cannot turn Defender on: Policy turns Defender off (HKLM\SOFTWARE\Policies\Microsoft\Windows Defender: DisableAntiSpyware=1, DisableAntiVirus=1). By hand: set 'Turn off Microsoft Defender Antivirus' to Not configured in gpedit.msc, or delete those values, then reboot.
+2026-12-31T12:35:48.8085782-05:00  Cannot turn Defender on: Policy turns real-time protection off (HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection: DisableRealtimeMonitoring=1). By hand: set 'Turn off real-time protection' to Not configured in gpedit.msc, or delete that value, then reboot.
+2026-12-31T12:35:48.8097627-05:00  Cannot turn Defender on: The WinDefend service is disabled (StartType=Disabled, registry Start=4). Windows does not let an admin shell change this protected service. By hand: undo the tool or setting that disabled it (Start=2 is the normal value), then reboot.
+2026-12-31T12:35:48.8109073-05:00  Nothing was changed.
