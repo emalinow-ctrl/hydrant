@@ -119,7 +119,7 @@ function New-Files([string] $dir, [int] $count, [int] $bytes, [int] $seed) {
     $rng = [Random]::new($seed)
     $buf = [byte[]]::new($bytes)
     for ($i = 0; $i -lt $count; $i++) {
-        $sub = Join-Path $dir ("d{0:D3}" -f [Math]::Floor($i / 500))
+        $sub = Join-Path $dir ("d{0:D3}" -f [int][Math]::Floor($i / 500))
         if ($i % 500 -eq 0) { [IO.Directory]::CreateDirectory($sub) | Out-Null }
         $rng.NextBytes($buf)
         [IO.File]::WriteAllBytes((Join-Path $sub "f$i.bin"), $buf)
@@ -317,7 +317,7 @@ try {
 Write-Step "Baseline: rclone listing $Files files"
 New-Item -ItemType Directory -Force $plain | Out-Null
 for ($i = 0; $i -lt $Files; $i++) {
-    $dir = Join-Path $plain ("d{0:D4}" -f [Math]::Floor($i / 1000))
+    $dir = Join-Path $plain ("d{0:D4}" -f [int][Math]::Floor($i / 1000))
     if ($i % 1000 -eq 0) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
     [IO.File]::WriteAllBytes((Join-Path $dir "f$i.bin"), [byte[]]@(1))
 }
