@@ -2,6 +2,8 @@
 
 This page compares Hydrant with other ways to read a large remote file on Windows. Every number here was measured by [`scripts/bench/compare.ps1`](scripts/bench/compare.ps1). Nothing is estimated or copied from another project's claims.
 
+**What these comparisons cover.** Hydrant has been measured against `rclone mount` (through WinFsp, with no cache and with a full cache) and against downloading the whole file first with `curl.exe`. It has not been measured against RaiDrive, Mountain Duck, WebDrive, GeeseFS or any other mount tool, so nothing on this page says how it compares with them. The results where Hydrant leads come from one Windows 11 desktop. On GitHub's hosted Windows Server runner, Hydrant is currently much slower than rclone on random and sequential reads (see [below](#githubs-windows-server-runner)), and that gap isn't explained yet.
+
 ## What's compared
 
 | Tool | How it reads the file |
@@ -75,7 +77,7 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 - **Zero-copy `StreamingConn` sweeps `rclone-off` (`WinFsp`) on 7 of 7 broad-suite metrics:** For `>= 256 KB` reads, Hydrant opens a 64 MiB streaming HTTP/1.1 range response straight into the caller's transfer buffer and keeps the TCP stream open across contiguous chunks — delivering **2,134.1 MB/s** parallel multi-file, **1,535.5 MB/s** parallel single-file, **348.6 MB/s** 40 ms WAN parallel (`+42%` faster than `rclone-off`), **31.6 MB** Peak RAM (**3.2× less than `rclone-off`, 6.4× less than `rclone-full`**), and **781 ms** Local CPU (**2.3× less than `rclone-off`, 3.1× less than `rclone-full`**).
 
-*Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
+*Commercial Windows mount apps such as RaiDrive, Mountain Duck and WebDrive aren't measured here, so these results say nothing about them. Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
 #### 4K Cloud Video Streaming & Timeline Scrubbing (`1 GB` MP4, `40 ms` WAN RTT)
 

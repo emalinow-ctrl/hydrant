@@ -76,7 +76,7 @@ Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10
 
 [BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` (`--vfs-cache-mode off` and `full`) and with downloading the file first, reading the same 2 GB file the same way, with every byte SHA-256 checked.
 
-On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, 4K cloud video scrubbing, RAM, and CPU:
+On one Windows 11 desktop (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, 4K cloud video scrubbing, RAM, and CPU. These comparisons cover `rclone mount` and downloading first with `curl.exe` only; other mount tools such as RaiDrive, Mountain Duck, WebDrive and GeeseFS haven't been measured. On GitHub's hosted Windows Server runner Hydrant is currently much slower than rclone (see [BENCHMARKS.md](BENCHMARKS.md#githubs-windows-server-runner)):
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
