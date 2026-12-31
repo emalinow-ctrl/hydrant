@@ -2,6 +2,8 @@
 
 This page compares Hydrant with other ways to read a large remote file on Windows. Every number here was measured by [`scripts/bench/compare.ps1`](scripts/bench/compare.ps1). Nothing is estimated or copied from another project's claims.
 
+**What these comparisons cover.** Hydrant has been measured against `rclone mount` (through WinFsp, with no cache and with a full cache) and against downloading the whole file first with `curl.exe`. It has not been measured against RaiDrive, Mountain Duck, WebDrive, GeeseFS or any other mount tool, so nothing on this page says how it compares with them. The results where Hydrant leads come from one Windows 11 desktop. On GitHub's hosted Windows Server runner, Hydrant is currently much slower than rclone on random and sequential reads (see [below](#githubs-windows-server-runner)), and that gap isn't explained yet.
+
 ## What's compared
 
 | Tool | How it reads the file |
@@ -75,7 +77,7 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 - **Zero-copy `StreamingConn` sweeps `rclone-off` (`WinFsp`) on 7 of 7 broad-suite metrics:** For `>= 256 KB` reads, Hydrant opens a 64 MiB streaming HTTP/1.1 range response straight into the caller's transfer buffer and keeps the TCP stream open across contiguous chunks — delivering **2,134.1 MB/s** parallel multi-file, **1,535.5 MB/s** parallel single-file, **348.6 MB/s** 40 ms WAN parallel (`+42%` faster than `rclone-off`), **31.6 MB** Peak RAM (**3.2× less than `rclone-off`, 6.4× less than `rclone-full`**), and **781 ms** Local CPU (**2.3× less than `rclone-off`, 3.1× less than `rclone-full`**).
 
-*Other Windows 11 cloud-mount competitors (RaiDrive, Mountain Duck, WebDrive) are commercial GUI-only apps without headless CLI mount automation; Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
+*Commercial Windows mount apps such as RaiDrive, Mountain Duck and WebDrive aren't measured here, so these results say nothing about them. Windows' built-in WebDAV Redirector (`WebClient`) is opt-in via `-IncludeWebDav` in [`compare.ps1`](scripts/bench/compare.ps1). And as for OneDrive — on current Windows, putting OneDrive's sync client in the same benchmark table as Hydrant and rclone would be less of a comparison and more of a wellness check.*
 
 #### 4K Cloud Video Streaming & Timeline Scrubbing (`1 GB` MP4, `40 ms` WAN RTT)
 
@@ -146,6 +148,22 @@ The run takes a few minutes. It prints a table like the ones above and saves the
 - `-SizeMB 4096` for a bigger file, `-Reads 500` for more random reads.
 - `-Tools hydrant,rclone-off` to run only some tools.
 - `-DriveLetters X,Y` if R or S is taken.
+
+### GeeseFS and a real S3 bucket
+
+[`scripts/bench/cloud-matrix.ps1`](scripts/bench/cloud-matrix.ps1) also measures [GeeseFS](https://github.com/yandex-cloud/geesefs), an S3 file system that runs on Windows through WinFsp. Put `geesefs.exe` on the path (or pass `-GeeseFs C:\path\geesefs.exe`) and it joins the simulated S3 case. Without it, the script skips those rows and runs the rest.
+
+To compare every tool against real S3, point the script at an existing object of 1 GB or more in your own bucket. It only reads: it mounts the folder that holds the object, reads it with each tool (Hydrant, rclone with no cache and with full cache, GeeseFS) and checks that all of them return the same bytes. Credentials come from the environment, never the command line:
+
+```powershell
+$env:AWS_ACCESS_KEY_ID = "..."; $env:AWS_SECRET_ACCESS_KEY = "..."
+.\scripts\bench\cloud-matrix.ps1 -HydrantExe .\artifacts\win-x64\hydrant.exe -SkipLiveHuggingFace -SkipSimulated `
+    -RealS3Bucket my-bucket -RealS3Key datasets/shard-00.bin -RealS3Region us-east-1
+```
+
+Each tool reads about `-RealS3SeqMB` (256 MB by default) plus the random reads, so the run costs a few hundred S3 GET requests and, if you run it from outside AWS, data transfer for roughly four times that amount. Use `-RealS3Endpoint` for R2, MinIO or another S3-compatible server.
+
+Every row now has a `Rand256MBps` column: single-threaded random reads of 256 KB at 256 KB-aligned offsets. That matches the block size and pattern of [Mountpoint for Amazon S3's published `random_read` benchmark](https://github.com/awslabs/mountpoint-s3/blob/main/doc/BENCHMARKING.md), which runs on Linux only. To set Hydrant beside Mountpoint, run this on a Windows VM in the same region, and of the same size, as the Linux VM running Mountpoint's benchmark.
 
 ### Windows WebDAV drive
 
