@@ -14,6 +14,9 @@ on:
       - 'scripts/bench/first-read.ps1'
       - '.github/workflows/first-read.yml'
 
+permissions:
+  contents: read
+
 jobs:
   first-read:
     name: First 64 KB on a fresh mount (Windows)
