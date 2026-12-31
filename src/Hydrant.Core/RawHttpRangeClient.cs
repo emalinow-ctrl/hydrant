@@ -53,6 +53,7 @@ public sealed class RawHttpRangeClient : IDisposable
             return;
         }
         Volatile.Write(ref _warmUpStarted, 1);
+        MountTimeline.MarkWarmUpStart();
         _ = GetOrBuildPrefix(url);
         bool isHttps = string.Equals(url.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var endpoint = new EndpointKey(url.Host, url.Port, isHttps);
@@ -121,6 +122,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     {
                         state.Self._pools.GetOrAdd(state.Endpoint, static _ => new ConcurrentBag<PooledConn>()).Add(conn);
                         conn = null;
+                        MountTimeline.MarkWarmUpDone();
                     }
                 }
                 catch

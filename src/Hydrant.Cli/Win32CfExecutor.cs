@@ -37,7 +37,12 @@ internal sealed unsafe class Win32CfExecutor : ICfExecutor
                 Length = data.Length,
             };
 
-            return CfNative.CfExecute(&opInfo, &opParams);
+            int hr = CfNative.CfExecute(&opInfo, &opParams);
+            if (hr >= 0)
+            {
+                MountTimeline.MarkFirstTransferDone();
+            }
+            return hr;
         }
     }
 

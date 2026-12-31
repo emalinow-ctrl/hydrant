@@ -1,0 +1,61 @@
+name: First read
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Mounts per configuration
+        default: '15'
+  push:
+    branches:
+      - 'perf/**'
+    paths:
+      - 'src/**'
+      - 'scripts/bench/first-read.ps1'
+      - '.github/workflows/first-read.yml'
+
+jobs:
+  first-read:
+    name: First 64 KB on a fresh mount (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      - name: Install rclone and WinFsp
+        run: choco install rclone winfsp -y --no-progress
+
+      - name: Measure the first read
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;" + $env:Path
+          $runs = if ('${{ github.event.inputs.runs }}') { [int]'${{ github.event.inputs.runs }}' } else { 15 }
+          .\scripts\bench\first-read.ps1 -HydrantExe artifacts\win-x64\hydrant.exe -Runs $runs *>&1 | Tee-Object first-read-output.txt
+
+      - name: Publish the results
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not (Test-Path first-read-results.json)) { exit 0 }
+          Get-Content first-read-output.txt | Where-Object { $_ -like '|*' } | Add-Content $env:GITHUB_STEP_SUMMARY
+          $j = Get-Content first-read-results.json -Raw | ConvertFrom-Json
+          foreach ($p in $j.summary.PSObject.Properties) {
+            $s = $p.Value
+            "::notice title=first-read $($p.Name)::p50=$($s.first_64k_p50_ms) p90=$($s.first_64k_p90_ms) open=$($s.open_p50_ms) read=$($s.read_p50_ms) to_cb=$($s.to_callback_p50_ms) hydrant=$($s.in_hydrant_p50_ms) done=$($s.completion_p50_ms) warm_lead=$($s.warm_lead_p50_ms) ttfb=$($s.http_first_byte_p50_ms) body=$($s.body_read_p50_ms) cfexec=$($s.cf_execute_p50_ms) ok=$($s.bytes_ok)"
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: first-read-results
+          path: |
+            first-read-results.json
+            first-read-output.txt
