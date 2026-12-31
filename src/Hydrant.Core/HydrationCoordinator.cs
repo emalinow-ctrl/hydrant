@@ -1174,8 +1174,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
 
         // Windows can split one small read into back-to-back requests, so only widen once the
-        // reader itself has asked for at least 1 MiB in order (bytes skipped because they were
-        // already on disk don't count). Random 64 KB reads never get there.
+        // reader itself has asked for at least 1 MiB in order. Random 64 KB reads never get there.
         long runBefore = state.SequentialRunBytes;
         state.SequentialRunBytes = runBefore + aligned.Length;
         if (runBefore < SequentialReadAheadMinRun || aligned.End >= state.FileSize)
@@ -1213,17 +1212,10 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         }
     }
 
-    // A request continues the last plan if it starts where that plan ended, or if everything between the
-    // two is already on disk (Windows only asks for the first byte it doesn't have).
-    private static bool ContinuesLastPlanLocked(FileHydrationState state, long start)
-    {
-        long last = state.LastPlannedEnd;
-        if (start == last)
-        {
-            return true;
-        }
-        return start > last && state.Delivered.ContainsRange(new ByteRange(last, start));
-    }
+    // A request continues the last plan only if it starts exactly where that plan ended. Ranges noted as
+    // delivered can be stale after a file is dehydrated, so they never count as part of a run.
+    private static bool ContinuesLastPlanLocked(FileHydrationState state, long start) =>
+        start == state.LastPlannedEnd;
 
     private static void NoteDelivered(FileHydrationState state, int hr, long offset, int length)
     {
