@@ -160,14 +160,22 @@ public sealed class RawHttpRangeClient : IDisposable
         byte[] prefix = GetOrBuildPrefix(effectiveUrl, allowAuth);
         SeqTracker tracker = _seqTrackers.GetOrAdd(originalUrl.AbsoluteUri, static _ => new SeqTracker());
 
-        // Fast path 1: continue reading directly from an already-open streaming HTTP/1.1 cursor
+        // Fast path 1: serve from an active parallel read-ahead if it already covers this offset.
+        // This has to come before the single-socket streaming paths: once a large sequential read
+        // has been handed off to the multi-slot prefetcher, every following block is served here.
+        if (TryServeFromReadAhead(tracker, offset, destination, expectedStrongETag, cancellationToken, out int streamedBytes))
+        {
+            return streamedBytes;
+        }
+
+        // Fast path 2: continue reading directly from an already-open streaming HTTP/1.1 cursor
         // (zero HTTP headers, zero extra RTT, zero extra memcpy, zero background threads).
-        if (TryServeFromStreamingConn(tracker, endpoint, offset, destination, expectedStrongETag, out int directStreamBytes))
+        if (TryServeFromStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, expectedStrongETag, out int directStreamBytes))
         {
             return directStreamBytes;
         }
 
-        // Fast path 2: open a 64 MiB streaming HTTP/1.1 range response directly into destination
+        // Fast path 3: open a 64 MiB streaming HTTP/1.1 range response directly into destination
         // and keep the TCP stream open for subsequent contiguous reads (1 HTTP request per 64 MiB!).
         // Trigger immediately on >= 64 KB reads OR on the 2nd contiguous small read (e.g. VLC 8 KB demuxer reads).
         bool isContiguousSmallRead = Volatile.Read(ref tracker.LastSmallEndOffset) == offset && offset > 0;
@@ -176,12 +184,6 @@ public sealed class RawHttpRangeClient : IDisposable
         {
             Volatile.Write(ref tracker.LastSmallEndOffset, offset + openedStreamBytes);
             return openedStreamBytes;
-        }
-
-        // Fast path 3: serve from an active sequential read-ahead stream if offset matches.
-        if (TryServeFromReadAhead(tracker, offset, destination, expectedStrongETag, cancellationToken, out int streamedBytes))
-        {
-            return streamedBytes;
         }
 
         // Pre-launch parallel read-ahead IN PARALLEL with small/medium reads (< 256 KB) once
@@ -1098,9 +1100,56 @@ public sealed class RawHttpRangeClient : IDisposable
         public ParallelReadAhead? ActivePrefetcher;
     }
 
+    /// <summary>
+    /// Hands a large contiguous read that was served from a single-socket <see cref="StreamingConn"/>
+    /// over to the multi-slot <see cref="ParallelReadAhead"/>. One TCP stream copied on the callback
+    /// thread tops out well below what 6 parallel keep-alive range fetches deliver, so sustained
+    /// sequential reads (&gt;= 256 KB blocks) go back to the parallel prefetcher, exactly as they did
+    /// before the streaming cursor existed. Small reads (e.g. 8 KB demuxer reads) keep the stream.
+    /// Returns true when a prefetcher now covers the next block, so the caller can close the stream.
+    /// </summary>
+    private bool TryHandOffToReadAhead(
+        SeqTracker tracker,
+        Uri url,
+        EndpointKey endpoint,
+        byte[] prefix,
+        long offset,
+        int requestedLength,
+        int got,
+        string? expectedStrongETag)
+    {
+        if (requestedLength < 256 * 1024 || got < requestedLength || Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        long nextOffset = offset + got;
+        long knownFileSize = Volatile.Read(ref tracker.FileSize);
+        if (knownFileSize > 0 && nextOffset >= knownFileSize)
+        {
+            return false;
+        }
+
+        RecordSequentialProgress(tracker, url, endpoint, prefix, offset, requestedLength, got, expectedStrongETag);
+
+        lock (tracker.Sync)
+        {
+            for (int i = 0; i < tracker.Cursors.Count; i++)
+            {
+                if (tracker.Cursors[i].ActivePrefetcher is { } p && p.CanServe(nextOffset, expectedStrongETag))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private bool TryServeFromStreamingConn(
         SeqTracker tracker,
+        Uri url,
         EndpointKey endpoint,
+        byte[] prefix,
         long offset,
         Span<byte> destination,
         string? expectedStrongETag,
@@ -1176,7 +1225,13 @@ public sealed class RawHttpRangeClient : IDisposable
             stream.LastAccessTick = Environment.TickCount64;
             bytesRead = copied;
 
-            if (stream.Remaining > 0 && Volatile.Read(ref _disposed) == 0)
+            if (TryHandOffToReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, copied, expectedStrongETag))
+            {
+                // The parallel read-ahead now owns everything after this block; the rest of this
+                // single-socket window would only race it, so close the socket.
+                stream.Dispose();
+            }
+            else if (stream.Remaining > 0 && Volatile.Read(ref _disposed) == 0)
             {
                 StreamingConn? evicted = null;
                 lock (tracker.Sync)
@@ -1404,7 +1459,12 @@ public sealed class RawHttpRangeClient : IDisposable
                 long leftInStream = contentLength - copied;
                 bytesRead = copied;
 
-                if (leftInStream > 0 && Volatile.Read(ref _disposed) == 0)
+                if (TryHandOffToReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, copied, expectedStrongETag))
+                {
+                    conn.Dispose();
+                    conn = null;
+                }
+                else if (leftInStream > 0 && Volatile.Read(ref _disposed) == 0)
                 {
                     var stream = new StreamingConn(
                         conn,
