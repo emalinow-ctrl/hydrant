@@ -10,7 +10,9 @@
     against the source file, so a fast wrong answer can't win.
 
     Tools:
-      hydrant         hydrant mount-http (Cloud Files API placeholders)
+      hydrant         hydrant mount-http (Cloud Files API placeholders, data kept on disk)
+      hydrant-streaming  hydrant mount-http --streaming (nothing kept on disk, the
+                      setting the Windows 11 headline numbers use)
       rclone-off      rclone mount, --vfs-cache-mode off (WinFsp)
       rclone-full     rclone mount, --vfs-cache-mode full (WinFsp, sparse cache)
       webdav          Windows' built-in WebDAV drive (net use), opt-in with -IncludeWebDav
@@ -43,7 +45,7 @@ param(
     [int]    $Seed = 42,
     [int]    $Port = 18080,
     [string[]] $DriveLetters = @("R", "S"),
-    [string[]] $Tools = @("hydrant", "rclone-off", "rclone-full", "download"),
+    [string[]] $Tools = @("hydrant", "hydrant-streaming", "rclone-off", "rclone-full", "download"),
     [string] $HydrantPolicy = "partial",
     [string[]] $HydrantExtraArgs = @(),
     [switch] $IncludeWebDav,
@@ -197,23 +199,24 @@ function Stop-Quietly($proc) {
 
 # ------------------------------------------------------------------ tools
 
-function Test-Hydrant([int64[]] $offsets) {
-    $root = Join-Path $WorkDir "hydrant"
-    $pipe = "hydrant-bench-$PID"
+function Test-Hydrant([int64[]] $offsets, [string] $name = "hydrant", [string[]] $modeArgs = @()) {
+    $root = Join-Path $WorkDir $name
+    $pipe = "$name-bench-$PID"
     & $HydrantExe unmount $root *> $null
     if (Test-Path $root) { Remove-Item $root -Recurse -Force }
     New-Item -ItemType Directory -Force $root | Out-Null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $hydrantArgs = @("mount-http", "$Url/bench.bin", $root, "--policy", $HydrantPolicy, "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) + $HydrantExtraArgs
+    $hydrantArgs = @("mount-http", "$Url/bench.bin", $root, "--policy", $HydrantPolicy, "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) + $modeArgs + $HydrantExtraArgs
     $p = Start-Process $HydrantExe -ArgumentList $hydrantArgs `
-        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "hydrant.log") -RedirectStandardError (Join-Path $WorkDir "hydrant.err")
+        -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "$name.log") -RedirectStandardError (Join-Path $WorkDir "$name.err")
     try {
         $file = Join-Path $root "bench.bin"
         $ready = Wait-ForFile $file $sw
         $r = Invoke-Workload $file $offsets
         $timingJson = (& $HydrantExe ctl timing --pipe $pipe 2>$null) -join "`n"
         $timing = if ($timingJson -and $timingJson.Trim().StartsWith('{')) { $timingJson | ConvertFrom-Json } else { $null }
-        $status = & $HydrantExe status $file
+        $status = & $HydrantExe status $file --ranges
+        $status | Where-Object { $_ -match '^OnDiskRanges:|^\s+\[' } | Select-Object -First 4 | ForEach-Object { Write-Host "$name $_" }
         $line = $status | Where-Object { $_ -match '^OnDiskData:\s+([\d,]+)' } | Select-Object -First 1
         $disk = if ($line) { [Math]::Round([int64](($line -replace '^OnDiskData:\s+', '') -replace '[^\d]', '') / 1MB, 2) } else { -1 }
         $r | Add-Member ready_ms $ready -PassThru | Add-Member disk_mb $disk -PassThru | Add-Member timing $timing -PassThru
@@ -313,6 +316,7 @@ try {
         Write-Step "Running $tool"
         $r = switch ($tool) {
             "hydrant"     { Test-Hydrant $offsets }
+            "hydrant-streaming" { Test-Hydrant $offsets "hydrant-streaming" @("--streaming") }
             "rclone-off"  { Test-RcloneMount "off" $DriveLetters[0] $offsets }
             "rclone-full" { Test-RcloneMount "full" $DriveLetters[1] $offsets }
             "webdav"      { Test-WebDav $offsets $size }
@@ -349,9 +353,10 @@ foreach ($k in $results.Keys) {
         $r.random_cold_mbps, $r.random_warm_mbps, $r.seq_mbps, $(if ($null -eq $r.disk_mb) { "n/a" } else { $r.disk_mb }), $(if ($r.bytes_ok) { "yes" } else { "NO" }))
 }
 Write-Host ""
-if ($results.Contains("hydrant") -and $null -ne $results["hydrant"].timing -and $results["hydrant"].timing.enabled) {
-    $t = $results["hydrant"].timing
-    Write-Host ("Hydrant per-hop breakdown ({0} chunks, {1:N1} B/chunk alloc, {2:F3} ms/MB CPU):" -f $t.sampleCount, $t.allocBytesPerRead, $t.cpuMsPerMb)
+foreach ($name in @("hydrant", "hydrant-streaming")) {
+    if (-not $results.Contains($name) -or $null -eq $results[$name].timing -or -not $results[$name].timing.enabled) { continue }
+    $t = $results[$name].timing
+    Write-Host ("Per-hop breakdown for {0} ({1} chunks, {2:N1} B/chunk alloc, {3:F3} ms/MB CPU):" -f $name, $t.sampleCount, $t.allocBytesPerRead, $t.cpuMsPerMb)
     Write-Host "| Hop | P50 (ms) | P99 (ms) | Mean (ms) |"
     Write-Host "|---|---:|---:|---:|"
     foreach ($h in $t.hops) {

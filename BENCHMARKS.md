@@ -114,6 +114,23 @@ A second run the same day, on another runner of the same type (AMD EPYC 9V74), g
 
 Hosted runners vary from run to run, rclone's full cache most of all, so treat any single runner result as rough. Its low disk figure in the second run is likely because rclone was still writing its cache when the script measured it. Hydrant's numbers were close in both runs.
 
+#### Why the runner looked so much slower (December 31, 2026)
+
+The runner tables above measure the mount that keeps data on disk, while the Windows 11 headline numbers use `--streaming`, which keeps nothing on disk. The Benchmark workflow now runs both. One run on Hydrant 0.9.0, unchanged (Windows Server 2025 Datacenter, AMD EPYC 7763, 16 GB, rclone v1.76.1):
+
+| Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hydrant, data on disk | 86 | 13.3 | 2.5 | 9.9 | 53.8 | 268 |
+| Hydrant, `--streaming` | 100 | 1.3 | 10.0 | 1,418.8 | 609.5 | 0 |
+| rclone, no cache | 281 | 5.8 | 24.3 | 25.4 | 599.7 | 0 |
+| rclone, full cache | 223 | 8.0 | 10.1 | 114.7 | 498.8 | 262 |
+| Download first | 9,953 | 0.2 | 896.5 | 3,106.0 | 6,614.4 | 2,048 |
+
+- **With the same setting, the runner isn't hundreds of times slower.** Across eight runner runs, `--streaming` read sequentially at 506 to 812 MB/s, against 925.1 MB/s on Windows 11, and its `cf_execute` step took 0.2 to 0.3 ms. rclone with no cache read at 582 to 937 MB/s in the same runs, so on the runner the two trade places from run to run.
+- **The mount that keeps data on disk is held back by the runner's disk.** Each `CfExecute` transfer into a placeholder took 10 to 20 ms at P50 on every runner we got, whatever its size, because the write has to finish before Windows lets the read complete. That one step is about two thirds of each chunk, and sequential reads stop near 54 to 60 MB/s.
+- **Bigger transfers alone don't fix it.** Windows sends its own small requests (often 4 KB) right at the edge of what is already on disk, and each one is its own transfer. An experiment that widened sequential requests to 4 MiB reached 77 to 102 MB/s, close to the noise between runs, and is parked on the `perf/sequential-read-ahead` branch. Reading ahead of Windows, so those small requests never come, is the next thing to try.
+- **What to quote.** The rclone comparison holds on the runner only for `--streaming`, and only as roughly even. For the mount that keeps data on disk, the Windows 11 table is the one to quote.
+
 ### First 64 KB on a fresh mount
 
 The first-read column above comes from one read per tool, and until December 31, 2026 it had a flaw: `compare.ps1` did not run its own read code before timing, so PowerShell's first-call costs (several milliseconds) landed on whichever tool ran first, which is always Hydrant. The script now runs the workload once on the local file before any tool. On the same runner and the same Hydrant build, that alone took Hydrant's first 64 KB from **11.0 ms to 2.8 ms**, while rclone without a cache went from 5.0 to 4.6 ms.
@@ -133,7 +150,7 @@ Where Hydrant's streaming read goes, medians of the first run: opening the file 
 - **Hydrant is ready the fastest.** The file appears in **58–77 ms** on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 4.7–15.9 seconds before the first byte.
 - **With `--streaming --http-client raw`, Hydrant beats both rclone modes on ready time, random reads, and sequential throughput.** On Windows 11, `--policy progressive --http-client raw --streaming` hits **66.2 MB/s** cold random (2.6× faster than `rclone-off`, 4.2× faster than `rclone-full`), **621.4 MB/s** warm random (2.7× faster than `rclone-full`, 22.8× faster than `rclone-off`), and **1,515.2 MB/s** sequential (**38.8×** faster than Hydrant's `39.1 MB/s` baseline and ahead of `rclone-full` at `1,354.3 MB/s`). Even in persistent NTFS mode (`--policy partial --http-client raw`), Hydrant hits **58 ms** ready, **2.9 ms** first read, and **541.9 MB/s** sequential.
 - **Disk use matches the chosen persistence mode.** Without `--streaming`, Hydrant persists only hydrated ranges on NTFS (`~267 MB` for the 256 MB sequential + 200 × 64 KB random workload, inspectable with `hydrant status <path> --ranges`). With `--streaming`, Hydrant uses `0 MB` on disk like `rclone --vfs-cache-mode off` while letting the Windows Cache Manager serve hot pages at over 600 MB/s. The download stores the whole 2 GB.
-- **Server runner vs. desktop Windows 11.** The hosted Windows Server runner is much slower on Hydrant's per-chunk path (1.5 MB/s cold random, 4.0 MB/s warm random, 5.7 MB/s sequential) than desktop Windows 11, so the Windows 11 table is the one to quote while the runner tracks regressions between commits.
+- **Server runner vs. desktop Windows 11.** Compared on the same setting, the runner is slower but not by orders of magnitude: `--streaming` reads sequentially at 506 to 812 MB/s there, about even with rclone. The mount that keeps data on disk is limited by the runner's disk to about 54 to 60 MB/s, so the Windows 11 table is the one to quote for that mode, while the runner tracks regressions between commits.
 
 ## Run it yourself
 
