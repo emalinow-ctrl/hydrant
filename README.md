@@ -19,6 +19,8 @@
 
 </div>
 
+<sub>Watch the [60 fps version](docs/demo.mp4).</sub>
+
 Hydrant puts remote files into a normal Windows folder. A HuggingFace model, a giant `.zip` on a web server, an S3 bucket: they all show up in Explorer right away, at full size, using no disk space. When a program reads 64 KB from the middle of a 40 GB file, Hydrant fetches those 64 KB, and nothing else.
 
 It uses the same part of Windows that OneDrive uses for "Files On-Demand". It's one small `hydrant.exe` with no installer and no dependencies.
