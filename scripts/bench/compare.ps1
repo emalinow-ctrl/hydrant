@@ -45,7 +45,7 @@ param(
     [int]    $Seed = 42,
     [int]    $Port = 18080,
     [string[]] $DriveLetters = @("R", "S"),
-    [string[]] $Tools = @("hydrant", "hydrant-streaming", "rclone-off", "rclone-full", "download"),
+    [string[]] $Tools = @("hydrant-trace", "hydrant", "hydrant-streaming", "rclone-off", "rclone-full", "download"),
     [string] $HydrantPolicy = "partial",
     [string[]] $HydrantExtraArgs = @(),
     [switch] $IncludeWebDav,
@@ -311,6 +311,7 @@ try {
         Write-Step "Running $tool"
         $r = switch ($tool) {
             "hydrant"     { Test-Hydrant $offsets }
+            "hydrant-trace" { Test-Hydrant $offsets "hydrant-trace" @("--verbose"); Get-Content (Join-Path $WorkDir "hydrant-trace.log") | Select-String 'FETCH|XFER' | Select-Object -Last 120 | ForEach-Object { Write-Host "TRACE $_" } }
             "hydrant-streaming" { Test-Hydrant $offsets "hydrant-streaming" @("--streaming") }
             "rclone-off"  { Test-RcloneMount "off" $DriveLetters[0] $offsets }
             "rclone-full" { Test-RcloneMount "full" $DriveLetters[1] $offsets }
