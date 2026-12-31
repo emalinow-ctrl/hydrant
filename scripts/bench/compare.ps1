@@ -215,7 +215,8 @@ function Test-Hydrant([int64[]] $offsets, [string] $name = "hydrant", [string[]]
         $r = Invoke-Workload $file $offsets
         $timingJson = (& $HydrantExe ctl timing --pipe $pipe 2>$null) -join "`n"
         $timing = if ($timingJson -and $timingJson.Trim().StartsWith('{')) { $timingJson | ConvertFrom-Json } else { $null }
-        $status = & $HydrantExe status $file
+        $status = & $HydrantExe status $file --ranges
+        $status | Where-Object { $_ -match '^OnDiskRanges:|^\s+\[' } | Select-Object -First 4 | ForEach-Object { Write-Host "$name $_" }
         $line = $status | Where-Object { $_ -match '^OnDiskData:\s+([\d,]+)' } | Select-Object -First 1
         $disk = if ($line) { [Math]::Round([int64](($line -replace '^OnDiskData:\s+', '') -replace '[^\d]', '') / 1MB, 2) } else { -1 }
         $r | Add-Member ready_ms $ready -PassThru | Add-Member disk_mb $disk -PassThru | Add-Member timing $timing -PassThru
