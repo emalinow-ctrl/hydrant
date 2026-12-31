@@ -2,3 +2,8 @@ Run B skipped 2026-12-31T12:31:15.4843443-05:00
 Defender is not the active real-time scanner: AMRunningMode=Not running, RealTimeProtectionEnabled=False.
 No Defender exclusion was added or removed.
 Loaded minifilters and Security Center antivirus products are in environment.txt.
+Run B skipped 2026-12-31T12:35:48.8128712-05:00
+Defender could not be turned on by -ToggleDefender; see defender-toggle.txt.
+No Defender exclusion was added or removed.
+Loaded minifilters and Security Center antivirus products are in environment.txt.
+

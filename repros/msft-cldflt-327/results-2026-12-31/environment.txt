@@ -1,4 +1,4 @@
-Recorded 2026-12-31T12:31:12.1533532-05:00
+Recorded 2026-12-31T12:35:45.7299109-05:00
 == [Environment]::OSVersion
 
 Platform      : Win32NT
@@ -66,5 +66,5 @@ Run B skipped. Defender is not the active real-time scanner: AMRunningMode=Not r
 C:\Users\Julie\AppData\Local\Temp\cldflt327-test
 
 == repro_cldflt_327.exe SHA256
-56E3E9030A71C28182620039B9CF41D361FE9D1AE43631207B5BCA5948C3A9E9
+C95DB131BD4B8B06D738AD7396508BDED446F031A23C199AE59EB1AA45571EA5
 
