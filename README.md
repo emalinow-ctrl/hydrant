@@ -121,7 +121,7 @@ Every push runs on Linux and Windows in GitHub Actions:
 
 ## Honest limits
 
-- **Two-way sync is new and S3-only.** `hydrant sync` keeps a plain folder and an S3 prefix in sync both ways, never overwriting a version it hasn't seen. Mounted sync roots are still read-only, and other backends can't be written to yet.
+- **Two-way sync is new and S3-only.** `hydrant sync` keeps a plain folder and an S3 prefix in sync both ways, and `mount-s3 --sync` uploads saved files from a mounted bucket when they are closed. Neither overwrites a version it hasn't seen. Other backends can't be written to yet.
 - **Windows only** for mounting. The core logic and its tests also run on Linux.
 - **Unaligned reads under on-demand (`partial`/`progressive`) policies.** When a read at a non-4-byte-aligned offset (`offset % 4 != 0`) straddles an already-resident 4 KB page into an unhydrated range, stock Windows `cldflt.sys` refuses the read with Win32 error `327` (even after `CfExecute` returns `S_OK`). Use `--policy full` on stock Windows 11 for programs that read at arbitrary odd offsets, or load Hydrant's experimental [`drivers/hydrantflt`](drivers/hydrantflt) minifilter to keep persistent `--policy partial` with zero alignment errors. The [Field Guide](docs/cldflt-field-guide.md) and standalone C++ repro ([`repros/msft-cldflt-327`](repros/msft-cldflt-327)) explain why.
 - **The cryptography hasn't been independently reviewed.** It uses the standard algorithms built into .NET, but treat the encrypted and signed modes as experimental until someone outside the project has checked them.

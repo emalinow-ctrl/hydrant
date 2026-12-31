@@ -23,6 +23,8 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
     public int PutObjectRequests;
     public int CopyRequests;
     public int ListPageSize = 1000;
+    public int ListRequests;
+    public int GetObjectRequests;
     public string? LastAuthorization;
 
     public byte[]? Get(string key) { lock (_gate) { return _objects.TryGetValue(key, out var o) ? o.Data : null; } }
@@ -55,6 +57,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
         string prefix = "/" + bucket + "/";
         if (request.Method == HttpMethod.Get && (path == "/" + bucket || path == prefix) && request.RequestUri.Query.Contains("list-type=2"))
         {
+            Interlocked.Increment(ref ListRequests);
             var lq = ParseQuery(request.RequestUri.Query);
             string listPrefix = lq.GetValueOrDefault("prefix") ?? string.Empty;
             int start = lq.TryGetValue("continuation-token", out string? ct) ? int.Parse(ct) : 0;
@@ -187,6 +190,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
 
             if (request.Method == HttpMethod.Get)
             {
+                Interlocked.Increment(ref GetObjectRequests);
                 if (!exists) return Error(HttpStatusCode.NotFound, "NoSuchKey");
                 if (!preconditionOk) return Error(HttpStatusCode.PreconditionFailed, "PreconditionFailed");
                 var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(current.Data) };

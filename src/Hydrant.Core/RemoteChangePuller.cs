@@ -202,6 +202,13 @@ public sealed class RemoteChangePuller
 
     private async Task AdoptOrKeepBothAsync(string path, RemoteVersion remote, Snapshot before, Counters c, CancellationToken ct)
     {
+        // A placeholder the host reports as an unmodified copy of the remote is adopted as is, never downloaded.
+        if (before.Size == remote.Size && (_options.IsInSync?.Invoke(path) ?? false))
+        {
+            await RecordPulledAsync(path, remote, before.Size, before.WriteTicks, string.Empty, ct).ConfigureAwait(false);
+            lock (c) { c.Adopted++; }
+            return;
+        }
         if (before.Size != remote.Size)
         {
             await KeepBothAsync(path, remote, before, c, ct).ConfigureAwait(false);
