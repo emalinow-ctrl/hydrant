@@ -1,4 +1,4 @@
-Recorded 2026-12-31T12:35:45.7299109-05:00
+Recorded 2026-12-31T12:45:59.5820708-05:00
 == [Environment]::OSVersion
 
 Platform      : Win32NT
@@ -24,18 +24,19 @@ LastWriteTimeUtc=2026-12-09T09:37:36.6435521Z
 Filter Name                     Num Instances    Altitude    Frame
 ------------------------------  -------------  ------------  -----
 bindflt                                 1       409800         0
-UCPD                                    7       385250.5       0
-storqosflt                              1       244000         0
+UCPD                                    5       385250.5       0
+WdFilter                                5       328010         0
+storqosflt                              0       244000         0
 wcifs                                   0       189900         0
 gameflt                                 2       189850         0
-CldFlt                                  4       180451         0
-bfs                                     9       150000         0
+CldFlt                                  2       180451         0
+bfs                                     7       150000         0
 FileCrypt                               0       141100         0
 luafv                                   1       135000         0
 UnionFS                                 0       130850         0
 npsvctrig                               1        46000         0
-Wof                                     5        40700         0
-FileInfo                                7        40500         0
+Wof                                     3        40700         0
+FileInfo                                5        40500         0
 
 == hydrantflt loaded
 No
@@ -43,15 +44,15 @@ No
 == Defender status
 
 AMProductVersion          : 4.18.26100.4
-AMEngineVersion           : 0.0.0.0
-AntivirusSignatureVersion : 
-AMRunningMode             : Not running
-RealTimeProtectionEnabled : False
-OnAccessProtectionEnabled : False
+AMEngineVersion           : 1.1.26100.4
+AntivirusSignatureVersion : 1.463.191.0
+AMRunningMode             : Normal
+RealTimeProtectionEnabled : True
+OnAccessProtectionEnabled : True
 IsTamperProtected         : False
 
 == WinDefend service
-Status=Stopped StartType=Disabled
+Status=Running StartType=Automatic
 
 == Security Center antivirus products
 
@@ -60,11 +61,11 @@ pathToSignedProductExe : windowsdefender://
 productState           : 397568
 
 == Run B decision
-Run B skipped. Defender is not the active real-time scanner: AMRunningMode=Not running, RealTimeProtectionEnabled=False.
+Run B will run (Defender real-time scanning is active).
 
 == Test sync-root base folder
 C:\Users\Julie\AppData\Local\Temp\cldflt327-test
 
 == repro_cldflt_327.exe SHA256
-C95DB131BD4B8B06D738AD7396508BDED446F031A23C199AE59EB1AA45571EA5
+7664FE650BEFE4108A057FAC4907CCBB6C1CCEC199EE258BEA3A08DF23C301AE
 
