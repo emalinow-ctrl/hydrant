@@ -21,6 +21,10 @@
 .PARAMETER ExpectPolicy
     When set (partial, progressive or full), fail unless every mount registered with that policy.
 
+.PARAMETER LatencyMb
+    When above 0, also mount a file of this many MiB and time the first 64 KB read at its middle,
+    to show what the policy costs a reader that wants a small slice of a big file.
+
 .PARAMETER RequirePass
     Exit 1 when any read fails. Without it the script only reports.
 #>
@@ -30,6 +34,7 @@ param(
     [string[]] $MountArgs = @(),
     [int] $Port = 18327,
     [string] $ExpectPolicy = '',
+    [int] $LatencyMb = 0,
     [switch] $RequirePass
 )
 
@@ -53,28 +58,43 @@ foreach ($name in $files.Keys) {
     $data[$name] = $b
 }
 
+if ($LatencyMb -gt 0) {
+    $fsBig = [IO.File]::Create("$work\src\big.bin")
+    $chunk = [byte[]]::new(1MB); $rng.NextBytes($chunk)
+    for ($i = 0; $i -lt $LatencyMb; $i++) { $fsBig.Write($chunk, 0, $chunk.Length) }
+    $fsBig.Dispose()
+}
+
 $srvPy = Join-Path $work 'range_srv.py'
 @'
 import http.server, os, socketserver, sys
 root, port = sys.argv[1], int(sys.argv[2])
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
-    def _file(self):
+    def _path(self):
         p = os.path.join(root, os.path.basename(self.path.split('?')[0]))
-        return open(p, 'rb').read() if os.path.isfile(p) else None
+        return p if os.path.isfile(p) else None
     def do_HEAD(self):
-        d = self._file()
-        if d is None: self.send_response(404); self.end_headers(); return
-        self.send_response(200); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"odd-v1"'); self.send_header('Content-Length', str(len(d))); self.end_headers()
+        p = self._path()
+        if p is None: self.send_response(404); self.end_headers(); return
+        self.send_response(200); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"odd-v1"'); self.send_header('Content-Length', str(os.path.getsize(p))); self.end_headers()
     def do_GET(self):
-        d = self._file()
-        if d is None: self.send_response(404); self.end_headers(); return
+        p = self._path()
+        if p is None: self.send_response(404); self.end_headers(); return
+        size = os.path.getsize(p)
         rng = self.headers.get('Range')
+        st, en, code = 0, size - 1, 200
         if rng and rng.startswith('bytes='):
-            s, e = rng[6:].split('-'); st = int(s); en = min(len(d) - 1, int(e) if e else len(d) - 1); ch = d[st:en + 1]
-            self.send_response(206); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"odd-v1"'); self.send_header('Content-Range', f'bytes {st}-{en}/{len(d)}'); self.send_header('Content-Length', str(len(ch))); self.end_headers(); self.wfile.write(ch)
-        else:
-            self.send_response(200); self.send_header('Content-Length', str(len(d))); self.end_headers(); self.wfile.write(d)
+            s, e = rng[6:].split('-'); st = int(s); en = min(size - 1, int(e) if e else size - 1); code = 206
+        self.send_response(code); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"odd-v1"')
+        if code == 206: self.send_header('Content-Range', f'bytes {st}-{en}/{size}')
+        self.send_header('Content-Length', str(en - st + 1)); self.end_headers()
+        with open(p, 'rb') as f:
+            f.seek(st); left = en - st + 1
+            while left > 0:
+                ch = f.read(min(left, 1 << 20))
+                if not ch: break
+                self.wfile.write(ch); left -= len(ch)
 class S(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -183,6 +203,15 @@ try {
         if ($a -and $b) { $passed++ }
     }
     Write-Host "Odd200 (200 random odd offsets, cold then warm, sync and overlapped): $passed/200 byte-exact"
+
+    if ($LatencyMb -gt 0) {
+        $fBig = Start-Mount 'big.bin'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $fs = [IO.File]::OpenRead($fBig); $fs.Position = [long]$LatencyMb * 1MB / 2
+        $buf = [byte[]]::new(65536); [void]$fs.Read($buf, 0, 65536); $fs.Dispose()
+        $sw.Stop()
+        Write-Host ("Latency: first 64 KB read at the middle of a {0} MiB file took {1:N1} ms" -f $LatencyMb, $sw.Elapsed.TotalMilliseconds)
+    }
 
     Write-Host ""
     Write-Host "Failures: $($failures.Count)"

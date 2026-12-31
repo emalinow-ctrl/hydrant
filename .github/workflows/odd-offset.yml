@@ -48,6 +48,6 @@ jobs:
         shell: pwsh
         run: |
           $extra = @('${{ matrix.args }}' -split ' ' | Where-Object { $_ })
-          $params = @{ HydrantExe = 'artifacts\win-x64\hydrant.exe'; MountArgs = $extra; ExpectPolicy = '${{ matrix.expect }}' }
+          $params = @{ HydrantExe = 'artifacts\win-x64\hydrant.exe'; MountArgs = $extra; ExpectPolicy = '${{ matrix.expect }}'; LatencyMb = 1024 }
           if ('${{ matrix.require }}' -eq 'true') { $params.RequirePass = $true }
           ./scripts/odd-offset-check.ps1 @params
