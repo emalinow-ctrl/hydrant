@@ -25,6 +25,8 @@ public sealed class RawHttpRangeClient : IDisposable
     private readonly ConcurrentDictionary<string, SeqTracker> _seqTrackers = new(StringComparer.Ordinal);
     private long _lastRttTicks;
     private int _warmUpStarted;
+    private ManualResetEventSlim? _warmUpGate;
+    private EndpointKey _warmUpEndpoint;
     private int _activePrefetchers;
     private int _disposed;
 
@@ -52,10 +54,56 @@ public sealed class RawHttpRangeClient : IDisposable
         {
             return;
         }
-        Volatile.Write(ref _warmUpStarted, 1);
+        if (Interlocked.Exchange(ref _warmUpStarted, 1) != 0)
+        {
+            return;
+        }
+        MountTimeline.MarkWarmUpStart();
         _ = GetOrBuildPrefix(url);
         bool isHttps = string.Equals(url.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var endpoint = new EndpointKey(url.Host, url.Port, isHttps);
+
+        // A first read that arrives while the warm-up is still connecting waits for this gate
+        // instead of opening a socket of its own, so it never pays more than the rest of the
+        // connect that is already under way.
+        _warmUpEndpoint = endpoint;
+        var gate = new ManualResetEventSlim(false);
+        Volatile.Write(ref _warmUpGate, gate);
+
+        // Connection 1: straight into the pool as soon as TCP (and TLS) is up.
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static state =>
+            {
+                PooledConn? conn = null;
+                try
+                {
+                    if (Volatile.Read(ref state.Self._disposed) != 0)
+                    {
+                        return;
+                    }
+                    conn = state.Self.Connect(state.Endpoint);
+                    if (Volatile.Read(ref state.Self._disposed) == 0)
+                    {
+                        state.Self._pools.GetOrAdd(state.Endpoint, static _ => new ConcurrentBag<PooledConn>()).Add(conn);
+                        conn = null;
+                        MountTimeline.MarkWarmUpDone();
+                    }
+                }
+                catch
+                {
+                    // Best-effort warm-up; the first real read will connect normally.
+                }
+                finally
+                {
+                    conn?.Dispose();
+                    state.Gate.Set();
+                }
+            },
+            (Self: this, Endpoint: endpoint, Gate: gate),
+            preferLocal: false);
+
+        // Connection 2: measures the server's time to first byte and the file size with a HEAD,
+        // then joins the pool too.
         ThreadPool.UnsafeQueueUserWorkItem(
             static state =>
             {
@@ -121,6 +169,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     {
                         state.Self._pools.GetOrAdd(state.Endpoint, static _ => new ConcurrentBag<PooledConn>()).Add(conn);
                         conn = null;
+                        MountTimeline.MarkWarmUpDone();
                     }
                 }
                 catch
@@ -205,7 +254,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
             try
             {
-                if (pool.TryTake(out conn))
+                if (TryTakePooled(pool, endpoint, cancellationToken, out conn))
                 {
                     reused = true;
                 }
@@ -215,7 +264,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 }
 
                 long reqStartTicks = Stopwatch.GetTimestamp();
-                int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, endInclusive);
+                int reqLen = BuildRequest(conn!.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
                 int got = ReadResponse(conn, effectiveUrl, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks, out Uri? redirectTarget);
@@ -315,8 +364,35 @@ public sealed class RawHttpRangeClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// Takes a pooled keep-alive connection. When the pool is empty but the mount's warm-up is
+    /// still connecting to this endpoint, waits for that connection rather than opening another.
+    /// </summary>
+    private bool TryTakePooled(ConcurrentBag<PooledConn> pool, EndpointKey endpoint, CancellationToken cancellationToken, out PooledConn? conn)
+    {
+        if (pool.TryTake(out conn))
+        {
+            return true;
+        }
+        ManualResetEventSlim? gate = Volatile.Read(ref _warmUpGate);
+        if (gate is null || gate.IsSet || !endpoint.Equals(_warmUpEndpoint))
+        {
+            return false;
+        }
+        gate.Wait(_timeoutMs, cancellationToken);
+        return pool.TryTake(out conn);
+    }
+
+    /// <summary>Test hook: extra time each new connection takes, to stand in for a slow network.</summary>
+    internal int ConnectDelayForTestsMs { get; set; }
+
     private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 4 * 1024 * 1024)
     {
+        if (ConnectDelayForTestsMs > 0)
+        {
+            Thread.Sleep(ConnectDelayForTestsMs);
+        }
+
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp)
         {
             NoDelay = true,
@@ -1297,7 +1373,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
             try
             {
-                if (pool.TryTake(out conn))
+                if (TryTakePooled(pool, endpoint, cancellationToken, out conn))
                 {
                     reused = true;
                 }
@@ -1307,7 +1383,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 }
 
                 long reqStartTicks = Stopwatch.GetTimestamp();
-                int reqLen = BuildRequest(conn.ReqBuf, prefix, offset, windowEnd);
+                int reqLen = BuildRequest(conn!.ReqBuf, prefix, offset, windowEnd);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
                 byte[] hdr = conn.HdrBuf;

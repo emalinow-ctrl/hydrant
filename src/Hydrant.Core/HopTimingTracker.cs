@@ -34,6 +34,24 @@ public sealed class TimingReportDto
     public double CpuMs { get; set; }
     public double CpuMsPerMb { get; set; }
     public List<HopStatDto> Hops { get; set; } = [];
+
+    /// <summary>The hops of the very first chunk this mount transferred (the cold read).</summary>
+    public FirstChunkDto? FirstChunk { get; set; }
+
+    /// <summary>Raw timestamps of the mount's warm-up, connect and first callback.</summary>
+    public MountTimelineDto? Timeline { get; set; }
+}
+
+public sealed class FirstChunkDto
+{
+    public double DemandAndEnqueueMs { get; set; }
+    public double WorkerWakeupMs { get; set; }
+    public double HttpFirstByteMs { get; set; }
+    public double BodyReadMs { get; set; }
+    public double CfExecuteMs { get; set; }
+    public double TraceOverheadMs { get; set; }
+    public double TotalMs { get; set; }
+    public int BytesTransferred { get; set; }
 }
 
 /// <summary>
@@ -93,6 +111,8 @@ public sealed class HopTimingTracker
     private int _writeIndex;
     private int _count;
     private long _totalBytes;
+    private HopTimingSample _first;
+    private bool _hasFirst;
 
     public bool EmitEventSource { get; }
 
@@ -112,6 +132,11 @@ public sealed class HopTimingTracker
     {
         lock (_lock)
         {
+            if (!_hasFirst)
+            {
+                _first = sample;
+                _hasFirst = true;
+            }
             _ring[_writeIndex] = sample;
             _writeIndex = (_writeIndex + 1) % _ring.Length;
             if (_count < _ring.Length)
@@ -139,11 +164,15 @@ public sealed class HopTimingTracker
     {
         HopTimingSample[] snap;
         long totalBytes;
+        HopTimingSample first;
+        bool hasFirst;
         lock (_lock)
         {
             snap = new HopTimingSample[_count];
             Array.Copy(_ring, 0, snap, 0, _count);
             totalBytes = _totalBytes;
+            first = _first;
+            hasFirst = _hasFirst;
         }
 
         long allocDelta = Math.Max(0, GC.GetTotalAllocatedBytes(precise: false) - _startAllocBytes);
@@ -159,6 +188,20 @@ public sealed class HopTimingTracker
             AllocBytesPerRead = snap.Length > 0 ? Math.Round((double)allocDelta / snap.Length, 1) : 0,
             CpuMs = Math.Round(cpuMs, 2),
             CpuMsPerMb = totalMb > 0.001 ? Math.Round(cpuMs / totalMb, 3) : 0,
+            Timeline = MountTimeline.Snapshot(),
+            FirstChunk = hasFirst
+                ? new FirstChunkDto
+                {
+                    DemandAndEnqueueMs = Math.Round(first.DemandAndEnqueueMs, 3),
+                    WorkerWakeupMs = Math.Round(first.WorkerWakeupMs, 3),
+                    HttpFirstByteMs = Math.Round(first.HttpFirstByteMs, 3),
+                    BodyReadMs = Math.Round(first.BodyReadMs, 3),
+                    CfExecuteMs = Math.Round(first.CfExecuteMs, 3),
+                    TraceOverheadMs = Math.Round(first.TraceOverheadMs, 3),
+                    TotalMs = Math.Round(first.TotalMs, 3),
+                    BytesTransferred = first.BytesTransferred,
+                }
+                : null,
         };
 
         if (snap.Length > 0)

@@ -402,6 +402,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
         }
 
         _connected = true;
+        MountTimeline.MarkConnected();
     }
 
     public unsafe void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_PLACEHOLDERS parameters)
@@ -583,6 +584,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
     public unsafe void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_DATA parameters)
     {
         long callbackTicks = _timing is not null ? Stopwatch.GetTimestamp() : 0;
+        MountTimeline.MarkFirstCallback();
         if (info.FileIdentity == null || info.FileIdentityLength == 0)
         {
             return;
