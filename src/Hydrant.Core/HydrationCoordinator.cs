@@ -28,6 +28,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     private readonly int _pipelineDepth;
     private readonly bool _wholeFileBaseline;
     private readonly bool _sequentialReadAhead;
+    private const long SequentialReadAheadMinRun = 1024 * 1024;
     private readonly bool _useDedicatedWorkers;
     private readonly ConcurrentDictionary<long, FileHydrationState> _files = new();
     private readonly Channel<long> _workChannel = Channel.CreateUnbounded<long>(
@@ -1162,10 +1163,19 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     /// we planned, widen it so one HTTP read and one transfer cover up to the sequential chunk size
     /// (4 MiB by default). The widening stops at the end of the file and at the first byte that is already
     /// delivered, in flight or demanded, so random reads and re-reads are untouched and nothing is sent twice.
+    /// Each widening stops after the first 1 MiB of a run, so short reads that Windows splits stay as asked.
     /// </summary>
     private ByteRange ExtendSequentialReadAheadLocked(FileHydrationState state, ByteRange aligned)
     {
-        if (state.LastPlannedEnd <= 0 || aligned.End >= state.FileSize || !ContinuesLastPlanLocked(state, aligned.Start))
+        if (state.LastPlannedEnd <= 0 || !ContinuesLastPlanLocked(state, aligned.Start))
+        {
+            state.SequentialRunStart = aligned.Start;
+            return aligned;
+        }
+
+        // Windows can split one small read into back-to-back requests, so only widen once the
+        // reader has gone at least 1 MiB in order. Random 64 KB reads never get there.
+        if (aligned.Start - state.SequentialRunStart < SequentialReadAheadMinRun || aligned.End >= state.FileSize)
         {
             return aligned;
         }
@@ -1658,6 +1668,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public bool Retired { get; set; }
         public long LastPlannedEnd { get; set; } = -1;
         public int SequentialRunCount { get; set; }
+        public long SequentialRunStart { get; set; } = -1;
         public long PendingCallbackTicks { get; set; }
         public long PendingEnqueuedTicks { get; set; }
 

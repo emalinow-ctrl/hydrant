@@ -82,11 +82,13 @@ public sealed class SequentialReadAheadTests
 
         await Fetch(c, ctx, 0, Kib512);
         await Fetch(c, ctx, Kib512, Kib512);
+        await Fetch(c, ctx, Mib, Kib512);
 
         Assert.Empty(exec.Violations);
         Assert.Equal((0L, (int)Kib512), exec.Transfers[0]);
-        Assert.Equal((Kib512, (int)(4 * Mib)), exec.Transfers[1]);
-        Assert.Equal(content.AsSpan(0, (int)(Kib512 + 4 * Mib)).ToArray(), exec.Disk().AsSpan(0, (int)(Kib512 + 4 * Mib)).ToArray());
+        Assert.Equal((Kib512, (int)Kib512), exec.Transfers[1]); // still under the 1 MiB run
+        Assert.Equal((Mib, (int)(4 * Mib)), exec.Transfers[2]);
+        Assert.Equal(content.AsSpan(0, (int)(5 * Mib)).ToArray(), exec.Disk().AsSpan(0, (int)(5 * Mib)).ToArray());
     }
 
     [Fact]
@@ -122,7 +124,21 @@ public sealed class SequentialReadAheadTests
         int without = await Scan(readAhead: false);
         int with = await Scan(readAhead: true);
         Assert.Equal(64, without);
-        Assert.True(with <= 10, $"expected at most 10 transfers with read-ahead, got {with}");
+        Assert.True(with <= 12, $"expected at most 12 transfers with read-ahead, got {with}");
+    }
+
+    [Fact]
+    public async Task SplitSmallReadIsNotWidened()
+    {
+        var (content, ctx) = MakeFile(16 * Mib);
+        var exec = new RecordingExecutor(content.Length);
+        await using var c = Make(new MemoryBlobStore(content), exec, readAhead: true);
+
+        // One 64 KB read that Windows hands over as two back-to-back requests.
+        await Fetch(c, ctx, 8 * Mib, 32_768);
+        await Fetch(c, ctx, 8 * Mib + 32_768, 32_768);
+
+        Assert.All(exec.Transfers, t => Assert.Equal(32_768, t.Length));
     }
 
     [Fact]
@@ -149,8 +165,9 @@ public sealed class SequentialReadAheadTests
 
         await Fetch(c, ctx, 2 * Mib, 65_536);          // a random read lands first
         await Fetch(c, ctx, 0, Kib512);
-        await Fetch(c, ctx, Kib512, Kib512);           // widened, but must stop at 2 MiB
-        Assert.Equal((Kib512, (int)(2 * Mib - Kib512)), exec.Transfers[^1]);
+        await Fetch(c, ctx, Kib512, Kib512);
+        await Fetch(c, ctx, Mib, Kib512);              // widened, but must stop at 2 MiB
+        Assert.Equal((Mib, (int)Mib), exec.Transfers[^1]);
 
         await Fetch(c, ctx, 2 * Mib + 65_536, 65_536); // continues from the random read's end
         Assert.Equal((2 * Mib + 65_536, (int)(size - (2 * Mib + 65_536))), exec.Transfers[^1]);
