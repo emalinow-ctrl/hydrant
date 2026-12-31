@@ -90,8 +90,8 @@ function Start-Mount([string] $name) {
     $root = "$work\m-$($name -replace '\W','')"
     New-Item -ItemType Directory -Force $root | Out-Null
     $log = "$work\$name.log"
-    $args = @('mount-http', "http://127.0.0.1:$Port/$name", $root, '--http-client', 'raw') + $MountArgs
-    $p = Start-Process $HydrantExe -ArgumentList $args -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    $argv = @('mount-http', "http://127.0.0.1:$Port/$name", $root, '--http-client', 'raw') + $MountArgs
+    $p = Start-Process $HydrantExe -ArgumentList $argv -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $path = Join-Path $root $name
     for ($i = 0; $i -lt 120; $i++) {
         if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet) -and (Test-Path $path)) { break }
