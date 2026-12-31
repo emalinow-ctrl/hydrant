@@ -15,7 +15,7 @@ internal static class SyncCommands
     public static void PrintUsage()
     {
         Console.WriteLine("  hydrant sync <localDir> <endpointUrl> <bucket> --journal DIR [--prefix p/] [--region r] [--access-key K] [--secret-key S]");
-        Console.WriteLine("               [--once] [--rescan] [--interval SECONDS] [--device NAME] [--parallel-files N] [--parallel-parts N] [--pipe hydrant-sync]");
+        Console.WriteLine("               [--once] [--rescan] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 32] [--pipe hydrant-sync]");
         Console.WriteLine("  hydrant conflicts [list|keep-local|keep-remote|keep-both] [id] [--pipe hydrant-sync | --journal DIR --root DIR] [--all]");
         Console.WriteLine("  hydrant subscribe [--pipe hydrant-sync]");
     }
@@ -51,8 +51,9 @@ internal static class SyncCommands
         var options = new UploadPipelineOptions
         {
             DeviceName = Program.GetStringOption(args, "--device", Environment.MachineName),
-            MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 4), 1, 64),
-            MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 4), 1, 16),
+            MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 32), 1, 128),
+            MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 8), 1, 16),
+            MaxBufferedBytes = Math.Clamp(Program.GetIntOption(args, "--max-buffer-mb", 32), 8, 4096) * 1024L * 1024,
         };
 
         using S3MutableStore store = S3MutableStore.Create(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken);

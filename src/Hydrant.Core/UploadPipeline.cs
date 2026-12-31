@@ -9,9 +9,16 @@ public sealed record UploadPipelineOptions
     /// <summary>Goes into conflict-copy names, so two machines never pick the same one.</summary>
     public string DeviceName { get; init; } = Environment.MachineName;
 
-    public int MaxParallelFiles { get; init; } = 4;
+    /// <summary>
+    /// Files uploaded at once. Small files are bound by round trips, not bandwidth, so many run together; memory is
+    /// bounded separately by <see cref="MaxBufferedBytes"/>.
+    /// </summary>
+    public int MaxParallelFiles { get; init; } = 32;
 
-    public int MaxParallelParts { get; init; } = 4;
+    public int MaxParallelParts { get; init; } = 8;
+
+    /// <summary>All part buffers of all uploads together stay within this many bytes.</summary>
+    public long MaxBufferedBytes { get; init; } = 32L * 1024 * 1024;
 
     public long PartSize { get; init; } = 8L * 1024 * 1024;
 
@@ -83,6 +90,7 @@ public sealed class UploadPipeline
     private readonly string _root;
     private readonly UploadPipelineOptions _options;
     private readonly SemaphoreSlim _runGate = new(1, 1);
+    private readonly UploadBufferPool _buffers;
 
     public UploadPipeline(ISyncJournal journal, IMutableBlobStore store, SyncStateStore state, string localRoot, UploadPipelineOptions? options = null)
     {
@@ -95,6 +103,7 @@ public sealed class UploadPipeline
         _state = state;
         _root = Path.GetFullPath(localRoot);
         _options = options ?? new UploadPipelineOptions();
+        _buffers = new UploadBufferPool(Math.Max(_options.MaxBufferedBytes, 1024 * 1024));
     }
 
     /// <summary>Raised for each upload, delete, rename, conflict and failure. Handlers must not throw.</summary>
@@ -226,6 +235,12 @@ public sealed class UploadPipeline
         {
             into.Add(path);
         }
+        string full = LocalPath(path);
+        if (path.Length > 0 && File.Exists(full))
+        {
+            // A plain file: nothing can be under it. Skipping the scan keeps a burst of changes linear, not quadratic.
+            return;
+        }
         string prefix = path.Length == 0 ? string.Empty : path + "/";
         foreach (KeyValuePair<string, SyncedFile> kv in _state.Snapshot())
         {
@@ -234,7 +249,6 @@ public sealed class UploadPipeline
                 into.Add(kv.Key);
             }
         }
-        string full = LocalPath(path);
         if (Directory.Exists(full))
         {
             into.Remove(path);
@@ -403,6 +417,9 @@ public sealed class UploadPipeline
             string sha;
             long sent = 0;
             bool committed = false;
+            // A one-part upload may send its bytes only at commit, so its buffer stays held until then.
+            byte[]? heldUntilCommit = null;
+            int heldLength = 0;
             try
             {
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -415,17 +432,51 @@ public sealed class UploadPipeline
                     for (int n = 1; n <= partCount; n++)
                     {
                         int len = (int)Math.Min(partSize, size - (n - 1) * partSize);
-                        byte[] buf = ArrayPool<byte>.Shared.Rent(Math.Max(len, 1));
+                        // Wait for this file's part slot first, then for room in the shared budget, so a file
+                        // never holds budget it cannot use yet.
+                        bool skip = have.Contains(n);
+                        if (!skip)
+                        {
+                            await parts.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        byte[] buf;
+                        try
+                        {
+                            buf = await _buffers.RentAsync(len, ct).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            if (!skip)
+                            {
+                                parts.Release();
+                            }
+                            throw;
+                        }
                         bool handedOff = false;
                         try
                         {
                             await fs.ReadExactlyAsync(buf.AsMemory(0, len), ct).ConfigureAwait(false);
                             hash.AppendData(buf, 0, len);
-                            if (have.Contains(n))
+                            if (skip)
                             {
                                 continue;
                             }
-                            await parts.WaitAsync(ct).ConfigureAwait(false);
+                            if (partCount == 1)
+                            {
+                                handedOff = true;
+                                heldUntilCommit = buf;
+                                heldLength = len;
+                                try
+                                {
+                                    await session.PutPartAsync(1, buf.AsMemory(0, len), ct).ConfigureAwait(false);
+                                    sent += len;
+                                }
+                                finally
+                                {
+                                    parts.Release();
+                                }
+                                continue;
+                            }
                             int part = n;
                             handedOff = true;
                             inflight.Add(Task.Run(async () =>
@@ -437,7 +488,7 @@ public sealed class UploadPipeline
                                 }
                                 finally
                                 {
-                                    ArrayPool<byte>.Shared.Return(buf);
+                                    _buffers.Return(buf, len);
                                     parts.Release();
                                 }
                             }, ct));
@@ -451,7 +502,11 @@ public sealed class UploadPipeline
                         {
                             if (!handedOff)
                             {
-                                ArrayPool<byte>.Shared.Return(buf);
+                                _buffers.Return(buf, len);
+                                if (!skip)
+                                {
+                                    parts.Release();
+                                }
                             }
                         }
                     }
@@ -489,6 +544,13 @@ public sealed class UploadPipeline
                 // A refused commit or a file that changed leaves nothing worth resuming; free the parts on the server.
                 try { await session.AbortAsync(CancellationToken.None).ConfigureAwait(false); } catch (Exception) { }
                 throw;
+            }
+            finally
+            {
+                if (heldUntilCommit is not null)
+                {
+                    _buffers.Return(heldUntilCommit, heldLength);
+                }
             }
         }
     }
