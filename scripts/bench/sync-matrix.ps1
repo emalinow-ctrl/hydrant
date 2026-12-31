@@ -166,6 +166,9 @@ if ($Case -ne "detect") {
     $run = "hydrant-bench-" + (Get-Date -Format "yyyyMMdd-HHmmss")
     if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force }
     New-Item -ItemType Directory -Force $WorkDir | Out-Null
+    # An empty config file of our own, so rclone stops warning on every call that it has none.
+    $env:RCLONE_CONFIG = Join-Path $WorkDir "rclone.conf"
+    New-Item -ItemType File -Force $env:RCLONE_CONFIG | Out-Null
     $results = [ordered]@{ run = $run; machine = (Get-CimInstance Win32_Processor).Name; files = $Files; large_file_mb = $LargeFileMb; cases = [ordered]@{} }
 
     function Invoke-HydrantSync([string] $dir, [string] $prefix, [string] $journal, [string] $log, [switch] $Rescan) {
@@ -243,19 +246,20 @@ if ($Case -ne "detect") {
             function Test-NoLoss([string] $dir, [string] $pfx) {
                 $remote = @{}
                 (& $Rclone lsf -R --files-only "hbench:$Bucket/$pfx") | ForEach-Object { $remote[$_] = $true }
-                $lost = @()
-                foreach ($n in $localOnly) { if ((Get-Content -Raw (Join-Path $dir $n)) -ne "local edit of $n") { $lost += "local:$n" } }
-                foreach ($n in $remoteOnly) { if ((Get-Content -Raw (Join-Path $dir $n)) -ne "remote edit of $n") { $lost += "remote:$n" } }
+                $lost = [Collections.Generic.List[string]]::new()
+                foreach ($n in $localOnly) { if ((Get-Content -Raw (Join-Path $dir $n)) -ne "local edit of $n") { $lost.Add("local:$n") } }
+                foreach ($n in $remoteOnly) { if ((Get-Content -Raw (Join-Path $dir $n)) -ne "remote edit of $n") { $lost.Add("remote:$n") } }
                 foreach ($n in $both) {
                     $stem = [IO.Path]::GetFileNameWithoutExtension($n); $folder = [IO.Path]::GetDirectoryName((Join-Path $dir $n))
                     $copies = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -like "$stem*" })
                     $texts = @($copies | ForEach-Object { Get-Content -Raw $_.FullName })
-                    if (-not ($texts -contains "local edit of $n") -or -not ($texts -contains "remote edit of $n")) { $lost += "both:$n" }
+                    if (-not ($texts -contains "local edit of $n") -or -not ($texts -contains "remote edit of $n")) { $lost.Add("both:$n") }
                 }
-                return $lost
+                return $lost.ToArray()
             }
-            $hLost = Test-NoLoss $hdir "$run/bidir-h"
-            $rLost = Test-NoLoss $rdir "$run/bidir-r"
+            # @() keeps an empty or one-item result an array, so .Count works under StrictMode.
+            $hLost = @(Test-NoLoss $hdir "$run/bidir-h")
+            $rLost = @(Test-NoLoss $rdir "$run/bidir-r")
             $results.cases["bidir"] = [ordered]@{
                 hydrant_s = $h.Seconds; rclone_bisync_s = $r.Seconds; hydrant_peak_mb = $h.PeakMb; rclone_peak_mb = $r.PeakMb
                 hydrant_lost = $hLost; rclone_lost = $rLost; G7_no_silent_overwrite = $hLost.Count -eq 0
