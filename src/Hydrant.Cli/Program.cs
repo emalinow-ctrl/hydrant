@@ -109,7 +109,7 @@ internal static class Program
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
         Console.WriteLine("  hydrant journal <dir> [--from LSN]                    print a sync journal");
         Console.WriteLine("  hydrant journal-crash-test [--rounds N]                kill a journal writer at random points and check no acknowledged append is lost");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy auto|full|partial|progressive] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
@@ -443,7 +443,18 @@ internal static class Program
 
         try
         {
-            var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+            var policyDecision = HydrationPolicyChoice.Resolve(
+                GetStringOption(args, "--policy", HydrationPolicyChoice.AutoOptionValue),
+                AlignmentFilterProbe.IsRunning());
+            var policy = ToCfPolicy(policyDecision.Policy);
+            if (policyDecision.Warning is not null)
+            {
+                Console.Error.WriteLine($"Warning: {policyDecision.Warning}");
+            }
+            else if (policyDecision.Automatic)
+            {
+                Console.WriteLine($"Using --policy {policyDecision.Policy.ToString().ToLowerInvariant()} ({policyDecision.Reason}).");
+            }
             var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
             int workers = GetIntOption(args, "--workers", 16);
             bool lazyTree = HasFlag(args, "--lazy-tree");
@@ -785,12 +796,11 @@ internal static class Program
         return 1;
     }
 
-    private static CF_HYDRATION_POLICY_PRIMARY ParsePolicy(string policyStr) => policyStr.ToLowerInvariant() switch
+    private static CF_HYDRATION_POLICY_PRIMARY ToCfPolicy(HydrationPolicyKind kind) => kind switch
     {
-        "partial" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PARTIAL,
-        "progressive" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PROGRESSIVE,
-        "full" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
-        _ => throw new ArgumentException($"Unknown policy: {policyStr}"),
+        HydrationPolicyKind.Partial => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PARTIAL,
+        HydrationPolicyKind.Progressive => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PROGRESSIVE,
+        _ => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
     };
 
     private static HydrateMode ParseHydrateMode(string modeStr) => modeStr.ToLowerInvariant() switch

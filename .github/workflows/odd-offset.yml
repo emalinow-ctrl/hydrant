@@ -26,12 +26,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: default,             args: '',                                 require: true  }
-          - { name: full,                args: '--policy full',                    require: true  }
-          - { name: partial,             args: '--policy partial',                 require: false }
-          - { name: progressive,         args: '--policy progressive',             require: false }
-          - { name: partial-streaming,   args: '--policy partial --streaming',     require: false }
-          - { name: default-streaming,   args: '--streaming',                      require: true  }
+          - { name: default,             args: '',                              expect: full, require: true  }
+          - { name: default-streaming,   args: '--streaming',                   expect: full, require: true  }
+          - { name: full,                args: '--policy full',                 expect: full, require: true  }
+          - { name: full-streaming,      args: '--policy full --streaming',     expect: full, require: true  }
+          - { name: partial,             args: '--policy partial',              expect: '',   require: false }
+          - { name: progressive,         args: '--policy progressive',          expect: '',   require: false }
+          - { name: partial-streaming,   args: '--policy partial --streaming',  expect: '',   require: false }
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +48,6 @@ jobs:
         shell: pwsh
         run: |
           $extra = @('${{ matrix.args }}' -split ' ' | Where-Object { $_ })
-          $params = @{ HydrantExe = 'artifacts\win-x64\hydrant.exe'; MountArgs = $extra }
+          $params = @{ HydrantExe = 'artifacts\win-x64\hydrant.exe'; MountArgs = $extra; ExpectPolicy = '${{ matrix.expect }}' }
           if ('${{ matrix.require }}' -eq 'true') { $params.RequirePass = $true }
           ./scripts/odd-offset-check.ps1 @params

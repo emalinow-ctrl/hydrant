@@ -18,6 +18,9 @@
     Extra arguments for `hydrant mount-http`, for example '--policy','partial'.
     Leave empty to test Hydrant's default policy.
 
+.PARAMETER ExpectPolicy
+    When set (partial, progressive or full), fail unless every mount registered with that policy.
+
 .PARAMETER RequirePass
     Exit 1 when any read fails. Without it the script only reports.
 #>
@@ -26,6 +29,7 @@ param(
     [string] $HydrantExe = ".\artifacts\win-x64\hydrant.exe",
     [string[]] $MountArgs = @(),
     [int] $Port = 18327,
+    [string] $ExpectPolicy = '',
     [switch] $RequirePass
 )
 
@@ -104,6 +108,11 @@ function Start-Mount([string] $name) {
     }
     $mounts[$name] = @{ Process = $p; Root = $root; Log = $log }
     Get-Content $log | Select-String -Pattern 'policy' | ForEach-Object { Write-Host "  [$name] $($_.Line)" }
+    if (Test-Path "$log.err") { Get-Content "$log.err" | ForEach-Object { Write-Host "  [$name] stderr: $_" } }
+    if ($ExpectPolicy) {
+        $want = "policy=CF_HYDRATION_POLICY_$($ExpectPolicy.ToUpperInvariant())"
+        if (-not (Select-String -Path $log -Pattern $want -SimpleMatch -Quiet)) { throw "Mount for $name did not register with $want" }
+    }
     return $path
 }
 
@@ -126,7 +135,12 @@ function Check([string] $label, [string] $name, [string] $path, [long] $offset, 
         $got = Read-Range $path $offset $length $overlapped
         $want = [byte[]]::new($expLen); [Array]::Copy($src, $offset, $want, 0, $expLen)
         if ($got.Length -ne $expLen -or -not [Linq.Enumerable]::SequenceEqual($got, $want)) {
-            $failures.Add("$label mismatch off=$offset len=$length got=$($got.Length) exp=$expLen")
+            $first = -1; $bad = 0; $zeros = 0
+            for ($k = 0; $k -lt [Math]::Min($got.Length, $expLen); $k++) {
+                if ($got[$k] -ne $want[$k]) { $bad++; if ($first -lt 0) { $first = $k }; if ($got[$k] -eq 0) { $zeros++ } }
+            }
+            $firstAbs = if ($first -ge 0) { $offset + $first } else { -1 }
+            $failures.Add("$label mismatch off=$offset len=$length got=$($got.Length) exp=$expLen firstBad=+$first (file $firstAbs, page offset $($firstAbs % 4096)) badBytes=$bad zeroBytes=$zeros")
             $codes['mismatch'] = 1 + ($codes['mismatch'] ?? 0)
             return $false
         }
@@ -173,7 +187,7 @@ try {
     Write-Host ""
     Write-Host "Failures: $($failures.Count)"
     foreach ($k in $codes.Keys) { Write-Host "  $k : $($codes[$k])" }
-    $failures | Select-Object -First 20 | ForEach-Object { Write-Host "  $_" }
+    $failures | Select-Object -First 40 | ForEach-Object { Write-Host "  $_" }
     if ($failures.Count -gt 0) { $exit = 1 }
 } finally {
     foreach ($m in $mounts.Values) {
