@@ -104,7 +104,15 @@ with S(('127.0.0.1', port), H) as httpd:
 
 $python = (Get-Command python -ErrorAction SilentlyContinue) ?? (Get-Command python3)
 $srv = Start-Process $python.Source -ArgumentList @($srvPy, "$work\src", "$Port") -PassThru -NoNewWindow
-Start-Sleep -Seconds 2
+# Wait until the range server answers; a cold runner can take several seconds to start Python.
+$ready = $false
+for ($i = 0; $i -lt 120 -and -not $srv.HasExited; $i++) {
+    try {
+        $tcp = [Net.Sockets.TcpClient]::new()
+        $tcp.Connect('127.0.0.1', $Port); $tcp.Dispose(); $ready = $true; break
+    } catch { Start-Sleep -Milliseconds 250 }
+}
+if (-not $ready) { throw "The local range server did not start on port $Port" }
 
 $mounts = @{}
 $failures = [System.Collections.Generic.List[string]]::new()
@@ -115,14 +123,23 @@ function Start-Mount([string] $name) {
     New-Item -ItemType Directory -Force $root | Out-Null
     $log = "$work\$name.log"
     $argv = @('mount-http', "http://127.0.0.1:$Port/$name", $root, '--http-client', 'raw') + $MountArgs
-    $p = Start-Process $HydrantExe -ArgumentList $argv -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $path = Join-Path $root $name
-    for ($i = 0; $i -lt 240; $i++) {
-        if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet) -and (Test-Path $path)) { break }
-        if ($p.HasExited) { break }
-        Start-Sleep -Milliseconds 250
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $p = Start-Process $HydrantExe -ArgumentList $argv -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        for ($i = 0; $i -lt 240; $i++) {
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet) -and (Test-Path $path)) { break }
+            if ($p.HasExited) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ((Test-Path $path) -and -not $p.HasExited) { break }
+        Write-Host "  [$name] mount attempt $attempt exited early (code $(if ($p.HasExited) { $p.ExitCode } else { 'running' }))"
+        if (Test-Path $log) { Get-Content $log | ForEach-Object { Write-Host "  [$name] $_" } }
+        if (Test-Path "$log.err") { Get-Content "$log.err" | ForEach-Object { Write-Host "  [$name] stderr: $_" } }
+        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        & $HydrantExe unmount $root *> $null
+        Start-Sleep -Seconds 2
     }
-    if (-not (Test-Path $path)) {
+    if (-not (Test-Path $path) -or $p.HasExited) {
         Write-Host "--- mount log ($name) ---"; if (Test-Path $log) { Get-Content $log }; if (Test-Path "$log.err") { Get-Content "$log.err" }
         throw "Mount for $name did not come up"
     }
