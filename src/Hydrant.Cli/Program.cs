@@ -66,6 +66,9 @@ internal static class Program
             case "mounts": return RunMountsList(args[1..]);
             case "mount-add": return RunMountAdd(args[1..]);
             case "mount-remove": return RunMountRemove(args[1..]);
+            case "sync": return SyncCommands.Sync(args[1..]);
+            case "conflicts": return SyncCommands.Conflicts(args[1..]);
+            case "subscribe": return SyncCommands.Subscribe(args[1..]);
         }
 
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299))
@@ -126,6 +129,7 @@ internal static class Program
         Console.WriteLine("  hydrant mount-add <mountCommand> <args...> [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant mount-remove <syncRootPath> [--unmount] [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant ctl <status|mounts|timing|dehydrate-all|stop> [--pipe hydrant-ctl]");
+        SyncCommands.PrintUsage();
         Console.WriteLine("  hydrant unmount <syncRootPath>   |   hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin/unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
         Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");

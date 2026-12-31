@@ -1,0 +1,582 @@
+using System.Buffers;
+using System.Globalization;
+using System.Security.Cryptography;
+
+namespace Hydrant.Core;
+
+public sealed record UploadPipelineOptions
+{
+    /// <summary>Goes into conflict-copy names, so two machines never pick the same one.</summary>
+    public string DeviceName { get; init; } = Environment.MachineName;
+
+    public int MaxParallelFiles { get; init; } = 4;
+
+    public int MaxParallelParts { get; init; } = 4;
+
+    public long PartSize { get; init; } = 8L * 1024 * 1024;
+
+    /// <summary>
+    /// Host check that a file is an unmodified placeholder of the remote copy (Cloud Files in-sync state), so a
+    /// rescan neither hydrates nor uploads it.
+    /// </summary>
+    public Func<string, bool>? IsInSync { get; init; }
+
+    /// <summary>Called after each commit so the host can mark the placeholder in sync. Must not throw.</summary>
+    public Action<string, RemoteVersion>? OnCommitted { get; init; }
+
+    /// <summary>
+    /// Host hook for a remote change: turn the local file into a placeholder of the new version instead of
+    /// downloading it. Returns false to fall back to a download.
+    /// </summary>
+    public Func<string, RemoteVersion, CancellationToken, Task<bool>>? UpdatePlaceholder { get; init; }
+
+    public Func<DateTime> UtcNow { get; init; } = static () => DateTime.UtcNow;
+}
+
+public enum SyncEventKind : byte
+{
+    Uploaded,
+    Deleted,
+    Renamed,
+    Conflict,
+    Failed,
+    Pulled,
+    DeletedLocal,
+}
+
+/// <summary>One thing the pipeline did, for progress output and the control pipe's event stream.</summary>
+public readonly record struct SyncEvent(SyncEventKind Kind, string Path, string? OtherPath, long Bytes, string? Detail);
+
+public sealed record UploadRunResult(
+    int Uploaded,
+    int Deleted,
+    int Renamed,
+    int Skipped,
+    int Conflicts,
+    int Failed,
+    long BytesSent,
+    long ReplayedThroughLsn,
+    bool Checkpointed,
+    IReadOnlyList<string> Errors);
+
+/// <summary>
+/// Sends local changes recorded in the sync journal to an <see cref="IMutableBlobStore"/>.
+/// </summary>
+/// <remarks>
+/// <para>A run replays the journal past its checkpoint to learn which paths changed, then reconciles each path
+/// against the disk and <see cref="SyncStateStore"/>: the disk is the truth for local content, the state is the
+/// last version both sides agreed on, and every remote write is conditioned on that version. A remote that moved
+/// on is never overwritten; the local copy goes up as a conflict copy beside it instead.</para>
+/// <para>Crash safety: an upload is journaled as started (with its resume token) before any part is sent and as
+/// committed before the state file is saved, so a run after a crash rebuilds the state from the journal and
+/// resumes an interrupted multipart upload when the file has not changed since. The checkpoint only moves past
+/// records whose work finished.</para>
+/// </remarks>
+public sealed class UploadPipeline
+{
+    private const string DeletedDetail = SyncStateFolding.DeletedDetail;
+    private const string RenameDetail = SyncStateFolding.RenameDetail;
+
+    private readonly ISyncJournal _journal;
+    private readonly IMutableBlobStore _store;
+    private readonly SyncStateStore _state;
+    private readonly string _root;
+    private readonly UploadPipelineOptions _options;
+    private readonly SemaphoreSlim _runGate = new(1, 1);
+
+    public UploadPipeline(ISyncJournal journal, IMutableBlobStore store, SyncStateStore state, string localRoot, UploadPipelineOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(journal);
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentException.ThrowIfNullOrWhiteSpace(localRoot);
+        _journal = journal;
+        _store = store;
+        _state = state;
+        _root = Path.GetFullPath(localRoot);
+        _options = options ?? new UploadPipelineOptions();
+    }
+
+    /// <summary>Raised for each upload, delete, rename, conflict and failure. Handlers must not throw.</summary>
+    public event Action<SyncEvent>? Progress;
+
+    public async Task<UploadRunResult> RunOnceAsync(CancellationToken cancellationToken)
+    {
+        await _runGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RunCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _runGate.Release();
+        }
+    }
+
+    private sealed class RunCounters
+    {
+        public int Uploaded, Deleted, Renamed, Skipped, Conflicts, Failed;
+        public long Bytes;
+        public readonly List<string> Errors = [];
+    }
+
+    private readonly record struct StartedUpload(long Size, long WriteTicks, long PartSize, string Token);
+
+    private async Task<UploadRunResult> RunCoreAsync(CancellationToken cancellationToken)
+    {
+        // 1. Fold the journal: which paths changed locally, what was committed, what was left half-uploaded.
+        var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var renames = new List<(string From, string To)>();
+        var started = new Dictionary<string, StartedUpload>(StringComparer.OrdinalIgnoreCase);
+        bool rescan = false;
+        long last = 0;
+        await foreach (JournalRecord r in _journal.ReplayAsync(0, cancellationToken).ConfigureAwait(false))
+        {
+            last = r.Lsn;
+            string path = IVfsHost.NormalizeRelativePath(r.Path);
+            switch (r.Kind)
+            {
+                case JournalRecordKind.Create or JournalRecordKind.Write or JournalRecordKind.Delete:
+                    touched.Add(path);
+                    break;
+                case JournalRecordKind.Rename when r.OtherPath is not null:
+                    string to = IVfsHost.NormalizeRelativePath(r.OtherPath);
+                    renames.Add((path, to));
+                    touched.Add(path);
+                    touched.Add(to);
+                    break;
+                case JournalRecordKind.RescanNeeded:
+                    rescan = true;
+                    break;
+                case JournalRecordKind.UploadStarted when TryParseStarted(r.Detail, out StartedUpload s):
+                    started[path] = s;
+                    break;
+                case JournalRecordKind.Committed:
+                    started.Remove(path);
+                    SyncStateFolding.Apply(_state, r);
+                    break;
+                case JournalRecordKind.RemoteChanged:
+                    SyncStateFolding.Apply(_state, r);
+                    break;
+            }
+        }
+
+        var counters = new RunCounters();
+
+        // 2. Renames first, in order, so a moved file is copied on the server instead of sent again.
+        foreach ((string from, string to) in renames)
+        {
+            await ApplyRenameAsync(from, to, counters, cancellationToken).ConfigureAwait(false);
+        }
+
+        // 3. Reconcile every touched file against the disk and the agreed state.
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string p in touched)
+        {
+            ExpandPath(p, files);
+        }
+        if (rescan)
+        {
+            ExpandPath(string.Empty, files);
+        }
+
+        using var gate = new SemaphoreSlim(Math.Max(1, _options.MaxParallelFiles));
+        var tasks = new List<Task>(files.Count);
+        foreach (string file in files.Order(StringComparer.Ordinal))
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            started.TryGetValue(file, out StartedUpload resume);
+            tasks.Add(Task.Run(async () =>
+            {
+                try
+                {
+                    await ReconcileAsync(file, resume, counters, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }, cancellationToken));
+        }
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        _state.Save();
+        bool checkpointed = false;
+        if (counters.Failed == 0 && last > 0)
+        {
+            await _journal.CheckpointAsync(last, cancellationToken).ConfigureAwait(false);
+            checkpointed = true;
+        }
+
+        lock (counters)
+        {
+            return new UploadRunResult(counters.Uploaded, counters.Deleted, counters.Renamed, counters.Skipped, counters.Conflicts,
+                counters.Failed, counters.Bytes, last, checkpointed, [.. counters.Errors]);
+        }
+    }
+
+    // Adds a path, every known file under it (it may have been a directory), and every file on disk under it.
+    private void ExpandPath(string path, HashSet<string> into)
+    {
+        if (!IsSafeRelative(path))
+        {
+            return;
+        }
+        if (IsSyncablePath(path))
+        {
+            into.Add(path);
+        }
+        string prefix = path.Length == 0 ? string.Empty : path + "/";
+        foreach (KeyValuePair<string, SyncedFile> kv in _state.Snapshot())
+        {
+            if (prefix.Length == 0 || kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                into.Add(kv.Key);
+            }
+        }
+        string full = LocalPath(path);
+        if (Directory.Exists(full))
+        {
+            into.Remove(path);
+            var opts = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
+            foreach (string f in Directory.EnumerateFiles(full, "*", opts))
+            {
+                string rel = Path.GetRelativePath(_root, f).Replace('\\', '/');
+                if (IsSyncablePath(rel))
+                {
+                    into.Add(rel);
+                }
+            }
+        }
+    }
+
+    private async Task ApplyRenameAsync(string from, string to, RunCounters c, CancellationToken ct)
+    {
+        string fromPrefix = from + "/";
+        foreach ((string oldPath, SyncedFile f) in _state.Snapshot())
+        {
+            string? newPath = string.Equals(oldPath, from, StringComparison.OrdinalIgnoreCase) ? to
+                : oldPath.StartsWith(fromPrefix, StringComparison.OrdinalIgnoreCase) ? to + "/" + oldPath[fromPrefix.Length..]
+                : null;
+            if (newPath is null || !IsSafeRelative(newPath) || _state.TryGet(newPath, out _))
+            {
+                continue;
+            }
+
+            // Copy on the server only if the file arrived unchanged; otherwise reconcile sends it as new content.
+            var info = new FileInfo(LocalPath(newPath));
+            if (!info.Exists || info.Length != f.LocalSize || info.LastWriteTimeUtc.Ticks != f.LocalWriteTicks || File.Exists(LocalPath(oldPath)))
+            {
+                continue;
+            }
+            try
+            {
+                RemoteVersion moved = await _store.RenameAsync(oldPath, newPath, Precondition.IfMatch(f.Remote), ct).ConfigureAwait(false);
+                await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, newPath, oldPath, moved,
+                    SyncStateFolding.FormatSynced(RenameDetail, f.LocalSize, f.LocalWriteTicks, f.ContentSha256), Now()), ct).ConfigureAwait(false);
+                _state.Remove(oldPath);
+                _state.Set(newPath, f with { Remote = moved });
+                _options.OnCommitted?.Invoke(newPath, moved);
+                lock (c) { c.Renamed++; }
+                Raise(new SyncEvent(SyncEventKind.Renamed, oldPath, newPath, 0, null));
+            }
+            catch (PreconditionFailedException)
+            {
+                // The source changed remotely or the destination exists. Leave the source alone; reconcile uploads the
+                // destination as a new file, which becomes a conflict copy if that path is taken.
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Fail(c, oldPath, "rename", ex);
+            }
+        }
+    }
+
+    private async Task ReconcileAsync(string path, StartedUpload resume, RunCounters c, CancellationToken ct)
+    {
+        try
+        {
+            bool known = _state.TryGet(path, out SyncedFile? agreed);
+            var info = new FileInfo(LocalPath(path));
+            if (!info.Exists)
+            {
+                if (known)
+                {
+                    await DeleteRemoteAsync(path, agreed!, c, ct).ConfigureAwait(false);
+                }
+                return;
+            }
+            if ((known && info.Length == agreed!.LocalSize && info.LastWriteTimeUtc.Ticks == agreed.LocalWriteTicks) ||
+                (_options.IsInSync?.Invoke(path) ?? false))
+            {
+                lock (c) { c.Skipped++; }
+                return;
+            }
+
+            Precondition pre = known && !agreed!.Remote.IsNone ? Precondition.IfMatch(agreed.Remote) : Precondition.IfAbsent;
+            try
+            {
+                await UploadAsync(path, path, info, pre, resume, c, recordAsSynced: true, ct).ConfigureAwait(false);
+                lock (c) { c.Uploaded++; }
+            }
+            catch (PreconditionFailedException conflict)
+            {
+                // Keep both: this version moves aside to a conflict copy, here and on the remote, and the pull side
+                // brings the remote version down to the original name.
+                string copy = ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+                string copyFull = LocalPath(copy);
+                File.Move(info.FullName, copyFull, overwrite: false);
+                await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Conflict, path, copy, conflict.Actual,
+                    "upload-vs-remote-change", Now()), ct).ConfigureAwait(false);
+                _state.Remove(path);
+                await UploadAsync(copy, copy, new FileInfo(copyFull), Precondition.IfAbsent, default, c, recordAsSynced: true, ct).ConfigureAwait(false);
+                lock (c) { c.Conflicts++; }
+                Raise(new SyncEvent(SyncEventKind.Conflict, path, copy, 0, "The remote copy changed; your version was kept beside it."));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Fail(c, path, "upload", ex);
+        }
+    }
+
+    private async Task DeleteRemoteAsync(string path, SyncedFile agreed, RunCounters c, CancellationToken ct)
+    {
+        try
+        {
+            await _store.DeleteAsync(path, agreed.Remote.IsNone ? Precondition.Unconditional : Precondition.IfMatch(agreed.Remote), ct).ConfigureAwait(false);
+            await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, path, null, RemoteVersion.None, DeletedDetail, Now()), ct).ConfigureAwait(false);
+            _state.Remove(path);
+            lock (c) { c.Deleted++; }
+            Raise(new SyncEvent(SyncEventKind.Deleted, path, null, 0, null));
+        }
+        catch (PreconditionFailedException conflict)
+        {
+            // Someone changed the file after we last saw it: keep their version. The pull side brings it back.
+            await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Conflict, path, null, conflict.Actual,
+                "delete-vs-remote-change", Now()), ct).ConfigureAwait(false);
+            _state.Remove(path);
+            lock (c) { c.Conflicts++; }
+            Raise(new SyncEvent(SyncEventKind.Conflict, path, null, 0, "The remote copy changed, so it was not deleted."));
+        }
+    }
+
+    private async Task UploadAsync(string localPath, string remotePath, FileInfo info, Precondition pre, StartedUpload resume,
+        RunCounters c, bool recordAsSynced, CancellationToken ct)
+    {
+        long size = info.Length;
+        long ticks = info.LastWriteTimeUtc.Ticks;
+        UploadCaps caps = _store.Caps;
+        long partSize = Math.Max(Math.Max(_options.PartSize, caps.MinPartSize), (size + caps.MaxParts - 1) / caps.MaxParts);
+        partSize = Math.Min(partSize, caps.MaxPartSize);
+        int partCount = size == 0 ? 1 : checked((int)((size + partSize - 1) / partSize));
+
+        IUploadSession session;
+        bool resumed = false;
+        if (recordAsSynced && !string.IsNullOrEmpty(resume.Token))
+        {
+            if (resume.Size == size && resume.WriteTicks == ticks && resume.PartSize == partSize)
+            {
+                session = await _store.ResumeUploadAsync(remotePath, resume.Token, ct).ConfigureAwait(false);
+                resumed = true;
+            }
+            else
+            {
+                await AbortStaleAsync(remotePath, resume.Token, ct).ConfigureAwait(false);
+                session = await _store.BeginUploadAsync(remotePath, size, pre, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            session = await _store.BeginUploadAsync(remotePath, size, pre, ct).ConfigureAwait(false);
+        }
+
+        await using (session.ConfigureAwait(false))
+        {
+            if (recordAsSynced && !resumed && session.ResumeToken.Length > 0)
+            {
+                await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.UploadStarted, remotePath, null, pre.Expected,
+                    $"{FormatLocal(size, ticks)}|{partSize.ToString(CultureInfo.InvariantCulture)}|{session.ResumeToken}", Now()), ct).ConfigureAwait(false);
+            }
+
+            var have = new HashSet<int>(session.CompletedParts);
+            string sha;
+            long sent = 0;
+            bool committed = false;
+            try
+            {
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                using var parts = new SemaphoreSlim(Math.Max(1, Math.Min(_options.MaxParallelParts, caps.MaxParallelParts)));
+                var inflight = new List<Task>();
+                await using (var fs = new FileStream(info.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan | FileOptions.Asynchronous))
+                {
+                    try
+                    {
+                    for (int n = 1; n <= partCount; n++)
+                    {
+                        int len = (int)Math.Min(partSize, size - (n - 1) * partSize);
+                        byte[] buf = ArrayPool<byte>.Shared.Rent(Math.Max(len, 1));
+                        bool handedOff = false;
+                        try
+                        {
+                            await fs.ReadExactlyAsync(buf.AsMemory(0, len), ct).ConfigureAwait(false);
+                            hash.AppendData(buf, 0, len);
+                            if (have.Contains(n))
+                            {
+                                continue;
+                            }
+                            await parts.WaitAsync(ct).ConfigureAwait(false);
+                            int part = n;
+                            handedOff = true;
+                            inflight.Add(Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await session.PutPartAsync(part, buf.AsMemory(0, len), ct).ConfigureAwait(false);
+                                    Interlocked.Add(ref sent, len);
+                                }
+                                finally
+                                {
+                                    ArrayPool<byte>.Shared.Return(buf);
+                                    parts.Release();
+                                }
+                            }, ct));
+                            inflight.RemoveAll(static t => t.IsCompletedSuccessfully);
+                            if (inflight.Find(static t => t.IsFaulted || t.IsCanceled) is { } bad)
+                            {
+                                await bad.ConfigureAwait(false);
+                            }
+                        }
+                        finally
+                        {
+                            if (!handedOff)
+                            {
+                                ArrayPool<byte>.Shared.Return(buf);
+                            }
+                        }
+                    }
+                    }
+                    finally
+                    {
+                        // Parts still in flight hold pooled buffers and the semaphore; let them finish first.
+                        try { await Task.WhenAll(inflight).ConfigureAwait(false); } catch (Exception) { }
+                    }
+                    await Task.WhenAll(inflight).ConfigureAwait(false);
+                }
+                sha = Convert.ToHexStringLower(hash.GetHashAndReset());
+
+                // The file must not have changed while it was read; if it did, the next run sends the new content.
+                info.Refresh();
+                if (!info.Exists || info.Length != size || info.LastWriteTimeUtc.Ticks != ticks)
+                {
+                    throw new IOException($"'{localPath}' changed while it was being uploaded.");
+                }
+
+                RemoteVersion version = await session.CommitAsync(ct).ConfigureAwait(false);
+                committed = true;
+                if (recordAsSynced)
+                {
+                    await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, remotePath, null, version,
+                        SyncStateFolding.FormatSynced(null, size, ticks, sha), Now()), ct).ConfigureAwait(false);
+                    _state.Set(remotePath, new SyncedFile(version, size, ticks, sha));
+                    _options.OnCommitted?.Invoke(remotePath, version);
+                }
+                lock (c) { c.Bytes += Interlocked.Read(ref sent); }
+                Raise(new SyncEvent(SyncEventKind.Uploaded, remotePath, null, size, resumed ? "resumed" : null));
+            }
+            catch (Exception ex) when (!committed && !(recordAsSynced && IsWorthResuming(ex)))
+            {
+                // A refused commit or a file that changed leaves nothing worth resuming; free the parts on the server.
+                try { await session.AbortAsync(CancellationToken.None).ConfigureAwait(false); } catch (Exception) { }
+                throw;
+            }
+        }
+    }
+
+    // Network trouble or a stop: keep the multipart upload so the next run sends only the missing parts.
+    private static bool IsWorthResuming(Exception ex)
+        => ex is HttpRequestException or CloudStoreException or OperationCanceledException or TimeoutException;
+
+    private async Task AbortStaleAsync(string path, string token, CancellationToken ct)
+    {
+        try
+        {
+            await using IUploadSession stale = await _store.ResumeUploadAsync(path, token, ct).ConfigureAwait(false);
+            await stale.AbortAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Already gone, or the server expired it. Lifecycle rules clean up whatever is left.
+        }
+    }
+
+    private static bool TryParseStarted(string? detail, out StartedUpload s)
+    {
+        s = default;
+        string[] f = (detail ?? string.Empty).Split('|', 4);
+        if (f.Length == 4 &&
+            long.TryParse(f[0], NumberStyles.None, CultureInfo.InvariantCulture, out long size) &&
+            long.TryParse(f[1], NumberStyles.None, CultureInfo.InvariantCulture, out long ticks) &&
+            long.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out long partSize) && f[3].Length > 0)
+        {
+            s = new StartedUpload(size, ticks, partSize, f[3]);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary><c>dir/name.conflict-&lt;device&gt;-&lt;UTC&gt;.ext</c>, using only characters every backend accepts.</summary>
+    public static string ConflictCopyName(string path, string device, DateTime utc)
+    {
+        string dir = path.Contains('/') ? path[..(path.LastIndexOf('/') + 1)] : string.Empty;
+        string file = path[dir.Length..];
+        int dot = file.LastIndexOf('.');
+        string stem = dot > 0 ? file[..dot] : file;
+        string ext = dot > 0 ? file[dot..] : string.Empty;
+        string safeDevice = new([.. (string.IsNullOrWhiteSpace(device) ? "device" : device).Select(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_')]);
+        return $"{dir}{stem}.conflict-{safeDevice}-{utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture)}{ext}";
+    }
+
+    /// <summary>False for paths sync never touches: unsafe ones and Hydrant's own partial downloads.</summary>
+    internal static bool IsSyncablePath(string path)
+    {
+        if (!IsSafeRelative(path) || path.Length == 0)
+        {
+            return false;
+        }
+        string name = path[(path.LastIndexOf('/') + 1)..];
+        return !(name.StartsWith(RemoteChangePuller.TempPrefix, StringComparison.Ordinal) && name.EndsWith(RemoteChangePuller.TempSuffix, StringComparison.Ordinal));
+    }
+
+    private static bool IsSafeRelative(string path)
+        => !path.Split('/').Any(s => s is ".." or ".") && !Path.IsPathRooted(path) && !path.Contains(':');
+
+    private string LocalPath(string relative)
+        => relative.Length == 0 ? _root : Path.Combine(_root, relative.Replace('/', Path.DirectorySeparatorChar));
+
+    private static string FormatLocal(long size, long ticks)
+        => size.ToString(CultureInfo.InvariantCulture) + "|" + ticks.ToString(CultureInfo.InvariantCulture);
+
+    private long Now() => _options.UtcNow().Ticks;
+
+    private void Fail(RunCounters c, string path, string what, Exception ex)
+    {
+        lock (c)
+        {
+            c.Failed++;
+            c.Errors.Add($"{what} '{path}': {ex.Message}");
+        }
+        Raise(new SyncEvent(SyncEventKind.Failed, path, null, 0, ex.Message));
+    }
+
+    private void Raise(SyncEvent e)
+    {
+        try
+        {
+            Progress?.Invoke(e);
+        }
+        catch
+        {
+        }
+    }
+}
