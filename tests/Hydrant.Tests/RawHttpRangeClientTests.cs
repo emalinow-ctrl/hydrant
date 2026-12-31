@@ -171,6 +171,99 @@ public sealed class RawHttpRangeClientTests
     }
 
     [Fact]
+    public async Task RawHttpRangeClient_LargeSequentialReadsHandOffFromStreamingConnToParallelReadAhead()
+    {
+        // 1 MiB sequential blocks (compare.ps1's sequential pattern) must not stay on one
+        // single-socket streaming GET: after the first block the parallel read-ahead has to take
+        // over, which shows up as more than one range request in flight at the same time.
+        const int blockSize = 1024 * 1024;
+        const int totalBlocks = 24;
+        byte[] payload = new byte[blockSize * totalBlocks];
+        new Random(7).NextBytes(payload);
+
+        int inFlight = 0;
+        int peakInFlight = 0;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var cts = new CancellationTokenSource();
+        Task serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (NetworkStream ns = client.GetStream())
+                    {
+                        byte[] buf = new byte[4096];
+                        while (!cts.IsCancellationRequested)
+                        {
+                            int n;
+                            try { n = await ns.ReadAsync(buf, cts.Token); }
+                            catch { break; }
+                            if (n == 0) break;
+                            string req = Encoding.ASCII.GetString(buf, 0, n);
+                            string? rangeLine = req.Split("\r\n").FirstOrDefault(l => l.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase));
+                            if (rangeLine is null) break;
+                            string[] parts = rangeLine["Range: bytes=".Length..].Split('-');
+                            int s = int.Parse(parts[0]);
+                            int e = string.IsNullOrEmpty(parts[1]) ? payload.Length - 1 : Math.Min(payload.Length - 1, int.Parse(parts[1]));
+                            int len = e - s + 1;
+
+                            int now = Interlocked.Increment(ref inFlight);
+                            int seen;
+                            while (now > (seen = Volatile.Read(ref peakInFlight)) &&
+                                   Interlocked.CompareExchange(ref peakInFlight, now, seen) != seen)
+                            {
+                            }
+                            try
+                            {
+                                // Small fixed service time so overlapping requests are observable on any runner.
+                                await Task.Delay(5, cts.Token);
+                                string hdr = $"HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {s}-{e}/{payload.Length}\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\n";
+                                await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), cts.Token);
+                                await ns.WriteAsync(payload.AsMemory(s, len), cts.Token);
+                            }
+                            catch { break; }
+                            finally { Interlocked.Decrement(ref inFlight); }
+                        }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            using var raw = new RawHttpRangeClient();
+            var url = new Uri($"http://127.0.0.1:{port}/sequential.bin");
+            byte[] dst = new byte[blockSize];
+
+            for (int i = 0; i < totalBlocks; i++)
+            {
+                int off = i * blockSize;
+                int got = raw.ReadRange(url, off, dst, "\"v1\"", maxRetries: 1, CancellationToken.None);
+                Assert.Equal(blockSize, got);
+                Assert.True(payload.AsSpan(off, blockSize).SequenceEqual(dst), $"Block {i} bytes differ.");
+            }
+
+            Assert.True(Volatile.Read(ref peakInFlight) >= 2,
+                $"Expected the parallel read-ahead to have more than one range request in flight, peak was {peakInFlight}.");
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
     public async Task FollowsAndCaches302RedirectAndStripsBearerOnCrossOrigin()
     {
         byte[] payload = new byte[128 * 1024];

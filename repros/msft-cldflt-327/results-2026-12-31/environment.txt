@@ -1,0 +1,71 @@
+Recorded 2026-12-31T12:45:59.5820708-05:00
+== [Environment]::OSVersion
+
+Platform      : Win32NT
+ServicePack   : 
+Version       : 10.0.26200.0
+VersionString : Microsoft Windows NT 10.0.26200.0
+
+== CurrentVersion registry
+ProductName=Windows 10 Pro
+DisplayVersion=25H2
+CurrentBuild=26200
+UBR=10251
+BuildLabEx=26100.1.amd64fre.ge_release.240331-1435
+
+== cldflt.sys version
+FileVersion=10.0.26100.10248 (WinBuild.160101.0800)
+FileVersionRaw=10.0.26100.10248
+ProductVersion=10.0.26100.10248
+LastWriteTimeUtc=2026-12-09T09:37:36.6435521Z
+
+== fltmc filters (before)
+
+Filter Name                     Num Instances    Altitude    Frame
+------------------------------  -------------  ------------  -----
+bindflt                                 1       409800         0
+UCPD                                    5       385250.5       0
+WdFilter                                5       328010         0
+storqosflt                              0       244000         0
+wcifs                                   0       189900         0
+gameflt                                 2       189850         0
+CldFlt                                  2       180451         0
+bfs                                     7       150000         0
+FileCrypt                               0       141100         0
+luafv                                   1       135000         0
+UnionFS                                 0       130850         0
+npsvctrig                               1        46000         0
+Wof                                     3        40700         0
+FileInfo                                5        40500         0
+
+== hydrantflt loaded
+No
+
+== Defender status
+
+AMProductVersion          : 4.18.26100.4
+AMEngineVersion           : 1.1.26100.4
+AntivirusSignatureVersion : 1.463.191.0
+AMRunningMode             : Normal
+RealTimeProtectionEnabled : True
+OnAccessProtectionEnabled : True
+IsTamperProtected         : False
+
+== WinDefend service
+Status=Running StartType=Automatic
+
+== Security Center antivirus products
+
+displayName            : Windows Defender
+pathToSignedProductExe : windowsdefender://
+productState           : 397568
+
+== Run B decision
+Run B will run (Defender real-time scanning is active).
+
+== Test sync-root base folder
+C:\Users\Julie\AppData\Local\Temp\cldflt327-test
+
+== repro_cldflt_327.exe SHA256
+7664FE650BEFE4108A057FAC4907CCBB6C1CCEC199EE258BEA3A08DF23C301AE
+

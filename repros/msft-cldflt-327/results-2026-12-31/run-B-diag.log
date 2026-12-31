@@ -1,0 +1,387 @@
+t_us=156882926 pid=6756 tid=6908 provider PROVIDER start kernel=10.0.26200 rootBase=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\
+t_us=156885058 pid=6756 tid=6908 provider ROW begin row="PARTIAL (persistent)" syncRoot=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1 primary=0 modifier=0x0 CfRegisterSyncRoot=0x00000000
+t_us=156891750 pid=6756 tid=6908 provider CASE begin row="PARTIAL (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_odd.bin readerPid=7280 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=156895744 pid=7280 tid=7332 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_odd.bin
+t_us=156896307 pid=7280 tid=7332 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=156896527 pid=7280 tid=7332 reader READER step1 handle closed
+t_us=156896607 pid=7280 tid=7332 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=156896609 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=7280 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=156896712 pid=7280 tid=7332 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156896719 pid=7280 tid=7332 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=156896730 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=7280 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=156896742 pid=7280 tid=7332 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156896747 pid=7280 tid=7332 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=156896861 pid=7280 tid=7332 reader READER step2 ReadFile offset=42905 len=6622 ok=0 got=0 err=327
+t_us=156896961 pid=7280 tid=7332 reader READER exit passed=0 win32Err=327
+t_us=156896981 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=7280 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=156897123 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=7280 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=156904276 pid=6756 tid=6908 provider CASE end   row="PARTIAL (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_odd.bin readerPid=7280 exitCode=327 lastCfExecute=0x00000000
+t_us=156907706 pid=6756 tid=6908 provider CASE begin row="PARTIAL (persistent)" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_pread.bin readerPid=19284 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=156911643 pid=19284 tid=19288 reader READER start mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_pread.bin
+t_us=156912049 pid=19284 tid=19288 reader READER step1 ReadFile(&ov) offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=156912201 pid=19284 tid=19288 reader READER step1 handle closed
+t_us=156912226 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19284 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=156912259 pid=19284 tid=19288 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=156912357 pid=19284 tid=19288 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156912364 pid=19284 tid=19288 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=156912367 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19284 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=156912383 pid=19284 tid=19288 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156912388 pid=19284 tid=19288 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=156912498 pid=19284 tid=19288 reader READER step2 ReadFile(&ov) offset=42905 len=6622 ok=0 got=0 err=327
+t_us=156912604 pid=19284 tid=19288 reader READER exit passed=0 win32Err=327
+t_us=156912639 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19284 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=156912794 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19284 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=156919111 pid=6756 tid=6908 provider CASE end   row="PARTIAL (persistent)" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_pread.bin readerPid=19284 exitCode=327 lastCfExecute=0x00000000
+t_us=156922892 pid=6756 tid=6908 provider CASE begin row="PARTIAL (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_even.bin readerPid=19304 hydrate=[28672, 45056) test=[42904, 49526) fileSize=73729
+t_us=156926874 pid=19304 tid=19340 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_even.bin
+t_us=156927293 pid=19304 tid=19340 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=156927480 pid=19304 tid=19340 reader READER step1 handle closed
+t_us=156927514 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=19304 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=156927549 pid=19304 tid=19340 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=156927651 pid=19304 tid=19340 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156927659 pid=19304 tid=19340 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=156927657 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=19304 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=156927682 pid=19304 tid=19340 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156927714 pid=19304 tid=19340 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=156927932 pid=19304 tid=19340 reader READER step2 ReadFile offset=42904 len=6622 ok=1 got=6622 err=0
+t_us=156927972 pid=19304 tid=19340 reader READER exit passed=1 win32Err=0
+t_us=156928057 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=19304 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=156928220 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=19304 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=156934358 pid=6756 tid=6908 provider CASE end   row="PARTIAL (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro327_even.bin readerPid=19304 exitCode=0 lastCfExecute=0x00000000
+t_us=156937703 pid=6756 tid=6908 provider CASE begin row="PARTIAL (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro379_tail.bin readerPid=19360 hydrate=[0, 4096) test=[3901, 4101) fileSize=4097
+t_us=156941402 pid=19360 tid=19364 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro379_tail.bin
+t_us=156941768 pid=19360 tid=19364 reader READER step1 ReadFile offset=0 len=4096 ok=1 got=4096 err=0
+t_us=156941912 pid=19360 tid=19364 reader READER step1 handle closed
+t_us=156941946 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_tail.bin fileSize=4097 requestingPid=19360 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x8007018E
+t_us=156941977 pid=19360 tid=19364 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=156942102 pid=19360 tid=19364 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=156942109 pid=19360 tid=19364 reader RANGE  point=i_after_second_CreateFileW #0 [0, 4096) len=4096
+t_us=156942114 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_tail.bin fileSize=4097 requestingPid=19360 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=4096 transfer=[0, 4096) CfExecute=0x00000000
+t_us=156942131 pid=19360 tid=19364 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=156942136 pid=19360 tid=19364 reader RANGE  point=ii_before_ReadFile #0 [0, 4096) len=4096
+t_us=156942241 pid=19360 tid=19364 reader READER step2 ReadFile(overlapped) offset=3901 len=200 ok=0 got=0 err=327
+t_us=156942266 pid=19360 tid=19364 reader READER exit passed=0 win32Err=327
+t_us=156942580 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_tail.bin fileSize=4097 requestingPid=19360 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x00000000
+t_us=156947987 pid=6756 tid=6908 provider CASE end   row="PARTIAL (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro379_tail.bin readerPid=19360 exitCode=327 lastCfExecute=0x00000000
+t_us=156951221 pid=6756 tid=6908 provider CASE begin row="PARTIAL (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro379_mid.bin readerPid=19376 hydrate=[0, 36864) test=[37391, 40312) fileSize=250007
+t_us=156955220 pid=19376 tid=19280 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro379_mid.bin
+t_us=156955609 pid=19376 tid=19280 reader READER step1 ReadFile offset=0 len=36864 ok=1 got=36864 err=0
+t_us=156955747 pid=19376 tid=19280 reader READER step1 handle closed
+t_us=156955782 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=19376 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x8007018E
+t_us=156955803 pid=19376 tid=19280 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=156955936 pid=19376 tid=19280 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=156955944 pid=19376 tid=19280 reader RANGE  point=i_after_second_CreateFileW #0 [0, 36864) len=36864
+t_us=156955951 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=19376 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=36864 transfer=[0, 36864) CfExecute=0x00000000
+t_us=156955963 pid=19376 tid=19280 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=156955968 pid=19376 tid=19280 reader RANGE  point=ii_before_ReadFile #0 [0, 36864) len=36864
+t_us=156956061 pid=19376 tid=19280 reader READER step2 ReadFile(overlapped) offset=37391 len=2921 ok=1 got=2921 err=0
+t_us=156956157 pid=19376 tid=19280 reader READER exit passed=1 win32Err=0
+t_us=156956180 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=19376 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=40960 RequiredLength=4096 transfer=[40960, 45056) CfExecute=0x8007018E
+t_us=156956318 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=19376 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x00000000
+t_us=156961491 pid=6756 tid=6908 provider CASE end   row="PARTIAL (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-1\repro379_mid.bin readerPid=19376 exitCode=0 lastCfExecute=0x00000000
+t_us=156967276 pid=6756 tid=6908 provider ROW begin row="PROGRESSIVE (persistent)" syncRoot=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2 primary=1 modifier=0x0 CfRegisterSyncRoot=0x00000000
+t_us=156973213 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_odd.bin readerPid=19268 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=156977319 pid=19268 tid=19272 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_odd.bin
+t_us=156977690 pid=19268 tid=19272 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=156977821 pid=19268 tid=19272 reader READER step1 handle closed
+t_us=156977850 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=19268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=156977877 pid=19268 tid=19272 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=156977977 pid=19268 tid=19272 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156977985 pid=19268 tid=19272 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=156977986 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=19268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=156978005 pid=19268 tid=19272 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156978009 pid=19268 tid=19272 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=156978110 pid=19268 tid=19272 reader READER step2 ReadFile offset=42905 len=6622 ok=0 got=0 err=327
+t_us=156978208 pid=19268 tid=19272 reader READER exit passed=0 win32Err=327
+t_us=156978231 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=19268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=156978362 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_odd.bin fileSize=73729 requestingPid=19268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=156983955 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_odd.bin readerPid=19268 exitCode=327 lastCfExecute=0x00000000
+t_us=156987220 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE (persistent)" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_pread.bin readerPid=19384 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=156991144 pid=19384 tid=19388 reader READER start mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_pread.bin
+t_us=156991518 pid=19384 tid=19388 reader READER step1 ReadFile(&ov) offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=156991654 pid=19384 tid=19388 reader READER step1 handle closed
+t_us=156991687 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19384 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=156991711 pid=19384 tid=19388 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=156991796 pid=19384 tid=19388 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156991805 pid=19384 tid=19388 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=156991804 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19384 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=156991823 pid=19384 tid=19388 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=156991827 pid=19384 tid=19388 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=156991931 pid=19384 tid=19388 reader READER step2 ReadFile(&ov) offset=42905 len=6622 ok=0 got=0 err=327
+t_us=156992026 pid=19384 tid=19388 reader READER exit passed=0 win32Err=327
+t_us=156992120 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19384 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=156992265 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_pread.bin fileSize=73729 requestingPid=19384 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=156997604 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE (persistent)" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_pread.bin readerPid=19384 exitCode=327 lastCfExecute=0x00000000
+t_us=157000857 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_even.bin readerPid=14068 hydrate=[28672, 45056) test=[42904, 49526) fileSize=73729
+t_us=157004491 pid=14068 tid=9568 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_even.bin
+t_us=157004855 pid=14068 tid=9568 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157004907 pid=14068 tid=9568 reader READER step1 handle closed
+t_us=157005024 pid=14068 tid=9568 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157005171 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=14068 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157008000 pid=14068 tid=9568 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157008012 pid=14068 tid=9568 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 49152) len=20480
+t_us=157008010 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=14068 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x00000000
+t_us=157008040 pid=14068 tid=9568 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157008045 pid=14068 tid=9568 reader RANGE  point=ii_before_ReadFile #0 [28672, 49152) len=20480
+t_us=157008272 pid=14068 tid=9568 reader READER step2 ReadFile offset=42904 len=6622 ok=1 got=6622 err=0
+t_us=157008390 pid=14068 tid=9568 reader READER exit passed=1 win32Err=0
+t_us=157008419 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=14068 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157008569 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro327_even.bin fileSize=73729 requestingPid=14068 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=49152 RequiredLength=4096 transfer=[49152, 53248) CfExecute=0x00000000
+t_us=157014098 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE (persistent)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro327_even.bin readerPid=14068 exitCode=0 lastCfExecute=0x00000000
+t_us=157017289 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro379_tail.bin readerPid=9856 hydrate=[0, 4096) test=[3901, 4101) fileSize=4097
+t_us=157020994 pid=9856 tid=12716 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro379_tail.bin
+t_us=157021390 pid=9856 tid=12716 reader READER step1 ReadFile offset=0 len=4096 ok=1 got=4096 err=0
+t_us=157021536 pid=9856 tid=12716 reader READER step1 handle closed
+t_us=157021567 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_tail.bin fileSize=4097 requestingPid=9856 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x8007018E
+t_us=157021594 pid=9856 tid=12716 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157021693 pid=9856 tid=12716 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157021700 pid=9856 tid=12716 reader RANGE  point=i_after_second_CreateFileW #0 [0, 4096) len=4096
+t_us=157021702 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_tail.bin fileSize=4097 requestingPid=9856 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=4096 transfer=[0, 4096) CfExecute=0x00000000
+t_us=157021717 pid=9856 tid=12716 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157021722 pid=9856 tid=12716 reader RANGE  point=ii_before_ReadFile #0 [0, 4096) len=4096
+t_us=157021829 pid=9856 tid=12716 reader READER step2 ReadFile(overlapped) offset=3901 len=200 ok=0 got=0 err=327
+t_us=157021851 pid=9856 tid=12716 reader READER exit passed=0 win32Err=327
+t_us=157022178 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_tail.bin fileSize=4097 requestingPid=9856 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x00000000
+t_us=157027206 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro379_tail.bin readerPid=9856 exitCode=327 lastCfExecute=0x00000000
+t_us=157030492 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro379_mid.bin readerPid=5268 hydrate=[0, 36864) test=[37391, 40312) fileSize=250007
+t_us=157034541 pid=5268 tid=19248 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro379_mid.bin
+t_us=157034930 pid=5268 tid=19248 reader READER step1 ReadFile offset=0 len=36864 ok=1 got=36864 err=0
+t_us=157035078 pid=5268 tid=19248 reader READER step1 handle closed
+t_us=157035102 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=5268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x8007018E
+t_us=157035135 pid=5268 tid=19248 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157035232 pid=5268 tid=19248 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157035239 pid=5268 tid=19248 reader RANGE  point=i_after_second_CreateFileW #0 [0, 36864) len=36864
+t_us=157035242 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=5268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=36864 transfer=[0, 36864) CfExecute=0x00000000
+t_us=157035257 pid=5268 tid=19248 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157035286 pid=5268 tid=19248 reader RANGE  point=ii_before_ReadFile #0 [0, 36864) len=36864
+t_us=157035388 pid=5268 tid=19248 reader READER step2 ReadFile(overlapped) offset=37391 len=2921 ok=1 got=2921 err=0
+t_us=157035492 pid=5268 tid=19248 reader READER exit passed=1 win32Err=0
+t_us=157035507 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=5268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=40960 RequiredLength=4096 transfer=[40960, 45056) CfExecute=0x8007018E
+t_us=157035640 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE (persistent)" file=repro379_mid.bin fileSize=250007 requestingPid=5268 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x00000000
+t_us=157041356 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE (persistent)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-2\repro379_mid.bin readerPid=5268 exitCode=0 lastCfExecute=0x00000000
+t_us=157046884 pid=6756 tid=6908 provider ROW begin row="PARTIAL + STREAMING" syncRoot=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3 primary=0 modifier=0x2 CfRegisterSyncRoot=0x00000000
+t_us=157053068 pid=6756 tid=6908 provider CASE begin row="PARTIAL + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_odd.bin readerPid=18816 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=157056868 pid=18816 tid=19412 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_odd.bin
+t_us=157057243 pid=18816 tid=19412 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157057384 pid=18816 tid=19412 reader READER step1 handle closed
+t_us=157057408 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18816 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=157057441 pid=18816 tid=19412 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157057539 pid=18816 tid=19412 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157057546 pid=18816 tid=19412 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=157057548 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18816 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157057564 pid=18816 tid=19412 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157057568 pid=18816 tid=19412 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=157057677 pid=18816 tid=19412 reader READER step2 ReadFile offset=42905 len=6622 ok=0 got=0 err=327
+t_us=157057770 pid=18816 tid=19412 reader READER exit passed=0 win32Err=327
+t_us=157057797 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18816 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157057933 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18816 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=157063376 pid=6756 tid=6908 provider CASE end   row="PARTIAL + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_odd.bin readerPid=18816 exitCode=327 lastCfExecute=0x00000000
+t_us=157066795 pid=6756 tid=6908 provider CASE begin row="PARTIAL + STREAMING" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_pread.bin readerPid=19404 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=157070549 pid=19404 tid=19256 reader READER start mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_pread.bin
+t_us=157070934 pid=19404 tid=19256 reader READER step1 ReadFile(&ov) offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157071070 pid=19404 tid=19256 reader READER step1 handle closed
+t_us=157071094 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19404 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=157071128 pid=19404 tid=19256 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157071228 pid=19404 tid=19256 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157071234 pid=19404 tid=19256 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=157071238 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19404 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157071255 pid=19404 tid=19256 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157071259 pid=19404 tid=19256 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=157071374 pid=19404 tid=19256 reader READER step2 ReadFile(&ov) offset=42905 len=6622 ok=0 got=0 err=327
+t_us=157071418 pid=19404 tid=19256 reader READER exit passed=0 win32Err=327
+t_us=157071452 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19404 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157077251 pid=6756 tid=6908 provider CASE end   row="PARTIAL + STREAMING" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_pread.bin readerPid=19404 exitCode=327 lastCfExecute=0x8007018E
+t_us=157080536 pid=6756 tid=6908 provider CASE begin row="PARTIAL + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_even.bin readerPid=19228 hydrate=[28672, 45056) test=[42904, 49526) fileSize=73729
+t_us=157083305 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19404 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=157084402 pid=19228 tid=19244 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_even.bin
+t_us=157084786 pid=19228 tid=19244 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157084925 pid=19228 tid=19244 reader READER step1 handle closed
+t_us=157084948 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=19228 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=157084984 pid=19228 tid=19244 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157085074 pid=19228 tid=19244 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157085081 pid=19228 tid=19244 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=157085083 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=19228 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157085099 pid=19228 tid=19244 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157085103 pid=19228 tid=19244 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=157085291 pid=19228 tid=19244 reader READER step2 ReadFile offset=42904 len=6622 ok=1 got=6622 err=0
+t_us=157085334 pid=19228 tid=19244 reader READER exit passed=1 win32Err=0
+t_us=157085400 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=19228 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157085537 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=19228 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=157090879 pid=6756 tid=6908 provider CASE end   row="PARTIAL + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro327_even.bin readerPid=19228 exitCode=0 lastCfExecute=0x00000000
+t_us=157094046 pid=6756 tid=6908 provider CASE begin row="PARTIAL + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro379_tail.bin readerPid=18828 hydrate=[0, 4096) test=[3901, 4101) fileSize=4097
+t_us=157097742 pid=18828 tid=18380 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro379_tail.bin
+t_us=157098110 pid=18828 tid=18380 reader READER step1 ReadFile offset=0 len=4096 ok=1 got=4096 err=0
+t_us=157098250 pid=18828 tid=18380 reader READER step1 handle closed
+t_us=157098273 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_tail.bin fileSize=4097 requestingPid=18828 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x8007018E
+t_us=157098309 pid=18828 tid=18380 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157098413 pid=18828 tid=18380 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157098419 pid=18828 tid=18380 reader RANGE  point=i_after_second_CreateFileW #0 [0, 4096) len=4096
+t_us=157098422 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_tail.bin fileSize=4097 requestingPid=18828 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=4096 transfer=[0, 4096) CfExecute=0x00000000
+t_us=157098436 pid=18828 tid=18380 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157098442 pid=18828 tid=18380 reader RANGE  point=ii_before_ReadFile #0 [0, 4096) len=4096
+t_us=157098554 pid=18828 tid=18380 reader READER step2 ReadFile(overlapped) offset=3901 len=200 ok=0 got=0 err=327
+t_us=157098575 pid=18828 tid=18380 reader READER exit passed=0 win32Err=327
+t_us=157098887 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_tail.bin fileSize=4097 requestingPid=18828 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x00000000
+t_us=157104838 pid=6756 tid=6908 provider CASE end   row="PARTIAL + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro379_tail.bin readerPid=18828 exitCode=327 lastCfExecute=0x00000000
+t_us=157108361 pid=6756 tid=6908 provider CASE begin row="PARTIAL + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro379_mid.bin readerPid=18820 hydrate=[0, 36864) test=[37391, 40312) fileSize=250007
+t_us=157112372 pid=18820 tid=18824 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro379_mid.bin
+t_us=157112754 pid=18820 tid=18824 reader READER step1 ReadFile offset=0 len=36864 ok=1 got=36864 err=0
+t_us=157112899 pid=18820 tid=18824 reader READER step1 handle closed
+t_us=157112920 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=18820 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x8007018E
+t_us=157112967 pid=18820 tid=18824 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157113049 pid=18820 tid=18824 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157113060 pid=18820 tid=18824 reader RANGE  point=i_after_second_CreateFileW #0 [0, 36864) len=36864
+t_us=157113059 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=18820 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=36864 transfer=[0, 36864) CfExecute=0x00000000
+t_us=157113083 pid=18820 tid=18824 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157113088 pid=18820 tid=18824 reader RANGE  point=ii_before_ReadFile #0 [0, 36864) len=36864
+t_us=157113187 pid=18820 tid=18824 reader READER step2 ReadFile(overlapped) offset=37391 len=2921 ok=1 got=2921 err=0
+t_us=157113285 pid=18820 tid=18824 reader READER exit passed=1 win32Err=0
+t_us=157113304 pid=6756 tid=19348 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=18820 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=40960 RequiredLength=4096 transfer=[40960, 45056) CfExecute=0x8007018E
+t_us=157113440 pid=6756 tid=19352 provider FETCH_DATA row="PARTIAL + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=18820 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x00000000
+t_us=157118636 pid=6756 tid=6908 provider CASE end   row="PARTIAL + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-3\repro379_mid.bin readerPid=18820 exitCode=0 lastCfExecute=0x00000000
+t_us=157124316 pid=6756 tid=6908 provider ROW begin row="PROGRESSIVE + STREAMING" syncRoot=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4 primary=1 modifier=0x2 CfRegisterSyncRoot=0x00000000
+t_us=157130515 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_odd.bin readerPid=18836 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=157134276 pid=18836 tid=18844 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_odd.bin
+t_us=157134660 pid=18836 tid=18844 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157134799 pid=18836 tid=18844 reader READER step1 handle closed
+t_us=157134823 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18836 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=157134852 pid=18836 tid=18844 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157134940 pid=18836 tid=18844 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157134946 pid=18836 tid=18844 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=157134948 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18836 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157134964 pid=18836 tid=18844 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157134968 pid=18836 tid=18844 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=157135074 pid=18836 tid=18844 reader READER step2 ReadFile offset=42905 len=6622 ok=0 got=0 err=327
+t_us=157135253 pid=18836 tid=18844 reader READER exit passed=0 win32Err=327
+t_us=157135284 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18836 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157135458 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_odd.bin fileSize=73729 requestingPid=18836 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=157141136 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_odd.bin readerPid=18836 exitCode=327 lastCfExecute=0x00000000
+t_us=157144541 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE + STREAMING" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_pread.bin readerPid=19264 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=157148302 pid=19264 tid=18868 reader READER start mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_pread.bin
+t_us=157148701 pid=19264 tid=18868 reader READER step1 ReadFile(&ov) offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157148841 pid=19264 tid=18868 reader READER step1 handle closed
+t_us=157148867 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19264 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=157148898 pid=19264 tid=18868 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157148994 pid=19264 tid=18868 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157149001 pid=19264 tid=18868 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=157149003 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19264 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157149019 pid=19264 tid=18868 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157149023 pid=19264 tid=18868 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=157149133 pid=19264 tid=18868 reader READER step2 ReadFile(&ov) offset=42905 len=6622 ok=0 got=0 err=327
+t_us=157149233 pid=19264 tid=18868 reader READER exit passed=0 win32Err=327
+t_us=157149260 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19264 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157149397 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_pread.bin fileSize=73729 requestingPid=19264 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=157154690 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE + STREAMING" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_pread.bin readerPid=19264 exitCode=327 lastCfExecute=0x00000000
+t_us=157157898 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_even.bin readerPid=18848 hydrate=[28672, 45056) test=[42904, 49526) fileSize=73729
+t_us=157161732 pid=18848 tid=17984 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_even.bin
+t_us=157162115 pid=18848 tid=17984 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157162258 pid=18848 tid=17984 reader READER step1 handle closed
+t_us=157162280 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=18848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=4096 transfer=[45056, 49152) CfExecute=0x8007018E
+t_us=157162318 pid=18848 tid=17984 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157162408 pid=18848 tid=17984 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157162415 pid=18848 tid=17984 reader RANGE  point=i_after_second_CreateFileW #0 [28672, 45056) len=16384
+t_us=157162416 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=18848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=28672 RequiredLength=16384 transfer=[28672, 45056) CfExecute=0x00000000
+t_us=157162432 pid=18848 tid=17984 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157162436 pid=18848 tid=17984 reader RANGE  point=ii_before_ReadFile #0 [28672, 45056) len=16384
+t_us=157162645 pid=18848 tid=17984 reader READER step2 ReadFile offset=42904 len=6622 ok=1 got=6622 err=0
+t_us=157162682 pid=18848 tid=17984 reader READER exit passed=1 win32Err=0
+t_us=157162704 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=18848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=53248 RequiredLength=4096 transfer=[53248, 57344) CfExecute=0x8007018E
+t_us=157169059 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE + STREAMING" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro327_even.bin readerPid=18848 exitCode=0 lastCfExecute=0x8007018E
+t_us=157172374 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro379_tail.bin readerPid=17840 hydrate=[0, 4096) test=[3901, 4101) fileSize=4097
+t_us=157175671 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro327_even.bin fileSize=73729 requestingPid=18848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=45056 RequiredLength=8192 transfer=[45056, 53248) CfExecute=0x00000000
+t_us=157176128 pid=17840 tid=13756 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro379_tail.bin
+t_us=157176511 pid=17840 tid=13756 reader READER step1 ReadFile offset=0 len=4096 ok=1 got=4096 err=0
+t_us=157176679 pid=17840 tid=13756 reader READER step1 handle closed
+t_us=157176702 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_tail.bin fileSize=4097 requestingPid=17840 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x8007018E
+t_us=157176764 pid=17840 tid=13756 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157176833 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_tail.bin fileSize=4097 requestingPid=17840 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=4096 transfer=[0, 4096) CfExecute=0x00000000
+t_us=157176838 pid=17840 tid=13756 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157176845 pid=17840 tid=13756 reader RANGE  point=i_after_second_CreateFileW #0 [0, 4096) len=4096
+t_us=157176865 pid=17840 tid=13756 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157176870 pid=17840 tid=13756 reader RANGE  point=ii_before_ReadFile #0 [0, 4096) len=4096
+t_us=157176982 pid=17840 tid=13756 reader READER step2 ReadFile(overlapped) offset=3901 len=200 ok=0 got=0 err=327
+t_us=157177009 pid=17840 tid=13756 reader READER exit passed=0 win32Err=327
+t_us=157177323 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_tail.bin fileSize=4097 requestingPid=17840 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=4096 RequiredLength=1 transfer=[4096, 4097) CfExecute=0x00000000
+t_us=157182917 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro379_tail.bin readerPid=17840 exitCode=327 lastCfExecute=0x00000000
+t_us=157186380 pid=6756 tid=6908 provider CASE begin row="PROGRESSIVE + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro379_mid.bin readerPid=8848 hydrate=[0, 36864) test=[37391, 40312) fileSize=250007
+t_us=157190470 pid=8848 tid=18000 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro379_mid.bin
+t_us=157190869 pid=8848 tid=18000 reader READER step1 ReadFile offset=0 len=36864 ok=1 got=36864 err=0
+t_us=157191014 pid=8848 tid=18000 reader READER step1 handle closed
+t_us=157191038 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=8848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x8007018E
+t_us=157191081 pid=8848 tid=18000 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157191181 pid=8848 tid=18000 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157191188 pid=8848 tid=18000 reader RANGE  point=i_after_second_CreateFileW #0 [0, 36864) len=36864
+t_us=157191191 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=8848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=36864 transfer=[0, 36864) CfExecute=0x00000000
+t_us=157191209 pid=8848 tid=18000 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157191213 pid=8848 tid=18000 reader RANGE  point=ii_before_ReadFile #0 [0, 36864) len=36864
+t_us=157191329 pid=8848 tid=18000 reader READER step2 ReadFile(overlapped) offset=37391 len=2921 ok=1 got=2921 err=0
+t_us=157191378 pid=8848 tid=18000 reader READER exit passed=1 win32Err=0
+t_us=157191431 pid=6756 tid=19348 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=8848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=40960 RequiredLength=4096 transfer=[40960, 45056) CfExecute=0x8007018E
+t_us=157191573 pid=6756 tid=19352 provider FETCH_DATA row="PROGRESSIVE + STREAMING" file=repro379_mid.bin fileSize=250007 requestingPid=8848 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=36864 RequiredLength=4096 transfer=[36864, 40960) CfExecute=0x00000000
+t_us=157196814 pid=6756 tid=6908 provider CASE end   row="PROGRESSIVE + STREAMING" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-4\repro379_mid.bin readerPid=8848 exitCode=0 lastCfExecute=0x00000000
+t_us=157202592 pid=6756 tid=6908 provider ROW begin row="FULL (control)" syncRoot=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5 primary=2 modifier=0x0 CfRegisterSyncRoot=0x00000000
+t_us=157209258 pid=6756 tid=6908 provider CASE begin row="FULL (control)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_odd.bin readerPid=18052 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=157213203 pid=18052 tid=7364 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_odd.bin
+t_us=157214008 pid=6756 tid=19352 provider FETCH_DATA row="FULL (control)" file=repro327_odd.bin fileSize=73729 requestingPid=18052 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=73729 transfer=[0, 73729) CfExecute=0x00000000
+t_us=157214138 pid=18052 tid=7364 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157214193 pid=18052 tid=7364 reader READER step1 handle closed
+t_us=157214243 pid=18052 tid=7364 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157214280 pid=18052 tid=7364 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157214287 pid=18052 tid=7364 reader RANGE  point=i_after_second_CreateFileW #0 [0, 73729) len=73729
+t_us=157214304 pid=18052 tid=7364 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157214308 pid=18052 tid=7364 reader RANGE  point=ii_before_ReadFile #0 [0, 73729) len=73729
+t_us=157214414 pid=18052 tid=7364 reader READER step2 ReadFile offset=42905 len=6622 ok=1 got=6622 err=0
+t_us=157214439 pid=18052 tid=7364 reader READER exit passed=1 win32Err=0
+t_us=157220658 pid=6756 tid=6908 provider CASE end   row="FULL (control)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_odd.bin readerPid=18052 exitCode=0 lastCfExecute=0x00000000
+t_us=157223879 pid=6756 tid=6908 provider CASE begin row="FULL (control)" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_pread.bin readerPid=12620 hydrate=[28672, 45056) test=[42905, 49527) fileSize=73729
+t_us=157227659 pid=12620 tid=18172 reader READER start mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_pread.bin
+t_us=157228469 pid=6756 tid=19352 provider FETCH_DATA row="FULL (control)" file=repro327_pread.bin fileSize=73729 requestingPid=12620 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=73729 transfer=[0, 73729) CfExecute=0x00000000
+t_us=157228589 pid=12620 tid=18172 reader READER step1 ReadFile(&ov) offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157228644 pid=12620 tid=18172 reader READER step1 handle closed
+t_us=157228697 pid=12620 tid=18172 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157228734 pid=12620 tid=18172 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157228739 pid=12620 tid=18172 reader RANGE  point=i_after_second_CreateFileW #0 [0, 73729) len=73729
+t_us=157228753 pid=12620 tid=18172 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157228757 pid=12620 tid=18172 reader RANGE  point=ii_before_ReadFile #0 [0, 73729) len=73729
+t_us=157228865 pid=12620 tid=18172 reader READER step2 ReadFile(&ov) offset=42905 len=6622 ok=1 got=6622 err=0
+t_us=157228886 pid=12620 tid=18172 reader READER exit passed=1 win32Err=0
+t_us=157234834 pid=6756 tid=6908 provider CASE end   row="FULL (control)" mode=pread file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_pread.bin readerPid=12620 exitCode=0 lastCfExecute=0x00000000
+t_us=157238113 pid=6756 tid=6908 provider CASE begin row="FULL (control)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_even.bin readerPid=9448 hydrate=[28672, 45056) test=[42904, 49526) fileSize=73729
+t_us=157241955 pid=9448 tid=12792 reader READER start mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_even.bin
+t_us=157242787 pid=6756 tid=19352 provider FETCH_DATA row="FULL (control)" file=repro327_even.bin fileSize=73729 requestingPid=9448 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=73729 transfer=[0, 73729) CfExecute=0x00000000
+t_us=157242917 pid=9448 tid=12792 reader READER step1 ReadFile offset=28672 len=16384 ok=1 got=16384 err=0
+t_us=157242973 pid=9448 tid=12792 reader READER step1 handle closed
+t_us=157243024 pid=9448 tid=12792 reader READER step2 CreateFileW returned (cached synchronous handle)
+t_us=157243060 pid=9448 tid=12792 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157243065 pid=9448 tid=12792 reader RANGE  point=i_after_second_CreateFileW #0 [0, 73729) len=73729
+t_us=157243080 pid=9448 tid=12792 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,73729) hr=0x00000000 returnedBytes=16 count=1
+t_us=157243105 pid=9448 tid=12792 reader RANGE  point=ii_before_ReadFile #0 [0, 73729) len=73729
+t_us=157243213 pid=9448 tid=12792 reader READER step2 ReadFile offset=42904 len=6622 ok=1 got=6622 err=0
+t_us=157243234 pid=9448 tid=12792 reader READER exit passed=1 win32Err=0
+t_us=157248539 pid=6756 tid=6908 provider CASE end   row="FULL (control)" mode=sync file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro327_even.bin readerPid=9448 exitCode=0 lastCfExecute=0x00000000
+t_us=157251789 pid=6756 tid=6908 provider CASE begin row="FULL (control)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro379_tail.bin readerPid=18812 hydrate=[0, 4096) test=[3901, 4101) fileSize=4097
+t_us=157255391 pid=18812 tid=18804 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro379_tail.bin
+t_us=157256133 pid=6756 tid=19352 provider FETCH_DATA row="FULL (control)" file=repro379_tail.bin fileSize=4097 requestingPid=18812 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=4097 transfer=[0, 4097) CfExecute=0x00000000
+t_us=157256233 pid=18812 tid=18804 reader READER step1 ReadFile offset=0 len=4096 ok=1 got=4096 err=0
+t_us=157256338 pid=18812 tid=18804 reader READER step1 handle closed
+t_us=157256389 pid=18812 tid=18804 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157256425 pid=18812 tid=18804 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157256431 pid=18812 tid=18804 reader RANGE  point=i_after_second_CreateFileW #0 [0, 4097) len=4097
+t_us=157256445 pid=18812 tid=18804 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,4097) hr=0x00000000 returnedBytes=16 count=1
+t_us=157256448 pid=18812 tid=18804 reader RANGE  point=ii_before_ReadFile #0 [0, 4097) len=4097
+t_us=157256459 pid=18812 tid=18804 reader READER step2 ReadFile(overlapped) offset=3901 len=200 ok=1 got=196 err=0
+t_us=157256475 pid=18812 tid=18804 reader READER exit passed=1 win32Err=0
+t_us=157262096 pid=6756 tid=6908 provider CASE end   row="FULL (control)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro379_tail.bin readerPid=18812 exitCode=0 lastCfExecute=0x00000000
+t_us=157265263 pid=6756 tid=6908 provider CASE begin row="FULL (control)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro379_mid.bin readerPid=3780 hydrate=[0, 36864) test=[37391, 40312) fileSize=250007
+t_us=157269282 pid=3780 tid=3808 reader READER start mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro379_mid.bin
+t_us=157270144 pid=6756 tid=19352 provider FETCH_DATA row="FULL (control)" file=repro379_mid.bin fileSize=250007 requestingPid=3780 requestingImage="\Device\HarddiskVolume3\Users\Julie\Documents\hydrant\repros\msft-cldflt-327\bin\repro_cldflt_327.exe" RequiredFileOffset=0 RequiredLength=250007 transfer=[0, 250007) CfExecute=0x00000000
+t_us=157270287 pid=3780 tid=3808 reader READER step1 ReadFile offset=0 len=36864 ok=1 got=36864 err=0
+t_us=157270459 pid=3780 tid=3808 reader READER step1 handle closed
+t_us=157270511 pid=3780 tid=3808 reader READER step2 CreateFileW returned (FILE_FLAG_OVERLAPPED handle)
+t_us=157270547 pid=3780 tid=3808 reader RANGES point=i_after_second_CreateFileW class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157270552 pid=3780 tid=3808 reader RANGE  point=i_after_second_CreateFileW #0 [0, 250007) len=250007
+t_us=157270567 pid=3780 tid=3808 reader RANGES point=ii_before_ReadFile class=ONDISK query=[0,250007) hr=0x00000000 returnedBytes=16 count=1
+t_us=157270571 pid=3780 tid=3808 reader RANGE  point=ii_before_ReadFile #0 [0, 250007) len=250007
+t_us=157270581 pid=3780 tid=3808 reader READER step2 ReadFile(overlapped) offset=37391 len=2921 ok=1 got=2921 err=0
+t_us=157270619 pid=3780 tid=3808 reader READER exit passed=1 win32Err=0
+t_us=157275931 pid=6756 tid=6908 provider CASE end   row="FULL (control)" mode=async file=C:\Users\Julie\AppData\Local\Temp\cldflt327-test\cldflt-repro-6756-5\repro379_mid.bin readerPid=3780 exitCode=0 lastCfExecute=0x00000000

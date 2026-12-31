@@ -296,6 +296,11 @@ $size = (Get-Item $source).Length
 $offsets = [int64[]](Get-Offsets $size)
 $expected = Get-ExpectedHash $source $offsets
 
+# Run the timed workload once on the local source file before any tool is measured. The first
+# call of each PowerShell function and .NET method in Invoke-Workload costs several milliseconds,
+# and without this it all landed on whichever tool ran first (Hydrant), as "first 64 KB" time.
+[void](Invoke-Workload $source $offsets[0..9])
+
 Write-Step "Serving $source at $Url"
 $server = Start-Process $Rclone -ArgumentList @("serve", "http", (Split-Path $source), "--addr", "127.0.0.1:$Port", "--read-only") `
     -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $WorkDir "server.err")

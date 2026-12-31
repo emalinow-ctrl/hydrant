@@ -92,4 +92,21 @@ public static unsafe partial class Advapi32Native
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetServiceStatus(nint hServiceStatus, SERVICE_STATUS* lpServiceStatus);
+
+    public const uint SC_MANAGER_CONNECT = 0x0001;
+    public const uint SERVICE_QUERY_STATUS = 0x0004;
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial nint OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    public static partial nint OpenServiceW(nint hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool QueryServiceStatus(nint hService, SERVICE_STATUS* lpServiceStatus);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseServiceHandle(nint hSCObject);
 }

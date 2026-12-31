@@ -50,13 +50,14 @@ Administrator or kernel-level attackers are out of scope.
 | Sync root placed on a system folder or volume root | `PathSecurity.ValidateSyncRootPath` and `CfSyncProvider` refuse volume roots, protected Windows folders and non-cloud reparse points | In place |
 | Another local user drives the control pipe | Pipe created with `CurrentUserOnly` | In place |
 | Oversized or never-ending control message | Requests capped at 64 KiB; a client has 5 seconds to send its line | In place |
-| Silent overwrite of a newer remote version | Every remote write carries a precondition (`If-Match` or must-not-exist); conflicts keep both copies | Contract in place; enforced when uploads land (Phase 3) |
+| Silent overwrite of a newer remote version | Every remote write carries a precondition (`If-Match` or `If-None-Match: *`) on the request that makes it visible; a refusal keeps both copies as `name.conflict-<device>-<UTC>.ext`; `hydrant sync` refuses to start against a server that ignores the headers | In place for S3 (Phase 3) |
+| Silent overwrite of a local edit by a pull | A local file is replaced or deleted only if it still matches the last agreed size and write time, checked again right before the change; otherwise both versions are kept | In place (Phase 3) |
 | Other local users read the journal, which names every changed file | A journal folder Hydrant creates is private to its owner (protected ACL for the user and SYSTEM, or mode 0700) | In place |
 | Lost local edits after a crash | Write-ahead journal with per-record CRC, flush before acknowledgement, torn-tail recovery | Journal in place (Phase 2.1); wired to changes in Phase 2.2 |
 | Forged or edited journal records | CRC catches damage, not forgery: anything running as the user can write a valid record | **Accepted.** Same-user malware is out of scope; the journal never holds credentials |
-| Upload resume token leaks | Tokens are stored only in the journal, which holds no credentials | Planned check when uploads land |
+| Upload resume token leaks | A token holds only the S3 upload id and the expected version; it is useless without the account's keys, and it is stored only in the private journal | In place |
 | Changed payee or destination in remote metadata | Not applicable: Hydrant never moves money | — |
-| Parser crash or hang on hostile input | Bounds checks and caps per parser | Fuzzing in CI planned (Phase 2) |
+| Parser crash or hang on hostile input | Bounds checks and caps per parser; S3 XML read with DTDs off; seeded fuzzing of every parser in the test suite | In place |
 | Poisoned shared cache | Chunks are addressed and checked by SHA-256 on read | In place |
 | Malicious LAN peer | Chunks verified against the file's Merkle root before use | Planned (Phase 6) |
 
