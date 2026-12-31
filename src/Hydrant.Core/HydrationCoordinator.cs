@@ -1163,13 +1163,22 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     /// we planned, widen it so one HTTP read and one transfer cover up to the sequential chunk size
     /// (4 MiB by default). The widening stops at the end of the file and at the first byte that is already
     /// delivered, in flight or demanded, so random reads and re-reads are untouched and nothing is sent twice.
-    /// Each widening stops after the first 1 MiB of a run, so short reads that Windows splits stay as asked.
+    /// Widening only starts once a reader has asked for 1 MiB in order, so short reads that Windows splits
+    /// stay as asked. Runs are tracked apart from delivered ranges, which go stale when a file is dehydrated.
     /// </summary>
     private ByteRange ExtendSequentialReadAheadLocked(FileHydrationState state, ByteRange aligned)
     {
-        if (state.LastPlannedEnd <= 0 || !ContinuesLastPlanLocked(state, aligned.Start))
+        if (state.SequentialPlanEnd <= 0 || aligned.Start != state.SequentialPlanEnd)
         {
-            state.SequentialRunBytes = aligned.Length;
+            // Windows' own read-ahead can ask again for part of the window already planned for
+            // this run; that is not a new run, so leave the run as it is.
+            if (state.SequentialPlanEnd > 0 &&
+                aligned.Start >= state.SequentialRunStart &&
+                aligned.End <= state.SequentialPlanEnd)
+            {
+                return aligned;
+            }
+            StartRun(state, aligned);
             return aligned;
         }
 
@@ -1177,6 +1186,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         // reader itself has asked for at least 1 MiB in order. Random 64 KB reads never get there.
         long runBefore = state.SequentialRunBytes;
         state.SequentialRunBytes = runBefore + aligned.Length;
+        state.SequentialPlanEnd = aligned.End;
         if (runBefore < SequentialReadAheadMinRun || aligned.End >= state.FileSize)
         {
             return aligned;
@@ -1199,7 +1209,23 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         {
             stop -= stop % RangeMath.PageSize;
         }
-        return stop > aligned.End ? new ByteRange(aligned.Start, stop) : aligned;
+        if (stop <= aligned.End)
+        {
+            // Something is already there right after this request (for example an earlier random
+            // read). Windows will ask for what follows it, so start counting again from there.
+            StartRun(state, aligned);
+            return aligned;
+        }
+
+        state.SequentialPlanEnd = stop;
+        return new ByteRange(aligned.Start, stop);
+
+        static void StartRun(FileHydrationState state, ByteRange aligned)
+        {
+            state.SequentialRunStart = aligned.Start;
+            state.SequentialRunBytes = aligned.Length;
+            state.SequentialPlanEnd = aligned.End;
+        }
 
         static long FirstOverlapStart(IntervalSet set, ByteRange range, long current)
         {
@@ -1211,11 +1237,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             return hits.Count > 0 ? Math.Min(current, hits[0].Start) : current;
         }
     }
-
-    // A request continues the last plan only if it starts exactly where that plan ended. Ranges noted as
-    // delivered can be stale after a file is dehydrated, so they never count as part of a run.
-    private static bool ContinuesLastPlanLocked(FileHydrationState state, long start) =>
-        start == state.LastPlannedEnd;
 
     private static void NoteDelivered(FileHydrationState state, int hr, long offset, int length)
     {
@@ -1664,6 +1685,8 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public long LastPlannedEnd { get; set; } = -1;
         public int SequentialRunCount { get; set; }
         public long SequentialRunBytes { get; set; }
+        public long SequentialRunStart { get; set; } = -1;
+        public long SequentialPlanEnd { get; set; } = -1;
         public long PendingCallbackTicks { get; set; }
         public long PendingEnqueuedTicks { get; set; }
 

@@ -195,6 +195,21 @@ public sealed class SequentialReadAheadTests
     }
 
     [Fact]
+    public async Task RepeatRequestInsideThePlannedWindowKeepsTheRun()
+    {
+        var (content, ctx) = MakeFile(16 * Mib);
+        var exec = new RecordingExecutor(content.Length);
+        await using var c = Make(new MemoryBlobStore(content), exec, readAhead: true);
+
+        await Fetch(c, ctx, 0, Kib512);
+        await Fetch(c, ctx, Kib512, Kib512);
+        await Fetch(c, ctx, Kib512 / 2, 65_536);       // Windows asks again inside the run
+        await Fetch(c, ctx, Mib, Kib512);
+
+        Assert.Equal((Mib, (int)(4 * Mib)), exec.Transfers[^1]);
+    }
+
+    [Fact]
     public async Task OffByDefault()
     {
         var (content, ctx) = MakeFile(16 * Mib);
