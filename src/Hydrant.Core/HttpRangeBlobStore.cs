@@ -301,32 +301,19 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken, mode: effectiveMode);
         try
         {
-            var resolved = new List<RemoteHttpResolvedEntry>(spec.Files.Count);
-            foreach (var item in spec.Files)
+            Task<RemoteHttpResolvedEntry>[] probeTasks = new Task<RemoteHttpResolvedEntry>[spec.Files.Count];
+            for (int i = 0; i < spec.Files.Count; i++)
             {
+                RemoteHttpEntrySpec item = spec.Files[i];
                 if (string.IsNullOrWhiteSpace(item.Url))
                 {
                     throw new InvalidDataException($"Manifest entry '{item.RelativePath}' is missing a URL.");
                 }
                 var uri = new Uri(item.Url, UriKind.Absolute);
-                long size;
-                string? etag = item.ETag;
-                if (item.Size is { } explicitSize && explicitSize >= 0)
-                {
-                    size = explicitSize;
-                }
-                else
-                {
-                    (size, string? probedETag) = await ProbeRemoteLengthAndETagAsync(client, uri, cancellationToken).ConfigureAwait(false);
-                    etag ??= probedETag;
-                }
-
-                string rel = string.IsNullOrWhiteSpace(item.RelativePath)
-                    ? InferFileName(uri)
-                    : NormalizeRelativePath(item.RelativePath);
-                string idHex = ComputeSyntheticId($"http:{uri}:{size}:{etag}:{rel}");
-                resolved.Add(new RemoteHttpResolvedEntry(idHex, rel, uri, size, NormalizeStrongETag(etag)));
+                probeTasks[i] = ResolveManifestEntryAsync(client, item, uri, cancellationToken);
             }
+
+            RemoteHttpResolvedEntry[] resolved = await Task.WhenAll(probeTasks).ConfigureAwait(false);
             return new HttpRangeBlobStore(
                 client,
                 owns,
@@ -339,6 +326,31 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             if (owns) client.Dispose();
             throw;
         }
+    }
+
+    private static async Task<RemoteHttpResolvedEntry> ResolveManifestEntryAsync(
+        HttpClient client,
+        RemoteHttpEntrySpec item,
+        Uri uri,
+        CancellationToken cancellationToken)
+    {
+        long size;
+        string? etag = item.ETag;
+        if (item.Size is { } explicitSize && explicitSize >= 0)
+        {
+            size = explicitSize;
+        }
+        else
+        {
+            (size, string? probedETag) = await ProbeRemoteLengthAndETagAsync(client, uri, cancellationToken).ConfigureAwait(false);
+            etag ??= probedETag;
+        }
+
+        string rel = string.IsNullOrWhiteSpace(item.RelativePath)
+            ? InferFileName(uri)
+            : NormalizeRelativePath(item.RelativePath);
+        string idHex = ComputeSyntheticId($"http:{uri}:{size}:{etag}:{rel}");
+        return new RemoteHttpResolvedEntry(idHex, rel, uri, size, NormalizeStrongETag(etag));
     }
 
     public static async Task<HttpRangeBlobStore> FromHuggingFaceRepoAsync(
