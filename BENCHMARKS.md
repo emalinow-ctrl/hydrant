@@ -112,12 +112,27 @@ A second run the same day, on another runner of the same type (AMD EPYC 9V74), g
 
 Hosted runners vary from run to run, rclone's full cache most of all, so treat any single runner result as rough. Its low disk figure in the second run is likely because rclone was still writing its cache when the script measured it. Hydrant's numbers were close in both runs.
 
+#### Why the runner looked so much slower (December 31, 2026)
+
+The runner tables above measure the mount that keeps data on disk, while the Windows 11 headline numbers use `--streaming`, which keeps nothing on disk. The Benchmark workflow now runs both. On the same runner (Windows Server 2025 Datacenter, AMD EPYC 7763, 16 GB, rclone v1.76.1), with the sequential read-ahead from this change:
+
+| Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hydrant, data on disk | 76 | 14.3 | 3.4 | 13.4 | 102.0 | 269 |
+| Hydrant, `--streaming` | 83 | 1.2 | 23.9 | 1,371.2 | 561.8 | 0 |
+| rclone, no cache | 269 | 5.5 | 20.8 | 24.6 | 614.1 | 0 |
+| rclone, full cache | 233 | 13.5 | 12.3 | 169.7 | 442.7 | 0 |
+| Download first | 10,703 | 0.2 | 847.8 | 3,149.2 | 6,668.0 | 2,048 |
+
+- **With the same setting, the runner isn't 100 times slower.** `--streaming` read sequentially at 506 to 668 MB/s across five runner runs, against 925.1 MB/s on Windows 11, and its `cf_execute` step took 0.2 to 0.3 ms.
+- **The mount that keeps data on disk is held back by the runner's disk.** Each `CfExecute` transfer into a placeholder took 12 to 20 ms there whatever its size, because the write has to finish before Windows lets the read complete. Windows asks for about 512 KB at a time while a file is read in order, so sequential reads stopped near 54 MB/s. Hydrant now moves up to 4 MiB per transfer once a reader has asked for 1 MiB in order, which took sequential reads to 102 MB/s in the run above (76 to 100 MB/s in runs of earlier versions of the change) without changing disk use or random reads. In the earlier transfer experiment, 1 MiB transfers already reached 89 to 93 MB/s, so about 100 MB/s looks like what this disk allows for writes Windows has to wait on.
+
 ### What these numbers say
 
 - **Hydrant is ready the fastest.** The file appears in **58–77 ms** on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 4.7–15.9 seconds before the first byte.
 - **With `--streaming --http-client raw`, Hydrant beats both rclone modes on ready time, random reads, and sequential throughput.** On Windows 11, `--policy progressive --http-client raw --streaming` hits **66.2 MB/s** cold random (2.6× faster than `rclone-off`, 4.2× faster than `rclone-full`), **621.4 MB/s** warm random (2.7× faster than `rclone-full`, 22.8× faster than `rclone-off`), and **1,515.2 MB/s** sequential (**38.8×** faster than Hydrant's `39.1 MB/s` baseline and ahead of `rclone-full` at `1,354.3 MB/s`). Even in persistent NTFS mode (`--policy partial --http-client raw`), Hydrant hits **58 ms** ready, **2.9 ms** first read, and **541.9 MB/s** sequential.
 - **Disk use matches the chosen persistence mode.** Without `--streaming`, Hydrant persists only hydrated ranges on NTFS (`~267 MB` for the 256 MB sequential + 200 × 64 KB random workload, inspectable with `hydrant status <path> --ranges`). With `--streaming`, Hydrant uses `0 MB` on disk like `rclone --vfs-cache-mode off` while letting the Windows Cache Manager serve hot pages at over 600 MB/s. The download stores the whole 2 GB.
-- **Server runner vs. desktop Windows 11.** The hosted Windows Server runner is much slower on Hydrant's per-chunk path (1.5 MB/s cold random, 4.0 MB/s warm random, 5.7 MB/s sequential) than desktop Windows 11, so the Windows 11 table is the one to quote while the runner tracks regressions between commits.
+- **Server runner vs. desktop Windows 11.** Compared on the same setting, the runner is slower but not by orders of magnitude: `--streaming` reads sequentially at 506 to 668 MB/s there. The mount that keeps data on disk is limited by the runner's disk to about 100 MB/s, so the Windows 11 table is still the one to quote for that mode, while the runner tracks regressions between commits.
 
 ## Run it yourself
 
