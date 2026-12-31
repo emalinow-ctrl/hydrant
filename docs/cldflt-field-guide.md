@@ -144,10 +144,23 @@ This proves error `327` is a **`cldflt.sys` kernel bug** in Windows' split-read 
 
 Because `STREAMING_ALLOWED` commits `0` bytes to NTFS sparse extents, it avoids permanent on-disk sparse boundaries across cache evictions, whereas persistent `PARTIAL`/`PROGRESSIVE` leaves permanent boundaries on disk.
 
-**Practical guidance:**
-- Use `CF_HYDRATION_POLICY_PARTIAL` (with or without `--streaming`) when your consumers read 4-byte / 4-KB aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders).
-- Use `CF_HYDRATION_POLICY_FULL` on stock Windows 11 when arbitrary Win32 callers issue `offset % 4 != 0` `ReadFile` calls across partially-hydrated files (avoids `cldflt.sys` building partial MDLs for the user buffer).
-- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) when you want true persistent `CF_HYDRATION_POLICY_PARTIAL` *and* 100% arbitrary odd-offset sync/overlapped `ReadFile` support (bounces unaligned reads through a page-aligned `NonPagedPoolNx` buffer before `CldFlt` sees them).
+**GitHub Windows runner (`windows-latest`), `scripts/odd-offset-check.ps1`, Dec 31 2026:**
+
+The same reads, plus 200 random odd offsets read cold and then warm (sync and overlapped), byte-compared against the source:
+
+| Policy | Win32 `327` / `379` | Wrong bytes (zeros) | Byte-exact odd200 | First 64 KB at the middle of 1 GiB |
+|---|---|---|---|---|
+| `partial` | 17–21 / 9–13 | 265–286 reads | 37–46 / 200 | ~12 ms |
+| `progressive` | 19–20 / 10–13 | 267+ reads | 37–45 / 200 | ~15 ms |
+| `partial` + `STREAMING_ALLOWED` | 0 / 0 | 0 | 200 / 200 | not measured |
+| `full` (with or without `STREAMING_ALLOWED`) | 0 / 0 | 0 | 200 / 200 | ~8–12 s |
+
+The wrong-byte reads return the right length with zeros where data should be, so a caller gets no error at all. That makes the on-demand policies unsafe for arbitrary readers, not just noisy. `STREAMING_ALLOWED` passed on the runner, but the Windows 11 `26200` matrix above shows it failing while pages are resident, so Hydrant doesn't rely on it.
+
+**What Hydrant does:**
+- `--policy auto` (the default) registers `CF_HYDRATION_POLICY_PARTIAL` only while the `hydrantflt` service is running, and `CF_HYDRATION_POLICY_FULL` otherwise. The mount prints which one it picked and why.
+- An explicit `--policy partial` or `--policy progressive` is honoured, with a warning when `hydrantflt.sys` isn't running. Use it when your consumers read 4-byte / 4 KB aligned blocks (media scrubbers, `mmap` / page-fault readers, archive and tensor chunk loaders) and you want on-demand ranges.
+- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) for persistent `CF_HYDRATION_POLICY_PARTIAL` *and* arbitrary odd-offset sync/overlapped `ReadFile` support. It is test-signed only, so it needs test signing on the machine; that is why it can't be the default for everyone yet.
 
 ---
 

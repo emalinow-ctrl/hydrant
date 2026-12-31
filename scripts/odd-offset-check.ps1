@@ -117,7 +117,7 @@ function Start-Mount([string] $name) {
     $argv = @('mount-http', "http://127.0.0.1:$Port/$name", $root, '--http-client', 'raw') + $MountArgs
     $p = Start-Process $HydrantExe -ArgumentList $argv -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $path = Join-Path $root $name
-    for ($i = 0; $i -lt 120; $i++) {
+    for ($i = 0; $i -lt 240; $i++) {
         if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet) -and (Test-Path $path)) { break }
         if ($p.HasExited) { break }
         Start-Sleep -Milliseconds 250

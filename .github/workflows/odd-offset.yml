@@ -22,6 +22,8 @@ jobs:
     name: Odd-offset reads (${{ matrix.name }})
     runs-on: windows-latest
     timeout-minutes: 30
+    # On-demand rows only report what stock cldflt.sys does; they never fail the run.
+    continue-on-error: ${{ !matrix.require }}
     strategy:
       fail-fast: false
       matrix:

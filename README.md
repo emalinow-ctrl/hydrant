@@ -80,7 +80,7 @@ On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external Nu
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Hydrant 0.9.0 (`--streaming`)** | **73** | 8.2 | **74.2** | **604.7** | **925.1** | **0** |
+| **Hydrant 0.9.0 (`--policy partial --streaming`)** | **73** | 8.2 | **74.2** | **604.7** | **925.1** | **0** |
 | **Hydrant 0.8.0 (`--policy progressive --streaming`)** | **49** | 9.0 | **96.6** | **625.1** | **1,558.7** | **0** |
 | `rclone`, no cache (`WinFsp`) | 139 | 3.2 | 22.8 | 25.4 | 550.5 | 0 |
 | `rclone`, full cache (`WinFsp`) | 193 | 2.9 | 13.3 | 179.4 | 751.8 | 575.1 |
@@ -123,7 +123,7 @@ Every push runs on Linux and Windows in GitHub Actions:
 
 - **Read-only.** Hydrant hydrates files. It doesn't upload changes or sync both ways.
 - **Windows only** for mounting. The core logic and its tests also run on Linux.
-- **Unaligned reads under on-demand (`partial`/`progressive`) policies.** When a read at a non-4-byte-aligned offset (`offset % 4 != 0`) straddles an already-resident 4 KB page into an unhydrated range, stock Windows `cldflt.sys` refuses the read with Win32 error `327` (even after `CfExecute` returns `S_OK`). Use `--policy full` on stock Windows 11 for programs that read at arbitrary odd offsets, or load Hydrant's experimental [`drivers/hydrantflt`](drivers/hydrantflt) minifilter to keep persistent `--policy partial` with zero alignment errors. The [Field Guide](docs/cldflt-field-guide.md) and standalone C++ repro ([`repros/msft-cldflt-327`](repros/msft-cldflt-327)) explain why.
+- **Odd-offset reads and the default policy.** Stock Windows `cldflt.sys` fails ordinary reads at offsets that aren't a multiple of 4 with Win32 error `327` or `379` under the on-demand policies (`partial`, `progressive`) once part of a file is on disk, and on the GitHub Windows runner it also returns zeros in place of real bytes for some of those reads. So Hydrant's default, `--policy auto`, uses `full` hydration unless the experimental [`drivers/hydrantflt`](drivers/hydrantflt) minifilter is running, in which case it uses `partial`. `full` is safe for any reader, but the first read of a file waits for the whole file (about 8 to 12 s for 1 GiB on the runner, against about 12 ms with `partial`). Pass `--policy partial` yourself when every reader uses 4-byte-aligned offsets, as media players, `mmap` and tensor loaders do; Hydrant prints a warning when you do it without the filter. `hydrant doctor` says which policy `auto` will pick. The [Field Guide](docs/cldflt-field-guide.md), the C++ repro ([`repros/msft-cldflt-327`](repros/msft-cldflt-327)) and [`scripts/odd-offset-check.ps1`](scripts/odd-offset-check.ps1) show the details.
 - **The cryptography hasn't been independently reviewed.** It uses the standard algorithms built into .NET, but treat the encrypted and signed modes as experimental until someone outside the project has checked them.
 
 ---
