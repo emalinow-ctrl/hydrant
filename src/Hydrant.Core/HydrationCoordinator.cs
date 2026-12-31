@@ -1169,13 +1169,16 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     {
         if (state.LastPlannedEnd <= 0 || !ContinuesLastPlanLocked(state, aligned.Start))
         {
-            state.SequentialRunStart = aligned.Start;
+            state.SequentialRunBytes = aligned.Length;
             return aligned;
         }
 
         // Windows can split one small read into back-to-back requests, so only widen once the
-        // reader has gone at least 1 MiB in order. Random 64 KB reads never get there.
-        if (aligned.Start - state.SequentialRunStart < SequentialReadAheadMinRun || aligned.End >= state.FileSize)
+        // reader itself has asked for at least 1 MiB in order (bytes skipped because they were
+        // already on disk don't count). Random 64 KB reads never get there.
+        long runBefore = state.SequentialRunBytes;
+        state.SequentialRunBytes = runBefore + aligned.Length;
+        if (runBefore < SequentialReadAheadMinRun || aligned.End >= state.FileSize)
         {
             return aligned;
         }
@@ -1668,7 +1671,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public bool Retired { get; set; }
         public long LastPlannedEnd { get; set; } = -1;
         public int SequentialRunCount { get; set; }
-        public long SequentialRunStart { get; set; } = -1;
+        public long SequentialRunBytes { get; set; }
         public long PendingCallbackTicks { get; set; }
         public long PendingEnqueuedTicks { get; set; }
 
