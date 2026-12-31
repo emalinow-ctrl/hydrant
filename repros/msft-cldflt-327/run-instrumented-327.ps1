@@ -15,7 +15,14 @@
     The Defender exclusion is added for -TestRoot only and is removed in a finally block,
     so it is removed even if Run B fails or is interrupted with Ctrl+C.
 
-    Run A always runs. Run B runs only when Microsoft Defender is the active real-time scanner
+    Two passes are expected on a machine where Defender is normally off:
+      Pass 1 (Defender off):  Run A  (no real-time scanner)          -> run-A-*.txt / .log
+      Pass 2 (Defender on):   Run A2 (Defender on, no exclusion)     -> run-A2-*.txt / .log
+                              Run B  (Defender on, one exclusion)    -> run-B-*.txt / .log
+    Each run writes its own files, so pass 2 never overwrites pass 1. The script never changes
+    Defender settings other than adding and removing the single test-folder exclusion.
+
+    The no-exclusion run always runs. Run B runs only when Microsoft Defender is the active real-time scanner
     (AMRunningMode = Normal and RealTimeProtectionEnabled = True). Otherwise an exclusion would
     change nothing, so Run B is skipped and run-B-skipped.txt records why. environment.txt
     also lists the antivirus products Windows Security Center reports and the loaded minifilters.
@@ -135,7 +142,8 @@ function Test-Excluded {
 
 # Run A: default settings, no exclusion. Refuse to run if the folder is already excluded.
 if ($defenderActive -and (Test-Excluded)) { throw "$TestRoot is already a Defender exclusion; remove it before Run A." }
-Invoke-Run "A"
+$firstRun = if ($defenderActive) { "A2" } else { "A" }
+Invoke-Run $firstRun
 
 if (-not $defenderActive) {
     $skipFile = Join-Path $ResultsDir "run-B-skipped.txt"
