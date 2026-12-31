@@ -76,7 +76,7 @@ Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10
 
 [BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` (`--vfs-cache-mode off` and `full`) and with downloading the file first, reading the same 2 GB file the same way, with every byte SHA-256 checked.
 
-On Windows 11 (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, 4K cloud video scrubbing, RAM, and CPU:
+On one Windows 11 desktop (`AMD Ryzen 7 5800X3D`, pure `.NET 11` NativeAOT, zero external NuGet dependencies), Hydrant beats both `rclone` modes on ready time, cold random, warm random, 4K cloud video scrubbing, RAM, and CPU. These comparisons cover `rclone mount` and downloading first with `curl.exe` only; other mount tools such as RaiDrive, Mountain Duck, WebDrive and GeeseFS haven't been measured. On GitHub's hosted Windows Server runner Hydrant is currently much slower than rclone (see [BENCHMARKS.md](BENCHMARKS.md#githubs-windows-server-runner)):
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -121,7 +121,7 @@ Every push runs on Linux and Windows in GitHub Actions:
 
 ## Honest limits
 
-- **Read-only.** Hydrant hydrates files. It doesn't upload changes or sync both ways.
+- **Two-way sync is new and S3-only.** `hydrant sync` keeps a plain folder and an S3 prefix in sync both ways, and `mount-s3 --sync` uploads saved files from a mounted bucket when they are closed. Neither overwrites a version it hasn't seen. Other backends can't be written to yet.
 - **Windows only** for mounting. The core logic and its tests also run on Linux.
 - **Odd-offset reads and the default policy.** Stock Windows `cldflt.sys` fails ordinary reads at offsets that aren't a multiple of 4 with Win32 error `327` or `379` under the on-demand policies (`partial`, `progressive`) once part of a file is on disk, and on the GitHub Windows runner it also returns zeros in place of real bytes for some of those reads. So Hydrant's default, `--policy auto`, uses `full` hydration unless the experimental [`drivers/hydrantflt`](drivers/hydrantflt) minifilter is running, in which case it uses `partial`. `full` is safe for any reader, but the first read of a file waits for the whole file (about 8 to 12 s for 1 GiB on the runner, against about 12 ms with `partial`). Pass `--policy partial` yourself when every reader uses 4-byte-aligned offsets, as media players, `mmap` and tensor loaders do; Hydrant prints a warning when you do it without the filter. `hydrant doctor` says which policy `auto` will pick. The [Field Guide](docs/cldflt-field-guide.md), the C++ repro ([`repros/msft-cldflt-327`](repros/msft-cldflt-327)) and [`scripts/odd-offset-check.ps1`](scripts/odd-offset-check.ps1) show the details.
 - **The cryptography hasn't been independently reviewed.** It uses the standard algorithms built into .NET, but treat the encrypted and signed modes as experimental until someone outside the project has checked them.

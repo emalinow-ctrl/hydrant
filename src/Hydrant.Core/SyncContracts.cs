@@ -54,8 +54,11 @@ public sealed record UploadCaps(
 /// <summary>One in-progress upload of one object. Parts may be sent in parallel and in any order.</summary>
 public interface IUploadSession : IAsyncDisposable
 {
-    /// <summary>Opaque token that resumes this upload after a restart. Stored in the sync journal.</summary>
+    /// <summary>Opaque token that resumes this upload after a restart. Stored in the sync journal. Empty when nothing can be resumed.</summary>
     string ResumeToken { get; }
+
+    /// <summary>Part numbers the remote already holds for this upload, so a resumed upload sends only the rest.</summary>
+    IReadOnlyCollection<int> CompletedParts => [];
 
     /// <summary>Sends one part. Part numbers start at 1. Sending the same part again replaces it.</summary>
     ValueTask PutPartAsync(int partNumber, ReadOnlyMemory<byte> data, CancellationToken cancellationToken);
@@ -100,6 +103,22 @@ public interface IMutableBlobStore
         CancellationToken cancellationToken);
 
     ValueTask DeleteAsync(string path, Precondition precondition, CancellationToken cancellationToken);
+}
+
+/// <summary>One object as a remote listing reports it.</summary>
+public readonly record struct RemoteObject(string Path, RemoteVersion Version);
+
+/// <summary>Read side of two-way sync: what is on the remote now, and its bytes.</summary>
+public interface IRemoteSnapshotSource
+{
+    /// <summary>Every object under the sync prefix, with its current version.</summary>
+    Task<IReadOnlyList<RemoteObject>> ListAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Copies the object to <paramref name="destination"/> if it is still at <paramref name="expected"/>.
+    /// Throws <see cref="PreconditionFailedException"/> when it has changed since it was listed.
+    /// </summary>
+    Task DownloadAsync(string path, RemoteVersion expected, Stream destination, CancellationToken cancellationToken);
 }
 
 /// <summary>Kinds of record in the write-ahead sync journal.</summary>

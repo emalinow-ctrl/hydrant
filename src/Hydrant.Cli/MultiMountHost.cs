@@ -28,6 +28,7 @@ internal sealed class ActiveMountSession : IDisposable
     public ChangeJournalRecorder? JournalRecorder { get; init; }
     public UsnBackstopTimer? UsnBackstop { get; init; }
     public FileSyncJournal? Journal { get; init; }
+    public IDisposable? Sync { get; init; }
 
     public MountSummaryDto ToSummary() => new()
     {
@@ -62,6 +63,7 @@ internal sealed class ActiveMountSession : IDisposable
         Quota?.Dispose();
         Provider.Dispose();
         // The provider no longer raises changes; write what is queued, then close the journal.
+        Sync?.Dispose();
         UsnBackstop?.Dispose();
         JournalRecorder?.DisposeAsync().AsTask().GetAwaiter().GetResult();
         Journal?.DisposeAsync().AsTask().GetAwaiter().GetResult();

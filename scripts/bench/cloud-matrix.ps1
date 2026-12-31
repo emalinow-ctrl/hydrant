@@ -8,13 +8,35 @@
     Benchmarks and SHA-256 verifies (AllBytesOK = True) every cloud/remote backend in Hydrant:
       1. HuggingFace Hub (live WAN gpt2): hydrant-hf-raw, hydrant-hf-h2 vs rclone-off, rclone-full
       2. HTTP / CDN (40 ms WAN proxy):    hydrant-http vs rclone-off, rclone-full
-      3. S3 / R2 SigV4 (40 ms WAN proxy): hydrant-s3 vs rclone-s3-off
+      3. S3 / R2 SigV4 (40 ms WAN proxy): hydrant-s3 vs rclone-s3-off and geesefs (WinFsp)
       4. Google Drive API v3 (40 ms WAN): hydrant-gdrive
       5. Remote ZIP (40 ms WAN):          hydrant-zip (Central Directory only)
       6. Post-Quantum .hpq (ML-KEM-768):  hydrant-pq (AES-256-GCM authenticated chunks)
+      7. Real S3 (opt-in, -RealS3Bucket): hydrant-s3 vs rclone-s3-off, rclone-s3-full and geesefs,
+         all reading the same existing object from your own bucket over the real network.
+
+    Every row also reports Rand256MBps: -Random256Reads single-threaded reads of 256 KB at seeded,
+    256 KB-aligned random offsets. That is the block size and pattern of Mountpoint for Amazon S3's
+    published random_read benchmark, so the column can be set beside its figures. The reads run
+    after the 64 KB seeks and before the sequential pass; on small files some of them can land on
+    ranges already read, so use an object of 1 GB or more for the real S3 run.
+
+    GeeseFS rows run only when geesefs.exe is found (-GeeseFs, or on PATH) and WinFsp is installed.
+    A missing GeeseFS is reported and skipped; it does not stop the other cases.
+
+    The real S3 run only reads. It never writes, renames or deletes, and it mounts only the folder
+    that holds -RealS3Key. Credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+    (and AWS_SESSION_TOKEN) in the environment and are never passed on a command line. Each tool
+    reads about -RealS3SeqMB plus the random reads, so expect S3 GET requests and, outside AWS,
+    data transfer charges on roughly four times that amount.
 
 .EXAMPLE
     .\scripts\bench\cloud-matrix.ps1 -HydrantExe .\artifacts\win-x64\hydrant.exe
+
+.EXAMPLE
+    $env:AWS_ACCESS_KEY_ID = "..."; $env:AWS_SECRET_ACCESS_KEY = "..."
+    .\scripts\bench\cloud-matrix.ps1 -HydrantExe .\artifacts\win-x64\hydrant.exe -SkipLiveHuggingFace `
+        -RealS3Bucket my-bucket -RealS3Key datasets/shard-00.bin -RealS3Region us-east-1
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +45,16 @@ param(
     [string] $WorkDir = "C:\HydrantCloudMatrix",
     [int]    $WanLatencyMs = 40,
     [switch] $SkipLiveHuggingFace,
+    [string] $GeeseFs = "geesefs",
+    [string] $GeeseFsDrive = "T",
+    [int]    $Random256Reads = 40,
+    [string] $RealS3Bucket = "",
+    [string] $RealS3Key = "",
+    [string] $RealS3Region = "us-east-1",
+    [string] $RealS3Endpoint = "",
+    [int]    $RealS3Seeks = 50,
+    [int]    $RealS3SeqMB = 256,
+    [switch] $SkipSimulated,
     [string] $OutFile = "bench-cloud-matrix.json"
 )
 
@@ -31,6 +63,15 @@ Set-StrictMode -Version Latest
 
 $HydrantExe = (Resolve-Path $HydrantExe).Path
 $Rclone = (Get-Command $Rclone).Source
+$GeeseFsCmd = Get-Command $GeeseFs -ErrorAction SilentlyContinue
+$GeeseFsExe = if ($GeeseFsCmd) { $GeeseFsCmd.Source } else { $null }
+if (-not $GeeseFsExe) {
+    Write-Warning "GeeseFS not found ('$GeeseFs'). GeeseFS rows will be skipped. Get geesefs-win-x64.exe from https://github.com/yandex-cloud/geesefs/releases and install WinFsp."
+}
+if ($RealS3Bucket -and -not $RealS3Key) { throw "-RealS3Bucket needs -RealS3Key: the existing object to read (1 GB or more is best)." }
+if ($RealS3Bucket -and (-not $env:AWS_ACCESS_KEY_ID -or -not $env:AWS_SECRET_ACCESS_KEY)) {
+    throw "The real S3 run reads credentials from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Set them in this window first."
+}
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
 
 Add-Type -TypeDefinition @"
@@ -56,6 +97,7 @@ public sealed class CloudBenchRow
     public double RandomColdMs { get; set; }
     public double RandomWarmMs { get; set; }
     public double SeqMBps { get; set; }
+    public double Rand256MBps { get; set; }
     public double PeakRamMB { get; set; }
     public bool AllBytesOK { get; set; }
     public string Notes { get; set; }
@@ -78,8 +120,8 @@ public static class CloudMatrixRunner
         return buf;
     }
 
-    public static (double firstMs, double coldMs, double warmMs, double seqMbps, string sha256) RunFileWorkload(
-        string path, int seekCount, int seqMB, int seed)
+    public static (double firstMs, double coldMs, double warmMs, double seqMbps, string sha256, double rand256Mbps) RunFileWorkload(
+        string path, int seekCount, int seqMB, int seed, int rand256Count)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.RandomAccess);
@@ -114,7 +156,27 @@ public static class CloudMatrixRunner
         }
         double warmMs = sw.Elapsed.TotalMilliseconds;
 
-        // 4. Sequential read (seqMB in 256 KB chunks)
+        // 4. Seeded random 256 KB reads, aligned to 256 KB (Mountpoint's random_read block size and pattern)
+        double rand256Mbps = 0;
+        int kb256 = 262144;
+        if (rand256Count > 0 && len >= kb256)
+        {
+            var rng256 = new Random(seed + 1);
+            long slots256 = Math.Max(1, len / kb256);
+            long readBytes = 0;
+            sw.Restart();
+            for (int i = 0; i < rand256Count; i++)
+            {
+                long o = rng256.NextInt64(slots256) * kb256;
+                byte[] b = ReadExact(fs, o, (int)Math.Min(kb256, len - o));
+                sha.AppendData(b);
+                readBytes += b.Length;
+            }
+            double sec256 = Math.Max(0.0001, sw.Elapsed.TotalSeconds);
+            rand256Mbps = (readBytes / (1024.0 * 1024.0)) / sec256;
+        }
+
+        // 5. Sequential read (seqMB in 256 KB chunks)
         long seqBytes = Math.Min(len, (long)seqMB * 1024 * 1024);
         byte[] seqBuf = new byte[262144];
         fs.Position = 0;
@@ -132,7 +194,7 @@ public static class CloudMatrixRunner
         double seqMbps = (done / (1024.0 * 1024.0)) / seqSec;
 
         return (Math.Round(firstMs, 1), Math.Round(coldMs, 1), Math.Round(warmMs, 1), Math.Round(seqMbps, 1),
-            Convert.ToHexStringLower(sha.GetHashAndReset()));
+            Convert.ToHexStringLower(sha.GetHashAndReset()), Math.Round(rand256Mbps, 1));
     }
 
     public static byte[] CreateZipFixture(byte[] payload)
@@ -196,10 +258,25 @@ public sealed class MockCloudOriginServer : IDisposable
                 return;
             }
 
-            // S3 ListObjectsV2 (match /benchbucket or /benchbucket/)
-            if (path.TrimEnd('/').Equals("/benchbucket", StringComparison.OrdinalIgnoreCase) && (query.Contains("list-type=2") || ctx.Request.HttpMethod == "GET"))
+            // S3 bucket requests (match /benchbucket or /benchbucket/): HEAD bucket, ListObjects v1 and v2.
+            // The listing honours ?prefix= so clients that look up "model.bin/" as a folder (GeeseFS) see nothing there.
+            if (path.TrimEnd('/').Equals("/benchbucket", StringComparison.OrdinalIgnoreCase))
             {
-                string xml = $"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>benchbucket</Name><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>model.bin</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>{_blob.Length}</Size><ETag>\"s3v1\"</ETag></Contents></ListBucketResult>";
+                if (ctx.Request.HttpMethod == "HEAD")
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentLength64 = 0;
+                    ctx.Response.Close();
+                    return;
+                }
+                string prefix = ctx.Request.QueryString["prefix"] ?? "";
+                bool match = "model.bin".StartsWith(prefix, StringComparison.Ordinal);
+                bool v2 = query.Contains("list-type=2");
+                string contents = match
+                    ? $"<Contents><Key>model.bin</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>{_blob.Length}</Size><ETag>\"s3v1\"</ETag><StorageClass>STANDARD</StorageClass></Contents>"
+                    : "";
+                string paging = v2 ? $"<KeyCount>{(match ? 1 : 0)}</KeyCount>" : "<Marker></Marker>";
+                string xml = $"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>benchbucket</Name><Prefix>{System.Security.SecurityElement.Escape(prefix)}</Prefix>{paging}<MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>";
                 byte[] b = Encoding.UTF8.GetBytes(xml);
                 ctx.Response.StatusCode = 200;
                 ctx.Response.ContentType = "application/xml";
@@ -222,9 +299,20 @@ public sealed class MockCloudOriginServer : IDisposable
                 return;
             }
 
+            // Unknown S3 keys (GeeseFS probes names such as "model.bin/" while looking up folders)
+            if (path.StartsWith("/benchbucket/", StringComparison.OrdinalIgnoreCase) && !path.Equals("/benchbucket/model.bin", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = 404;
+                ctx.Response.ContentLength64 = 0;
+                ctx.Response.Close();
+                return;
+            }
+
             byte[] data = path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? _zipBlob : _blob;
             ctx.Response.Headers["Accept-Ranges"] = "bytes";
             ctx.Response.Headers["ETag"] = "\"bench-v1\"";
+            ctx.Response.Headers["Last-Modified"] = "Thu, 01 Jan 2026 00:00:00 GMT";
+            ctx.Response.ContentType = "application/octet-stream";
 
             if (ctx.Request.HttpMethod == "HEAD")
             {
@@ -410,7 +498,7 @@ function Invoke-HydrantCase([string]$backend, [string]$toolName, [string[]]$moun
         $target = Join-Path $syncRoot $relFile
         $readyMs = Wait-Path $target $sw 45
         Start-Sleep -Milliseconds 150
-        $res = [CloudMatrixRunner]::RunFileWorkload($target, $seeks, $seqMB, $seed)
+        $res = [CloudMatrixRunner]::RunFileWorkload($target, $seeks, $seqMB, $seed, $Random256Reads)
         $peakRam = 0.0
         try { $proc.Refresh(); $peakRam = [Math]::Round($proc.PeakWorkingSet64 / 1MB, 1) } catch {}
         $ok = if ($expectedSha) { $res.Item5 -eq $expectedSha } else { $true }
@@ -422,6 +510,7 @@ function Invoke-HydrantCase([string]$backend, [string]$toolName, [string[]]$moun
             RandomColdMs = $res.Item2
             RandomWarmMs = $res.Item3
             SeqMBps      = $res.Item4
+            Rand256MBps  = $res.Item6
             PeakRamMB    = $peakRam
             AllBytesOK   = $ok
             Sha256       = $res.Item5
@@ -435,12 +524,17 @@ function Invoke-HydrantCase([string]$backend, [string]$toolName, [string[]]$moun
 }
 
 function Invoke-RcloneCase([string]$backend, [string]$toolName, [string[]]$rcloneArgs, [string]$driveLetter, [string]$relFile, [int]$seeks, [int]$seqMB, [string]$expectedSha, [int]$seed = 42) {
+    return Invoke-DriveCase $Rclone $backend $toolName $rcloneArgs $driveLetter $relFile $seeks $seqMB $expectedSha $seed
+}
+
+# Any tool that mounts on a drive letter (rclone, GeeseFS on WinFsp): start it, wait for the file, run the workload, stop it.
+function Invoke-DriveCase([string]$exe, [string]$backend, [string]$toolName, [string[]]$toolArgs, [string]$driveLetter, [string]$relFile, [int]$seeks, [int]$seqMB, [string]$expectedSha, [int]$seed = 42) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-Process -FilePath $Rclone -ArgumentList $rcloneArgs -PassThru -WindowStyle Hidden
+    $proc = Start-Process -FilePath $exe -ArgumentList $toolArgs -PassThru -WindowStyle Hidden
     try {
         $target = "$($driveLetter):\$relFile"
         $readyMs = Wait-Path $target $sw 45
-        $res = [CloudMatrixRunner]::RunFileWorkload($target, $seeks, $seqMB, $seed)
+        $res = [CloudMatrixRunner]::RunFileWorkload($target, $seeks, $seqMB, $seed, $Random256Reads)
         $peakRam = 0.0
         try { $proc.Refresh(); $peakRam = [Math]::Round($proc.PeakWorkingSet64 / 1MB, 1) } catch {}
         $ok = if ($expectedSha) { $res.Item5 -eq $expectedSha } else { $true }
@@ -452,6 +546,7 @@ function Invoke-RcloneCase([string]$backend, [string]$toolName, [string[]]$rclon
             RandomColdMs = $res.Item2
             RandomWarmMs = $res.Item3
             SeqMBps      = $res.Item4
+            Rand256MBps  = $res.Item6
             PeakRamMB    = $peakRam
             AllBytesOK   = $ok
             Sha256       = $res.Item5
@@ -500,42 +595,61 @@ if (-not $SkipLiveHuggingFace) {
 }
 
 # ------------------------------------------------------------------ Setup 64 MB local cloud fixtures + 40 ms WAN proxy
-Write-Host "== Preparing 64 MB cloud fixtures + ${WanLatencyMs}ms WAN proxy" -ForegroundColor Cyan
-$blob = [byte[]]::new(64MB)
-([Random]::new(42)).NextBytes($blob)
-$zipBlob = [CloudMatrixRunner]::CreateZipFixture($blob)
+if (-not $SkipSimulated) {
+    Write-Host "== Preparing 64 MB cloud fixtures + ${WanLatencyMs}ms WAN proxy" -ForegroundColor Cyan
+    $blob = [byte[]]::new(64MB)
+    ([Random]::new(42)).NextBytes($blob)
+    $zipBlob = [CloudMatrixRunner]::CreateZipFixture($blob)
 
-$refPath = Join-Path $WorkDir "ref-64mb.bin"
-[IO.File]::WriteAllBytes($refPath, $blob)
-$refRes = [CloudMatrixRunner]::RunFileWorkload($refPath, 20, 16, 42)
-$refSha = $refRes.Item5
+    $refPath = Join-Path $WorkDir "ref-64mb.bin"
+    [IO.File]::WriteAllBytes($refPath, $blob)
+    $refRes = [CloudMatrixRunner]::RunFileWorkload($refPath, 20, 16, 42, $Random256Reads)
+    $refSha = $refRes.Item5
 
-$originPort = 18980
-$wanPort = 18981
-$origin = [MockCloudOriginServer]::new($originPort, $blob, $zipBlob)
-$wan = [MatrixWanProxy]::new($wanPort, $originPort, $WanLatencyMs)
+    $originPort = 18980
+    $wanPort = 18981
+    $origin = [MockCloudOriginServer]::new($originPort, $blob, $zipBlob)
+    $wan = [MatrixWanProxy]::new($wanPort, $originPort, $WanLatencyMs)
 
+<<<<<<< HEAD
 try {
     # ------------------------------------------------------------------ 2. HTTP / CDN (40 ms WAN)
     Write-Host "== [2/6] HTTP / CDN (${WanLatencyMs}ms WAN): Hydrant vs rclone" -ForegroundColor Cyan
     $results.Add((Invoke-HydrantCase "HTTP (${WanLatencyMs}ms WAN)" "hydrant-http" `
         @("mount-http", "http://127.0.0.1:$wanPort/blob.bin", (Join-Path $WorkDir "http-root"), "--policy", "partial", "--streaming") `
         (Join-Path $WorkDir "http-root") "blob.bin" 20 16 $refSha 42))
+=======
+    try {
+        # ------------------------------------------------------------------ 2. HTTP / CDN (40 ms WAN)
+        Write-Host "== [2/6] HTTP / CDN (${WanLatencyMs}ms WAN): Hydrant vs rclone" -ForegroundColor Cyan
+        $results.Add((Invoke-HydrantCase "HTTP (${WanLatencyMs}ms WAN)" "hydrant-http" `
+            @("mount-http", "http://127.0.0.1:$wanPort/blob.bin", (Join-Path $WorkDir "http-root"), "--streaming") `
+            (Join-Path $WorkDir "http-root") "blob.bin" 20 16 $refSha 42))
+>>>>>>> origin/main
 
-    $results.Add((Invoke-RcloneCase "HTTP (${WanLatencyMs}ms WAN)" "rclone-http-off" `
-        @("mount", ":http:", "R:", "--http-url", "http://127.0.0.1:$wanPort/", "--vfs-cache-mode", "off", "--read-only", "--no-modtime") `
-        "R" "blob.bin" 20 16 $refSha 42))
+        $results.Add((Invoke-RcloneCase "HTTP (${WanLatencyMs}ms WAN)" "rclone-http-off" `
+            @("mount", ":http:", "R:", "--http-url", "http://127.0.0.1:$wanPort/", "--vfs-cache-mode", "off", "--read-only", "--no-modtime") `
+            "R" "blob.bin" 20 16 $refSha 42))
 
+<<<<<<< HEAD
     # ------------------------------------------------------------------ 3. S3 / R2 SigV4 (40 ms WAN)
     Write-Host "== [3/6] S3 / R2 SigV4 (${WanLatencyMs}ms WAN): Hydrant vs rclone" -ForegroundColor Cyan
     $results.Add((Invoke-HydrantCase "S3 SigV4 (${WanLatencyMs}ms WAN)" "hydrant-s3" `
         @("mount-s3", "http://127.0.0.1:$wanPort", "benchbucket", (Join-Path $WorkDir "s3-root"), "--region", "us-east-1", "--access-key", "AKIA", "--secret-key", "SECRET", "--policy", "partial", "--streaming") `
         (Join-Path $WorkDir "s3-root") "model.bin" 20 16 $refSha 42))
+=======
+        # ------------------------------------------------------------------ 3. S3 / R2 SigV4 (40 ms WAN)
+        Write-Host "== [3/6] S3 / R2 SigV4 (${WanLatencyMs}ms WAN): Hydrant vs rclone and GeeseFS" -ForegroundColor Cyan
+        $results.Add((Invoke-HydrantCase "S3 SigV4 (${WanLatencyMs}ms WAN)" "hydrant-s3" `
+            @("mount-s3", "http://127.0.0.1:$wanPort", "benchbucket", (Join-Path $WorkDir "s3-root"), "--region", "us-east-1", "--access-key", "AKIA", "--secret-key", "SECRET", "--streaming") `
+            (Join-Path $WorkDir "s3-root") "model.bin" 20 16 $refSha 42))
+>>>>>>> origin/main
 
-    $results.Add((Invoke-RcloneCase "S3 SigV4 (${WanLatencyMs}ms WAN)" "rclone-s3-off" `
-        @("mount", ":s3:benchbucket", "R:", "--s3-provider", "Other", "--s3-endpoint", "http://127.0.0.1:$wanPort", "--s3-access-key-id", "AKIA", "--s3-secret-access-key", "SECRET", "--s3-force-path-style", "--vfs-cache-mode", "off", "--read-only", "--no-modtime") `
-        "R" "model.bin" 20 16 $refSha 42))
+        $results.Add((Invoke-RcloneCase "S3 SigV4 (${WanLatencyMs}ms WAN)" "rclone-s3-off" `
+            @("mount", ":s3:benchbucket", "R:", "--s3-provider", "Other", "--s3-endpoint", "http://127.0.0.1:$wanPort", "--s3-access-key-id", "AKIA", "--s3-secret-access-key", "SECRET", "--s3-force-path-style", "--vfs-cache-mode", "off", "--read-only", "--no-modtime") `
+            "R" "model.bin" 20 16 $refSha 42))
 
+<<<<<<< HEAD
     # ------------------------------------------------------------------ 4. Google Drive API v3 (40 ms WAN)
     Write-Host "== [4/6] Google Drive API v3 (${WanLatencyMs}ms WAN): Hydrant" -ForegroundColor Cyan
     $results.Add((Invoke-HydrantCase "Google Drive (${WanLatencyMs}ms WAN)" "hydrant-gdrive" `
@@ -557,14 +671,88 @@ try {
     $results.Add((Invoke-HydrantCase "Post-Quantum (ML-KEM-768)" "hydrant-pq" `
         @("mount-pq", $pqFile, (Join-Path $WorkDir "pq-root"), "$pqPrefix.pqkey", "--policy", "partial", "--streaming") `
         (Join-Path $WorkDir "pq-root") "ref-64mb.bin" 20 16 $refSha 42))
+=======
+        if ($GeeseFsExe) {
+            # GeeseFS reads credentials from the environment; set the mock's keys only for this case.
+            $savedAk = $env:AWS_ACCESS_KEY_ID; $savedSk = $env:AWS_SECRET_ACCESS_KEY
+            $env:AWS_ACCESS_KEY_ID = "AKIA"; $env:AWS_SECRET_ACCESS_KEY = "SECRET"
+            try {
+                $results.Add((Invoke-DriveCase $GeeseFsExe "S3 SigV4 (${WanLatencyMs}ms WAN)" "geesefs" `
+                    @("--endpoint", "http://127.0.0.1:$wanPort", "--region", "us-east-1", "--no-detect", "--list-type", "2", "benchbucket", "$($GeeseFsDrive):") `
+                    $GeeseFsDrive "model.bin" 20 16 $refSha 42))
+            } finally {
+                $env:AWS_ACCESS_KEY_ID = $savedAk; $env:AWS_SECRET_ACCESS_KEY = $savedSk
+            }
+        }
+
+        # ------------------------------------------------------------------ 4. Google Drive API v3 (40 ms WAN)
+        Write-Host "== [4/6] Google Drive API v3 (${WanLatencyMs}ms WAN): Hydrant" -ForegroundColor Cyan
+        $results.Add((Invoke-HydrantCase "Google Drive (${WanLatencyMs}ms WAN)" "hydrant-gdrive" `
+            @("mount-gdrive", "root", (Join-Path $WorkDir "gd-root"), "--token", "bench-token", "--endpoint", "http://127.0.0.1:$wanPort/drive/v3", "--streaming") `
+            (Join-Path $WorkDir "gd-root") "drive-blob.bin" 20 16 $refSha 42))
+
+        # ------------------------------------------------------------------ 5. Remote ZIP (40 ms WAN)
+        Write-Host "== [5/6] Remote ZIP Central Directory (${WanLatencyMs}ms WAN): Hydrant" -ForegroundColor Cyan
+        $results.Add((Invoke-HydrantCase "Remote ZIP (${WanLatencyMs}ms WAN)" "hydrant-zip" `
+            @("mount-zip", "http://127.0.0.1:$wanPort/archive.zip", (Join-Path $WorkDir "zip-root"), "--streaming") `
+            (Join-Path $WorkDir "zip-root") "weights\tensor.bin" 20 16 $refSha 42))
+
+        # ------------------------------------------------------------------ 6. Post-Quantum Encrypted .hpq (ML-KEM-768 + AES-256-GCM)
+        Write-Host "== [6/6] Post-Quantum .hpq (ML-KEM-768 + AES-256-GCM): Hydrant" -ForegroundColor Cyan
+        $pqPrefix = Join-Path $WorkDir "pq-key"
+        $pqFile = Join-Path $WorkDir "model.hpq"
+        & $HydrantExe keygen-pq $pqPrefix | Out-Null
+        & $HydrantExe pack-pq $refPath $pqFile "$pqPrefix.pqpub" --chunk-kb 64 | Out-Null
+        $results.Add((Invoke-HydrantCase "Post-Quantum (ML-KEM-768)" "hydrant-pq" `
+            @("mount-pq", $pqFile, (Join-Path $WorkDir "pq-root"), "$pqPrefix.pqkey", "--streaming") `
+            (Join-Path $WorkDir "pq-root") "ref-64mb.bin" 20 16 $refSha 42))
+    }
+    finally {
+        $wan.Dispose()
+        $origin.Dispose()
+    }
+>>>>>>> origin/main
 }
-finally {
-    $wan.Dispose()
-    $origin.Dispose()
+
+# ------------------------------------------------------------------ 7. Real S3 (opt-in): every tool reads the same existing object
+if ($RealS3Bucket) {
+    $endpoint = if ($RealS3Endpoint) { $RealS3Endpoint.TrimEnd('/') } else { "https://s3.$RealS3Region.amazonaws.com" }
+    $key = $RealS3Key.TrimStart('/')
+    $slash = $key.LastIndexOf('/')
+    $prefix = if ($slash -ge 0) { $key.Substring(0, $slash + 1) } else { "" }
+    $leaf = if ($slash -ge 0) { $key.Substring($slash + 1) } else { $key }
+    $backend = "Real S3 ($RealS3Region)"
+    Write-Host "== [Real S3] s3://$RealS3Bucket/$key via $endpoint (read-only, $RealS3Seeks x 64 KB + $Random256Reads x 256 KB random, $RealS3SeqMB MB sequential per tool)" -ForegroundColor Cyan
+
+    # The first tool's bytes are the reference; every later tool must return the same SHA-256.
+    $hArgs = @("mount-s3", $endpoint, $RealS3Bucket, (Join-Path $WorkDir "real-s3-root"), "--region", $RealS3Region, "--streaming")
+    if ($prefix) { $hArgs += @("--prefix", $prefix) }
+    $rHydrant = Invoke-HydrantCase $backend "hydrant-s3" $hArgs (Join-Path $WorkDir "real-s3-root") ($leaf) $RealS3Seeks $RealS3SeqMB $null 42
+    $realSha = $rHydrant.Sha256
+    $results.Add($rHydrant)
+
+    $rcRemote = ":s3:$RealS3Bucket/$($prefix.TrimEnd('/'))".TrimEnd('/')
+    $rcOpts = @("--s3-env-auth", "--s3-region", $RealS3Region, "--s3-endpoint", $endpoint, "--read-only", "--no-modtime")
+    $rcOpts += if ($RealS3Endpoint) { @("--s3-provider", "Other", "--s3-force-path-style") } else { @("--s3-provider", "AWS") }
+    $results.Add((Invoke-RcloneCase $backend "rclone-s3-off" (@("mount", $rcRemote, "R:") + $rcOpts + @("--vfs-cache-mode", "off")) `
+        "R" $leaf $RealS3Seeks $RealS3SeqMB $realSha 42))
+
+    $rcCache = Join-Path $WorkDir "rc-real-s3-cache"
+    Remove-Item -Recurse -Force $rcCache -ErrorAction SilentlyContinue
+    $results.Add((Invoke-RcloneCase $backend "rclone-s3-full" (@("mount", $rcRemote, "S:") + $rcOpts + @("--vfs-cache-mode", "full", "--cache-dir", $rcCache)) `
+        "S" $leaf $RealS3Seeks $RealS3SeqMB $realSha 42))
+    Remove-Item -Recurse -Force $rcCache -ErrorAction SilentlyContinue
+
+    if ($GeeseFsExe) {
+        $gTarget = if ($prefix) { "$($RealS3Bucket):$($prefix.TrimEnd('/'))" } else { $RealS3Bucket }
+        $results.Add((Invoke-DriveCase $GeeseFsExe $backend "geesefs" `
+            @("--endpoint", $endpoint, "--region", $RealS3Region, $gTarget, "$($GeeseFsDrive):") `
+            $GeeseFsDrive $leaf $RealS3Seeks $RealS3SeqMB $realSha 42))
+    }
 }
 
 Write-Host ""
 Write-Host "=== HYDRANT MULTI-CLOUD BENCHMARK MATRIX (Windows 11, SHA-256 Verified) ===" -ForegroundColor Green
-$results | Select-Object Backend, Tool, ReadyMs, First64KbMs, RandomColdMs, RandomWarmMs, SeqMBps, PeakRamMB, AllBytesOK | Format-Table -AutoSize
+$results | Select-Object Backend, Tool, ReadyMs, First64KbMs, RandomColdMs, RandomWarmMs, Rand256MBps, SeqMBps, PeakRamMB, AllBytesOK | Format-Table -AutoSize
 $results | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $OutFile
 Write-Host "Saved $OutFile"

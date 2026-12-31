@@ -66,6 +66,9 @@ internal static class Program
             case "mounts": return RunMountsList(args[1..]);
             case "mount-add": return RunMountAdd(args[1..]);
             case "mount-remove": return RunMountRemove(args[1..]);
+            case "sync": return SyncCommands.Sync(args[1..]);
+            case "conflicts": return SyncCommands.Conflicts(args[1..]);
+            case "subscribe": return SyncCommands.Subscribe(args[1..]);
         }
 
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299))
@@ -115,7 +118,7 @@ internal static class Program
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-tar <file.tar|https-url> <syncRootPath> [mount options...]");
-        Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [mount options...]");
+        Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [--sync --journal DIR [--sync-interval S] [--device NAME] [--sync-pipe hydrant-sync]] [mount options...]");
         Console.WriteLine("  hydrant mount-pq <file.hpq|https-url> <syncRootPath> <recipient.pqkey> [mount options...]");
         Console.WriteLine("  hydrant inspect-remote <fileOrHttpUrl> [--token BEARER]");
         Console.WriteLine("  hydrant keygen-pq <outPrefix>   |   hydrant pack-pq <in> <out.hpq> <recipient.pqpub> [--chunk-kb 64]");
@@ -126,6 +129,7 @@ internal static class Program
         Console.WriteLine("  hydrant mount-add <mountCommand> <args...> [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant mount-remove <syncRootPath> [--unmount] [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant ctl <status|mounts|timing|dehydrate-all|stop> [--pipe hydrant-ctl]");
+        SyncCommands.PrintUsage();
         Console.WriteLine("  hydrant unmount <syncRootPath>   |   hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin/unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
         Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
@@ -261,6 +265,7 @@ internal static class Program
         StoreManifest manifest;
         string syncRoot;
         string sourceLabel;
+        Func<FileSyncJournal, string, IChangeFeed, IDisposable>? startSync = null;
 
         switch (cmd)
         {
@@ -423,6 +428,12 @@ internal static class Program
                 rawBackend = store;
                 manifest = store.Manifest;
                 Console.WriteLine($"Mounted S3 '{bucket}/{prefix}' ({region}): {manifest.Files.Count} object(s), {manifest.Files.Sum(f => f.Size):N0} logical bytes.");
+                if (HasFlag(args, "--sync"))
+                {
+                    string root = syncRoot;
+                    startSync = (journal, dir, changes) => MountSync.Start(
+                        root, dir, journal, changes, endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, args, Console.WriteLine);
+                }
                 break;
             }
 
@@ -541,10 +552,17 @@ internal static class Program
             FileSyncJournal? journal = null;
             ChangeJournalRecorder? journalRecorder = null;
             UsnBackstopTimer? usnBackstop = null;
+            IDisposable? sync = null;
             string? journalDir = FindOptionValue(args, "--journal");
+            if (HasFlag(args, "--sync") && (journalDir is null || startSync is null))
+            {
+                throw new ArgumentException(startSync is null
+                    ? "--sync works with mount-s3 only for now."
+                    : "--sync needs --journal DIR, where changes and sync state are kept.");
+            }
             if (journalDir is not null)
             {
-                // Observe only: record what changes under the sync root. Nothing is uploaded.
+                // Record what changes under the sync root. With --sync, the sync engine uploads it.
                 journal = FileSyncJournal.Open(Path.GetFullPath(journalDir));
                 journalRecorder = new ChangeJournalRecorder(journal, provider.Changes);
                 if (!useTui)
@@ -558,6 +576,21 @@ internal static class Program
 
             provider.RegisterAndPopulate(manifest);
             provider.Connect();
+            if (startSync is not null && journal is not null)
+            {
+                try
+                {
+                    sync = startSync(journal, Path.GetFullPath(journalDir!), provider.Changes);
+                }
+                catch
+                {
+                    usnBackstop?.Dispose();
+                    provider.Dispose();
+                    journalRecorder?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    journal.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    throw;
+                }
+            }
 
             ShellMountBinding? shellBinding = ShellMountBinding.Attach(
                 syncRoot,
@@ -600,6 +633,7 @@ internal static class Program
                 JournalRecorder = journalRecorder,
                 UsnBackstop = usnBackstop,
                 Journal = journal,
+                Sync = sync,
             };
         }
         catch

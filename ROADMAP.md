@@ -32,9 +32,9 @@ These are plans, not promises. Order and scope will change as people use Hydrant
 
 ## Speed (Shipped in 0.8.0, ongoing tuning)
 
-*Goal: Hydrant reads remote files considerably faster than `rclone mount` or any other tool in [BENCHMARKS.md](BENCHMARKS.md), on the same machine and the same workload, and stays a .NET 11 project while doing it.*
+*Goal: Hydrant reads remote files considerably faster than `rclone mount` or any other tool in [BENCHMARKS.md](BENCHMARKS.md), on the same machine and the same workload, and stays a .NET 11 project while doing it. Today [BENCHMARKS.md](BENCHMARKS.md) measures only `rclone mount` and downloading first with `curl.exe`.*
 
-On Windows 11 (`AMD Ryzen 7 5800X3D`, 2 GB file, `bytes_ok: true`), Hydrant 0.8.0 now beats both `rclone --vfs-cache-mode off` and `rclone --vfs-cache-mode full` on ready time, cold random, warm random, and sequential throughput — in pure `.NET 11` NativeAOT with zero external NuGet dependencies:
+On one Windows 11 desktop (`AMD Ryzen 7 5800X3D`, 2 GB file, `bytes_ok: true`; not yet on GitHub's hosted Windows Server runner, where Hydrant is still much slower), Hydrant 0.8.0 now beats both `rclone --vfs-cache-mode off` and `rclone --vfs-cache-mode full` on ready time, cold random, warm random, and sequential throughput — in pure `.NET 11` NativeAOT with zero external NuGet dependencies:
 
 | Measure | rclone's best (Windows 11) | Hydrant 0.7.0 baseline | Hydrant 0.8.0 (`--streaming --http-client raw`) | Status |
 |---|---:|---:|---:|---|
