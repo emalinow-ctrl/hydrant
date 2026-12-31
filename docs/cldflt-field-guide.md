@@ -152,7 +152,7 @@ The same reads, plus 200 random odd offsets read cold and then warm (sync and ov
 |---|---|---|---|---|
 | `partial` | 17–21 / 9–13 | 265–286 reads | 37–46 / 200 | ~12 ms |
 | `progressive` | 19–20 / 10–13 | 267+ reads | 37–45 / 200 | ~15 ms |
-| `partial` + `STREAMING_ALLOWED` | 0 / 0 | 0 | 200 / 200 | not measured |
+| `partial` + `STREAMING_ALLOWED` | 0 / 0 | 0 | 200 / 200 | ~9 ms |
 | `full` (with or without `STREAMING_ALLOWED`) | 0 / 0 | 0 | 200 / 200 | ~8–12 s |
 
 The wrong-byte reads return the right length with zeros where data should be, so a caller gets no error at all. That makes the on-demand policies unsafe for arbitrary readers, not just noisy. `STREAMING_ALLOWED` passed on the runner, but the Windows 11 `26200` matrix above shows it failing while pages are resident, so Hydrant doesn't rely on it.
