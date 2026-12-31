@@ -102,13 +102,17 @@ internal static class DoctorCommand
 
         // 6. Optional experimental hydrantflt.sys minifilter
         int? hydrantFltStart = ReadRegDword(@"SYSTEM\CurrentControlSet\Services\hydrantflt", "Start");
-        if (hydrantFltStart is not null && hydrantFltStart != 4)
+        if (AlignmentFilterProbe.IsRunning())
         {
-            Pass("Experimental hydrantflt.sys minifilter installed (unaligned reads on persistent partial mounts enabled)");
+            Pass("Experimental hydrantflt.sys minifilter is running: --policy auto uses on-demand partial hydration, safe at any read offset");
+        }
+        else if (hydrantFltStart is not null && hydrantFltStart != 4)
+        {
+            Info("Experimental hydrantflt.sys is installed but not running (start it with 'fltmc load hydrantflt'). Until then --policy auto uses full hydration.");
         }
         else
         {
-            Info("Experimental hydrantflt.sys not installed (not required — use --streaming for zero Error 327 on stock Windows 11).");
+            Info("Experimental hydrantflt.sys not installed (not required). --policy auto uses full hydration so odd-offset reads never fail with Win32 327.");
         }
 
         // 7. Optional rclone (for benchmarks)

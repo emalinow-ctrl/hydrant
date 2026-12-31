@@ -565,13 +565,13 @@ if (-not $SkipLiveHuggingFace) {
     $hfRefSha = $null
 
     $r1 = Invoke-HydrantCase "HuggingFace (Live WAN)" "hydrant-hf-raw" `
-        @("mount-hf", "gpt2", (Join-Path $WorkDir "hf-raw"), "--streaming", "--http-client", "raw") `
+        @("mount-hf", "gpt2", (Join-Path $WorkDir "hf-raw"), "--policy", "partial", "--streaming", "--http-client", "raw") `
         (Join-Path $WorkDir "hf-raw") "model.safetensors" 10 8 $null 42
     $hfRefSha = $r1.Sha256
     $results.Add($r1)
 
     $r2 = Invoke-HydrantCase "HuggingFace (Live WAN)" "hydrant-hf-http2" `
-        @("mount-hf", "gpt2", (Join-Path $WorkDir "hf-h2"), "--streaming", "--http-client", "http2") `
+        @("mount-hf", "gpt2", (Join-Path $WorkDir "hf-h2"), "--policy", "partial", "--streaming", "--http-client", "http2") `
         (Join-Path $WorkDir "hf-h2") "model.safetensors" 10 8 $hfRefSha 42
     $results.Add($r2)
 
@@ -615,7 +615,7 @@ if (-not $SkipSimulated) {
         # ------------------------------------------------------------------ 2. HTTP / CDN (40 ms WAN)
         Write-Host "== [2/6] HTTP / CDN (${WanLatencyMs}ms WAN): Hydrant vs rclone" -ForegroundColor Cyan
         $results.Add((Invoke-HydrantCase "HTTP (${WanLatencyMs}ms WAN)" "hydrant-http" `
-            @("mount-http", "http://127.0.0.1:$wanPort/blob.bin", (Join-Path $WorkDir "http-root"), "--streaming") `
+            @("mount-http", "http://127.0.0.1:$wanPort/blob.bin", (Join-Path $WorkDir "http-root"), "--policy", "partial", "--streaming") `
             (Join-Path $WorkDir "http-root") "blob.bin" 20 16 $refSha 42))
 
         $results.Add((Invoke-RcloneCase "HTTP (${WanLatencyMs}ms WAN)" "rclone-http-off" `
@@ -625,7 +625,7 @@ if (-not $SkipSimulated) {
         # ------------------------------------------------------------------ 3. S3 / R2 SigV4 (40 ms WAN)
         Write-Host "== [3/6] S3 / R2 SigV4 (${WanLatencyMs}ms WAN): Hydrant vs rclone and GeeseFS" -ForegroundColor Cyan
         $results.Add((Invoke-HydrantCase "S3 SigV4 (${WanLatencyMs}ms WAN)" "hydrant-s3" `
-            @("mount-s3", "http://127.0.0.1:$wanPort", "benchbucket", (Join-Path $WorkDir "s3-root"), "--region", "us-east-1", "--access-key", "AKIA", "--secret-key", "SECRET", "--streaming") `
+            @("mount-s3", "http://127.0.0.1:$wanPort", "benchbucket", (Join-Path $WorkDir "s3-root"), "--region", "us-east-1", "--access-key", "AKIA", "--secret-key", "SECRET", "--policy", "partial", "--streaming") `
             (Join-Path $WorkDir "s3-root") "model.bin" 20 16 $refSha 42))
 
         $results.Add((Invoke-RcloneCase "S3 SigV4 (${WanLatencyMs}ms WAN)" "rclone-s3-off" `
@@ -648,13 +648,13 @@ if (-not $SkipSimulated) {
         # ------------------------------------------------------------------ 4. Google Drive API v3 (40 ms WAN)
         Write-Host "== [4/6] Google Drive API v3 (${WanLatencyMs}ms WAN): Hydrant" -ForegroundColor Cyan
         $results.Add((Invoke-HydrantCase "Google Drive (${WanLatencyMs}ms WAN)" "hydrant-gdrive" `
-            @("mount-gdrive", "root", (Join-Path $WorkDir "gd-root"), "--token", "bench-token", "--endpoint", "http://127.0.0.1:$wanPort/drive/v3", "--streaming") `
+            @("mount-gdrive", "root", (Join-Path $WorkDir "gd-root"), "--token", "bench-token", "--endpoint", "http://127.0.0.1:$wanPort/drive/v3", "--policy", "partial", "--streaming") `
             (Join-Path $WorkDir "gd-root") "drive-blob.bin" 20 16 $refSha 42))
 
         # ------------------------------------------------------------------ 5. Remote ZIP (40 ms WAN)
         Write-Host "== [5/6] Remote ZIP Central Directory (${WanLatencyMs}ms WAN): Hydrant" -ForegroundColor Cyan
         $results.Add((Invoke-HydrantCase "Remote ZIP (${WanLatencyMs}ms WAN)" "hydrant-zip" `
-            @("mount-zip", "http://127.0.0.1:$wanPort/archive.zip", (Join-Path $WorkDir "zip-root"), "--streaming") `
+            @("mount-zip", "http://127.0.0.1:$wanPort/archive.zip", (Join-Path $WorkDir "zip-root"), "--policy", "partial", "--streaming") `
             (Join-Path $WorkDir "zip-root") "weights\tensor.bin" 20 16 $refSha 42))
 
         # ------------------------------------------------------------------ 6. Post-Quantum Encrypted .hpq (ML-KEM-768 + AES-256-GCM)
@@ -664,7 +664,7 @@ if (-not $SkipSimulated) {
         & $HydrantExe keygen-pq $pqPrefix | Out-Null
         & $HydrantExe pack-pq $refPath $pqFile "$pqPrefix.pqpub" --chunk-kb 64 | Out-Null
         $results.Add((Invoke-HydrantCase "Post-Quantum (ML-KEM-768)" "hydrant-pq" `
-            @("mount-pq", $pqFile, (Join-Path $WorkDir "pq-root"), "$pqPrefix.pqkey", "--streaming") `
+            @("mount-pq", $pqFile, (Join-Path $WorkDir "pq-root"), "$pqPrefix.pqkey", "--policy", "partial", "--streaming") `
             (Join-Path $WorkDir "pq-root") "ref-64mb.bin" 20 16 $refSha 42))
     }
     finally {
