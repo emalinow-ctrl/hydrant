@@ -112,6 +112,20 @@ A second run the same day, on another runner of the same type (AMD EPYC 9V74), g
 
 Hosted runners vary from run to run, rclone's full cache most of all, so treat any single runner result as rough. Its low disk figure in the second run is likely because rclone was still writing its cache when the script measured it. Hydrant's numbers were close in both runs.
 
+### First 64 KB on a fresh mount
+
+The first-read column above comes from one read per tool, and until December 31, 2026 it had a flaw: `compare.ps1` did not run its own read code before timing, so PowerShell's first-call costs (several milliseconds) landed on whichever tool ran first, which is always Hydrant. The script now runs the workload once on the local file before any tool. On the same runner and the same Hydrant build, that alone took Hydrant's first 64 KB from **11.0 ms to 2.8 ms**, while rclone without a cache went from 5.0 to 4.6 ms.
+
+[`scripts/bench/first-read.ps1`](scripts/bench/first-read.ps1) measures this one number properly: it mounts each tool 15 times, reads 64 KB from the middle as soon as the file appears, and lines the read up with the mount's own timeline from `hydrant ctl timing` (both sides use QueryPerformanceCounter). Two runs by the [First read workflow](.github/workflows/first-read.yml) on GitHub's Windows Server 2025 runner, December 31, 2026, 512 MB file, every byte correct:
+
+| Tool | First 64 KB, median (ms) | 90th percentile (ms) |
+|---|---:|---:|
+| Hydrant `--policy partial` | 0.96 / 1.42 | 1.98 / 2.03 |
+| Hydrant `--policy progressive --streaming` | 0.88 / 1.47 | 1.01 / 2.30 |
+| rclone, no cache | 4.80 / 9.73 | 9.17 / 20.05 |
+
+Where Hydrant's streaming read goes, medians of the first run: opening the file 0.07 ms, ReadFile until Hydrant's callback starts 0.11 ms, inside Hydrant 0.72 ms (the server's first byte 0.49 ms, the body 0.04 ms, `CfExecute` 0.15 ms), and the rest is Windows completing the read. Hydrant answers the first request on the callback thread itself, so there is no worker hop, and the warm-up connection was ready 12 to 27 ms before every first read. That puts the first read inside the 2 ms budget in [docs/performance-plan.md](docs/performance-plan.md) on the runner. It still has to be repeated on Windows 11.
+
 ### What these numbers say
 
 - **Hydrant is ready the fastest.** The file appears in **58–77 ms** on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 4.7–15.9 seconds before the first byte.
