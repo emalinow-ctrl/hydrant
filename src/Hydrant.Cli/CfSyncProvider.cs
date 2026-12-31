@@ -93,10 +93,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
             timing: _timing,
             maxSequentialChunkSize: HydrationCoordinator.DefaultMaxSequentialChunkSize,
             pipelineDepth: HydrationCoordinator.DefaultPipelineDepth,
-            useDedicatedWorkers: useDedicatedWorkers,
-            // Mounts that keep data on disk pay the disk's cost on every transfer, so let sequential
-            // readers move up to 4 MiB per transfer. --streaming keeps nothing on disk and is left as is.
-            sequentialReadAhead: !streamingAllowed);
+            useDedicatedWorkers: useDedicatedWorkers);
     }
 
     public unsafe void RegisterAndPopulate(StoreManifest manifest, bool skipExisting = true)

@@ -27,8 +27,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     private readonly long _maxSequentialChunkSize;
     private readonly int _pipelineDepth;
     private readonly bool _wholeFileBaseline;
-    private readonly bool _sequentialReadAhead;
-    private const long SequentialReadAheadMinRun = 1024 * 1024;
     private readonly bool _useDedicatedWorkers;
     private readonly ConcurrentDictionary<long, FileHydrationState> _files = new();
     private readonly Channel<long> _workChannel = Channel.CreateUnbounded<long>(
@@ -53,8 +51,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         HopTimingTracker? timing = null,
         long maxSequentialChunkSize = 0,
         int pipelineDepth = DefaultPipelineDepth,
-        bool useDedicatedWorkers = false,
-        bool sequentialReadAhead = false)
+        bool useDedicatedWorkers = false)
     {
         if (maxConcurrency <= 0)
         {
@@ -78,7 +75,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         _maxSequentialChunkSize = maxSequentialChunkSize;
         _pipelineDepth = Math.Clamp(pipelineDepth, 1, 16);
         _wholeFileBaseline = wholeFileBaseline;
-        _sequentialReadAhead = sequentialReadAhead && maxSequentialChunkSize > maxChunkSize;
         _useDedicatedWorkers = useDedicatedWorkers;
 
         if (_useDedicatedWorkers)
@@ -213,14 +209,9 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
             state.LatestContext = ctx;
             state.FileSize = ctx.FileSize;
-            ByteRange requested = aligned;
-            if (_sequentialReadAhead && !_wholeFileBaseline)
-            {
-                aligned = ExtendSequentialReadAheadLocked(state, aligned);
-            }
             if (ctx.RequestKey != 0)
             {
-                state.LiveRequests[ctx.RequestKey] = new LiveRequest(ctx, aligned, requested);
+                state.LiveRequests[ctx.RequestKey] = new LiveRequest(ctx, aligned);
             }
             else
             {
@@ -409,7 +400,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         {
                             hr = _executor.TransferData(ctx, claim.Range.Start, rentedBuffer.AsMemory(0, localLength));
                         }
-                        NoteDelivered(state, hr, claim.Range.Start, localLength);
                         long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
 
                         _trace.Record(new HydrationEvent(
@@ -461,7 +451,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         {
                             hr = _executor.TransferData(ctx, slice.Start, rentedBuffer.AsMemory(localOffset, localLength));
                         }
-                        NoteDelivered(state, hr, slice.Start, localLength);
                         _trace.Record(new HydrationEvent(
                             DateTimeOffset.UtcNow,
                             hr >= 0 ? HydrationEventKind.Transferred : HydrationEventKind.TransferFailed,
@@ -992,7 +981,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                         head.Claim.Range.Start,
                                         head.Buffer.AsMemory(0, localLength));
                                 }
-                                NoteDelivered(state, hr, head.Claim.Range.Start, localLength);
                                 long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
 
                                 _trace.Record(new HydrationEvent(
@@ -1094,7 +1082,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                 {
                                     hr = _executor.TransferData(target, part.Start, head.Buffer.AsMemory(localOffset, localLength));
                                 }
-                                NoteDelivered(state, hr, part.Start, localLength);
                                 long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
                                 if (IsRequestGone(hr))
                                 {
@@ -1153,100 +1140,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                     state.WorkerOwned = false;
                 }
             }
-        }
-    }
-
-    /// <summary>
-    /// On GitHub's hosted runners each <c>CfExecute(TRANSFER_DATA)</c> costs 8 to 15 ms whatever its size,
-    /// because the placeholder write pays the disk's per-write cost, so a sequential reader that cldflt.sys
-    /// feeds in ~512 KB requests is capped near 50 MB/s. When a request continues on from the last range
-    /// we planned, widen it so one HTTP read and one transfer cover up to the sequential chunk size
-    /// (4 MiB by default). The widening stops at the end of the file and at the first byte that is already
-    /// delivered, in flight or demanded, so random reads and re-reads are untouched and nothing is sent twice.
-    /// Widening only starts once a reader has asked for 1 MiB in order, so short reads that Windows splits
-    /// stay as asked. Runs are tracked apart from delivered ranges, which go stale when a file is dehydrated.
-    /// </summary>
-    private ByteRange ExtendSequentialReadAheadLocked(FileHydrationState state, ByteRange aligned)
-    {
-        if (state.SequentialPlanEnd <= 0 || aligned.Start != state.SequentialPlanEnd)
-        {
-            // Windows' own read-ahead can ask again for part of the window already planned for
-            // this run; that is not a new run, so leave the run as it is.
-            if (state.SequentialPlanEnd > 0 &&
-                aligned.Start >= state.SequentialRunStart &&
-                aligned.End <= state.SequentialPlanEnd)
-            {
-                return aligned;
-            }
-            StartRun(state, aligned);
-            return aligned;
-        }
-
-        // Windows can split one small read into back-to-back requests, so only widen once the
-        // reader itself has asked for at least 1 MiB in order. Random 64 KB reads never get there.
-        long runBefore = state.SequentialRunBytes;
-        state.SequentialRunBytes = runBefore + aligned.Length;
-        state.SequentialPlanEnd = aligned.End;
-        if (runBefore < SequentialReadAheadMinRun || aligned.End >= state.FileSize)
-        {
-            return aligned;
-        }
-
-        long targetEnd = Math.Min(state.FileSize, aligned.Start + _maxSequentialChunkSize);
-        if (targetEnd <= aligned.End)
-        {
-            return aligned;
-        }
-
-        var extension = new ByteRange(aligned.End, targetEnd);
-        long stop = targetEnd;
-        stop = FirstOverlapStart(state.Delivered, extension, stop);
-        stop = FirstOverlapStart(state.InFlight, extension, stop);
-        stop = FirstOverlapStart(state.ActiveDemand, extension, stop);
-
-        // Transfers must end on a page boundary unless they end at EOF.
-        if (stop < state.FileSize)
-        {
-            stop -= stop % RangeMath.PageSize;
-        }
-        if (stop <= aligned.End)
-        {
-            // Something is already there right after this request (for example an earlier random
-            // read). Windows will ask for what follows it, so start counting again from there.
-            StartRun(state, aligned);
-            return aligned;
-        }
-
-        state.SequentialPlanEnd = stop;
-        return new ByteRange(aligned.Start, stop);
-
-        static void StartRun(FileHydrationState state, ByteRange aligned)
-        {
-            state.SequentialRunStart = aligned.Start;
-            state.SequentialRunBytes = aligned.Length;
-            state.SequentialPlanEnd = aligned.End;
-        }
-
-        static long FirstOverlapStart(IntervalSet set, ByteRange range, long current)
-        {
-            if (!set.Overlaps(range))
-            {
-                return current;
-            }
-            List<ByteRange> hits = set.Intersect(range);
-            return hits.Count > 0 ? Math.Min(current, hits[0].Start) : current;
-        }
-    }
-
-    private static void NoteDelivered(FileHydrationState state, int hr, long offset, int length)
-    {
-        if (hr < 0 || length <= 0)
-        {
-            return;
-        }
-        lock (state.Sync)
-        {
-            state.Delivered.Add(ByteRange.FromOffsetLength(offset, length));
         }
     }
 
@@ -1428,13 +1321,12 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             return abandoned.Snapshot();
         }
 
-        abandoned.Add(snapped);
-        if (state.LiveRequests.TryGetValue(requestKey, out LiveRequest? cancelled) && snapped.Contains(cancelled.Requested))
+        if (state.LiveRequests.TryGetValue(requestKey, out LiveRequest? cancelled) && snapped.Contains(cancelled.Range))
         {
             state.LiveRequests.Remove(requestKey);
-            abandoned.Add(cancelled.Range); // drop the read-ahead with the request it rode on
         }
 
+        abandoned.Add(snapped);
         foreach (var (key, live) in state.LiveRequests)
         {
             if (key != requestKey)
@@ -1658,9 +1550,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
 
     private sealed record InFlightClaim(ByteRange Range, CancellationTokenSource Cts);
 
-    // Range is what Hydrant will transfer for the request (it can include sequential read-ahead);
-    // Requested is what Windows asked for, which is what a CANCEL_FETCH_DATA for it covers.
-    private sealed record LiveRequest(TransferContext Context, ByteRange Range, ByteRange Requested);
+    private sealed record LiveRequest(TransferContext Context, ByteRange Range);
 
     private sealed class FileHydrationState(long transferKey, TransferContext? initialContext)
     {
@@ -1674,7 +1564,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public IntervalSet ActiveDemand { get; } = new();
         public DemandCounter ZeroKeyDemand { get; } = new();
         public IntervalSet InFlight { get; } = new();
-        public IntervalSet Delivered { get; } = new();
         public List<InFlightClaim> InFlightClaims { get; } = [];
         public HashSet<long> PreCancelledRequestKeys { get; } = [];
         public Dictionary<long, LiveRequest> LiveRequests { get; } = [];
@@ -1684,9 +1573,6 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         public bool Retired { get; set; }
         public long LastPlannedEnd { get; set; } = -1;
         public int SequentialRunCount { get; set; }
-        public long SequentialRunBytes { get; set; }
-        public long SequentialRunStart { get; set; } = -1;
-        public long SequentialPlanEnd { get; set; } = -1;
         public long PendingCallbackTicks { get; set; }
         public long PendingEnqueuedTicks { get; set; }
 
