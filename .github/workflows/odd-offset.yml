@@ -1,0 +1,52 @@
+name: Odd-offset reads
+
+# Live check that ordinary odd-offset reads never return Win32 327 or 379.
+# The default policy and --policy full must pass. The on-demand rows show what
+# stock cldflt.sys does without hydrantflt.sys, so they report without failing.
+on:
+  push:
+    branches: [ main, 'fix/odd-offset**' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: odd-offset-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  odd-offset:
+    name: Odd-offset reads (${{ matrix.name }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: default,             args: '',                                 require: true  }
+          - { name: full,                args: '--policy full',                    require: true  }
+          - { name: partial,             args: '--policy partial',                 require: false }
+          - { name: progressive,         args: '--policy progressive',             require: false }
+          - { name: partial-streaming,   args: '--policy partial --streaming',     require: false }
+          - { name: default-streaming,   args: '--streaming',                      require: true  }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      - name: Odd-offset reads
+        shell: pwsh
+        run: |
+          $extra = @('${{ matrix.args }}' -split ' ' | Where-Object { $_ })
+          $params = @{ HydrantExe = 'artifacts\win-x64\hydrant.exe'; MountArgs = $extra }
+          if ('${{ matrix.require }}' -eq 'true') { $params.RequirePass = $true }
+          ./scripts/odd-offset-check.ps1 @params

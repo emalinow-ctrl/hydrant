@@ -1,0 +1,189 @@
+#Requires -Version 7
+<#
+.SYNOPSIS
+    Live check that ordinary odd-offset reads on a Hydrant mount never fail with a
+    kernel error (Win32 327 ERROR_OFFSET_ALIGNMENT_VIOLATION or 379 ERROR_CLOUD_FILE_NOT_SUPPORTED).
+
+.DESCRIPTION
+    Serves three seeded files over a local HTTP range server, mounts each with
+    `hydrant mount-http` and the given policy flags, then runs:
+      - Repro327: hydrate [28672..45056), then a cached read of 6,622 bytes at 42,905
+      - Repro379: hydrate [0..4096), then an overlapped read at 3,901
+      - Odd200:   200 random odd-offset sync and overlapped reads, each one twice
+                  (cold, then warm, so reads straddle resident pages)
+    Every read is compared byte for byte with the source. Prints one result line per
+    check and a count of failures by Win32 code.
+
+.PARAMETER MountArgs
+    Extra arguments for `hydrant mount-http`, for example '--policy','partial'.
+    Leave empty to test Hydrant's default policy.
+
+.PARAMETER RequirePass
+    Exit 1 when any read fails. Without it the script only reports.
+#>
+[CmdletBinding()]
+param(
+    [string] $HydrantExe = ".\artifacts\win-x64\hydrant.exe",
+    [string[]] $MountArgs = @(),
+    [int] $Port = 18327,
+    [switch] $RequirePass
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+$HydrantExe = (Resolve-Path $HydrantExe).Path
+$work = Join-Path ([IO.Path]::GetTempPath()) "hydrant-odd-offset-$PID"
+New-Item -ItemType Directory -Force "$work\src" | Out-Null
+
+$rng = [Random]::new(327)
+$files = [ordered]@{
+    'repro327.bin' = 73729
+    'repro379.bin' = 4097
+    'odd200.bin'   = 250007
+}
+$data = @{}
+foreach ($name in $files.Keys) {
+    $b = [byte[]]::new($files[$name]); $rng.NextBytes($b)
+    [IO.File]::WriteAllBytes("$work\src\$name", $b)
+    $data[$name] = $b
+}
+
+$srvPy = Join-Path $work 'range_srv.py'
+@'
+import http.server, os, socketserver, sys
+root, port = sys.argv[1], int(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args): pass
+    def _file(self):
+        p = os.path.join(root, os.path.basename(self.path.split('?')[0]))
+        return open(p, 'rb').read() if os.path.isfile(p) else None
+    def do_HEAD(self):
+        d = self._file()
+        if d is None: self.send_response(404); self.end_headers(); return
+        self.send_response(200); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"odd-v1"'); self.send_header('Content-Length', str(len(d))); self.end_headers()
+    def do_GET(self):
+        d = self._file()
+        if d is None: self.send_response(404); self.end_headers(); return
+        rng = self.headers.get('Range')
+        if rng and rng.startswith('bytes='):
+            s, e = rng[6:].split('-'); st = int(s); en = min(len(d) - 1, int(e) if e else len(d) - 1); ch = d[st:en + 1]
+            self.send_response(206); self.send_header('Accept-Ranges', 'bytes'); self.send_header('ETag', '"odd-v1"'); self.send_header('Content-Range', f'bytes {st}-{en}/{len(d)}'); self.send_header('Content-Length', str(len(ch))); self.end_headers(); self.wfile.write(ch)
+        else:
+            self.send_response(200); self.send_header('Content-Length', str(len(d))); self.end_headers(); self.wfile.write(d)
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+with S(('127.0.0.1', port), H) as httpd:
+    httpd.serve_forever()
+'@ | Set-Content -Path $srvPy
+
+$python = (Get-Command python -ErrorAction SilentlyContinue) ?? (Get-Command python3)
+$srv = Start-Process $python.Source -ArgumentList @($srvPy, "$work\src", "$Port") -PassThru -NoNewWindow
+Start-Sleep -Seconds 2
+
+$mounts = @{}
+$failures = [System.Collections.Generic.List[string]]::new()
+$codes = @{}
+
+function Start-Mount([string] $name) {
+    $root = "$work\m-$($name -replace '\W','')"
+    New-Item -ItemType Directory -Force $root | Out-Null
+    $log = "$work\$name.log"
+    $args = @('mount-http', "http://127.0.0.1:$Port/$name", $root, '--http-client', 'raw') + $MountArgs
+    $p = Start-Process $HydrantExe -ArgumentList $args -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    $path = Join-Path $root $name
+    for ($i = 0; $i -lt 120; $i++) {
+        if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet) -and (Test-Path $path)) { break }
+        if ($p.HasExited) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not (Test-Path $path)) {
+        Write-Host "--- mount log ($name) ---"; if (Test-Path $log) { Get-Content $log }; if (Test-Path "$log.err") { Get-Content "$log.err" }
+        throw "Mount for $name did not come up"
+    }
+    $mounts[$name] = @{ Process = $p; Root = $root; Log = $log }
+    Get-Content $log | Select-String -Pattern 'policy' | ForEach-Object { Write-Host "  [$name] $($_.Line)" }
+    return $path
+}
+
+function Read-Range([string] $path, [long] $offset, [int] $length, [bool] $overlapped) {
+    $buf = [byte[]]::new($length)
+    $opts = if ($overlapped) { [IO.FileOptions]::Asynchronous } else { [IO.FileOptions]::None }
+    $fs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1, $opts)
+    try {
+        $fs.Position = $offset
+        $got = if ($overlapped) { $fs.ReadAsync($buf, 0, $length).GetAwaiter().GetResult() } else { $fs.Read($buf, 0, $length) }
+        if ($got -lt $length) { [Array]::Resize([ref] $buf, $got) }
+        return , $buf
+    } finally { $fs.Dispose() }
+}
+
+function Check([string] $label, [string] $name, [string] $path, [long] $offset, [int] $length, [bool] $overlapped) {
+    $src = $data[$name]
+    $expLen = [int][Math]::Max(0, [Math]::Min($length, $src.Length - $offset))
+    try {
+        $got = Read-Range $path $offset $length $overlapped
+        $want = [byte[]]::new($expLen); [Array]::Copy($src, $offset, $want, 0, $expLen)
+        if ($got.Length -ne $expLen -or -not [Linq.Enumerable]::SequenceEqual($got, $want)) {
+            $failures.Add("$label mismatch off=$offset len=$length got=$($got.Length) exp=$expLen")
+            $codes['mismatch'] = 1 + ($codes['mismatch'] ?? 0)
+            return $false
+        }
+        return $true
+    } catch {
+        $ex = $_.Exception
+        while ($ex.InnerException -and -not ($ex -is [IO.IOException])) { $ex = $ex.InnerException }
+        $code = $ex.HResult -band 0xFFFF
+        $codes["win32=$code"] = 1 + ($codes["win32=$code"] ?? 0)
+        $failures.Add("$label off=$offset len=$length overlapped=$overlapped -> Win32 $code ($($ex.Message.Trim()))")
+        return $false
+    }
+}
+
+$exit = 0
+try {
+    $f327 = Start-Mount 'repro327.bin'
+    $f379 = Start-Mount 'repro379.bin'
+    $f200 = Start-Mount 'odd200.bin'
+
+    [void](Check 'Repro327 warm-up' 'repro327.bin' $f327 28672 16384 $false)
+    $ok327 = Check 'Repro327 sync @42905' 'repro327.bin' $f327 42905 6622 $false
+    $ok327b = Check 'Repro327 overlapped @42913' 'repro327.bin' $f327 42913 6622 $true
+    Write-Host "Repro327 (cached sync read at odd offset 42905 across a resident page): $(if ($ok327) {'PASS'} else {'FAIL'})"
+    Write-Host "Repro327 (overlapped read at odd offset 42913 across a resident page): $(if ($ok327b) {'PASS'} else {'FAIL'})"
+
+    [void](Check 'Repro379 warm-up' 'repro379.bin' $f379 0 4096 $false)
+    $ok379 = Check 'Repro379 overlapped @3901' 'repro379.bin' $f379 3901 200 $true
+    Write-Host "Repro379 (overlapped read at odd offset 3901 into the unhydrated tail): $(if ($ok379) {'PASS'} else {'FAIL'})"
+
+    $passed = 0
+    $len200 = $data['odd200.bin'].Length
+    for ($i = 0; $i -lt 200; $i++) {
+        $off = $rng.Next(0, $len200 - 1)
+        if ($off % 2 -eq 0) { $off = [Math]::Min($len200 - 1, $off + 1) }
+        $len = $rng.Next(1, 13000)
+        $ov = ($i % 2 -eq 1)
+        $a = Check "Odd200 #$i cold" 'odd200.bin' $f200 $off $len $ov
+        $b = Check "Odd200 #$i warm" 'odd200.bin' $f200 ($off + 2) $len (-not $ov)
+        if ($a -and $b) { $passed++ }
+    }
+    Write-Host "Odd200 (200 random odd offsets, cold then warm, sync and overlapped): $passed/200 byte-exact"
+
+    Write-Host ""
+    Write-Host "Failures: $($failures.Count)"
+    foreach ($k in $codes.Keys) { Write-Host "  $k : $($codes[$k])" }
+    $failures | Select-Object -First 20 | ForEach-Object { Write-Host "  $_" }
+    if ($failures.Count -gt 0) { $exit = 1 }
+} finally {
+    foreach ($m in $mounts.Values) {
+        if (-not $m.Process.HasExited) { Stop-Process -Id $m.Process.Id -Force -ErrorAction SilentlyContinue }
+    }
+    Start-Sleep -Milliseconds 500
+    foreach ($m in $mounts.Values) { & $HydrantExe unmount $m.Root *> $null }
+    if ($srv -and -not $srv.HasExited) { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue }
+    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if ($RequirePass -and $exit -ne 0) { exit 1 }
+exit 0
