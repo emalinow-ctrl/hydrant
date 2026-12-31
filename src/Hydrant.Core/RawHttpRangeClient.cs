@@ -167,12 +167,14 @@ public sealed class RawHttpRangeClient : IDisposable
             return directStreamBytes;
         }
 
-        // Fast path 2: for >= 256 KB reads (sequential playback, parallel stripes, video scrubs),
-        // open a 64 MiB streaming HTTP/1.1 range response directly into destination and keep the
-        // TCP stream open for subsequent contiguous reads (1 HTTP request per 64 MiB!).
-        if (destination.Length >= 256 * 1024 &&
+        // Fast path 2: open a 64 MiB streaming HTTP/1.1 range response directly into destination
+        // and keep the TCP stream open for subsequent contiguous reads (1 HTTP request per 64 MiB!).
+        // Trigger immediately on >= 64 KB reads OR on the 2nd contiguous small read (e.g. VLC 8 KB demuxer reads).
+        bool isContiguousSmallRead = Volatile.Read(ref tracker.LastSmallEndOffset) == offset && offset > 0;
+        if ((destination.Length >= 64 * 1024 || isContiguousSmallRead) &&
             TryOpenAndReadStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
         {
+            Volatile.Write(ref tracker.LastSmallEndOffset, offset + openedStreamBytes);
             return openedStreamBytes;
         }
 
@@ -261,6 +263,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 }
                 conn = null;
                 _verifiedDirectUrls.TryAdd(effectiveUrl.AbsoluteUri, 1);
+                Volatile.Write(ref tracker.LastSmallEndOffset, offset + got);
                 RecordSequentialProgress(tracker, effectiveUrl, endpoint, prefix, offset, destination.Length, got, expectedStrongETag);
                 return got;
             }
@@ -1514,6 +1517,7 @@ public sealed class RawHttpRangeClient : IDisposable
         public readonly List<StreamCursor> Cursors = new(MaxCursors);
         public readonly List<StreamingConn> Streams = new(MaxCursors);
         public long FileSize;
+        public long LastSmallEndOffset = -1;
     }
 
     /// <summary>
