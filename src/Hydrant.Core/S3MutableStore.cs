@@ -57,10 +57,11 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
         HttpMessageHandler? innerHandler = null)
     {
         var signing = new SigV4Handler(
-            innerHandler ?? HttpRangeBlobStore.CreateDefaultSocketsHandler(HttpClientMode.Http2),
+            innerHandler ?? HttpRangeBlobStore.CreateDefaultSocketsHandler(HttpClientMode.Sockets),
             accessKey, secretKey, region, sessionToken);
+        // S3 speaks HTTP/1.1, so parallel uploads each get a connection of their own.
         var client = new HttpClient(signing) { Timeout = TimeSpan.FromMinutes(10) };
-        HttpRangeBlobStore.ConfigureHttpVersion(client, HttpClientMode.Http2);
+        HttpRangeBlobStore.ConfigureHttpVersion(client, HttpClientMode.Sockets);
         client.DefaultRequestHeaders.UserAgent.ParseAdd("Hydrant/0.9.0 (+https://github.com/emalinow-ctrl/hydrant)");
         return new S3MutableStore(client, endpoint, bucket, prefix, ownsClient: true);
     }
@@ -390,10 +391,13 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
         }
     }
 
-    /// <summary>Small objects: parts are gathered in memory and sent as one conditional PUT on commit.</summary>
+    /// <summary>
+    /// Small objects: parts are sent as one conditional PUT on commit. A lone part 1 is kept by reference, not
+    /// copied, so its memory must stay unchanged until <see cref="CommitAsync"/> returns; further parts are copied.
+    /// </summary>
     private sealed class SinglePutSession(S3MutableStore owner, string path, Precondition precondition) : IUploadSession
     {
-        private readonly SortedDictionary<int, byte[]> _parts = [];
+        private readonly SortedDictionary<int, ReadOnlyMemory<byte>> _parts = [];
 
         public string ResumeToken => string.Empty; // nothing is on the server until commit, so there is nothing to resume
 
@@ -402,17 +406,31 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
             ArgumentOutOfRangeException.ThrowIfLessThan(partNumber, 1);
             lock (_parts)
             {
-                _parts[partNumber] = data.ToArray();
+                // The common case is one part: keep it as is. Several parts are copied so the caller may reuse buffers.
+                if (_parts.Count == 0 && partNumber == 1)
+                {
+                    _parts[partNumber] = data;
+                }
+                else
+                {
+                    if (_parts.TryGetValue(1, out ReadOnlyMemory<byte> first) && partNumber != 1)
+                    {
+                        _parts[1] = first.ToArray();
+                    }
+                    _parts[partNumber] = data.ToArray();
+                }
             }
             return ValueTask.CompletedTask;
         }
 
         public async ValueTask<RemoteVersion> CommitAsync(CancellationToken cancellationToken)
         {
-            byte[] body;
+            ReadOnlyMemory<byte> body;
             lock (_parts)
             {
-                body = _parts.Values.SelectMany(p => p).ToArray();
+                body = _parts.Count == 1
+                    ? _parts.Values.First()
+                    : _parts.Values.SelectMany(p => p.ToArray()).ToArray();
             }
             using var req = new HttpRequestMessage(HttpMethod.Put, owner.ObjectUri(path));
             SetBody(req, body);

@@ -261,6 +261,34 @@ public sealed class UploadPipelineTests : IDisposable
     }
 
     [Fact]
+    public async Task ManyFilesUploadInParallelWithinASmallBufferBudget()
+    {
+        var journal = FileSyncJournal.Open(_journalDir);
+        await using var _ = journal;
+        var expected = new Dictionary<string, byte[]>();
+        for (int i = 0; i < 60; i++)
+        {
+            expected[$"many/s{i:D2}.bin"] = WriteLocal($"many/s{i:D2}.bin", 2000 + i * 37, 500 + i);
+        }
+        expected["many/big.bin"] = WriteLocal("many/big.bin", 13 * 1024 * 1024, 600); // three parts, each larger than the budget
+        await journal.AppendAsync(new JournalRecord(0, JournalRecordKind.RescanNeeded, "", null, RemoteVersion.None, null, 0), default);
+
+        var pipeline = new UploadPipeline(journal, _store, SyncStateStore.Open(_journalDir), _root, new UploadPipelineOptions
+        {
+            MaxParallelFiles = 32,
+            MaxParallelParts = 8,
+            MaxBufferedBytes = 1024 * 1024,
+            PartSize = 5 * 1024 * 1024,
+        });
+        UploadRunResult r = await pipeline.RunOnceAsync(default).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal((61, 0), (r.Uploaded, r.Failed));
+        foreach ((string path, byte[] data) in expected)
+        {
+            Assert.Equal(data, _s3.Get(path));
+        }
+    }
+
+    [Fact]
     public void SyncStateRoundTripsAndRejectsDamage()
     {
         var files = new Dictionary<string, SyncedFile>(StringComparer.OrdinalIgnoreCase)

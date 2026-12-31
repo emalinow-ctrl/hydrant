@@ -29,7 +29,9 @@
                   sides must exist twice afterwards.
 
     The upload cases need an S3 bucket the script may write to. Pass -S3Endpoint, -Bucket and
-    -Region, and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Each run writes under a new
+    -Region, and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. rclone runs with -RcloneTransfers
+    parallel uploads (8 by default; Hydrant uploads up to 32 files at once). Pass -RcloneTransfers 32 to
+    compare the two at the same concurrency. Each run writes under a new
     prefix hydrant-bench-<time>/ and removes it at the end unless -KeepRemote is given.
 
     Every number is wall-clock on this machine. Detection is correct only if every expected
@@ -56,6 +58,7 @@ param(
     [string] $Bucket,
     [string] $Region = "us-east-1",
     [int]    $LargeFileMb = 256,
+    [int]    $RcloneTransfers = 8,
     [switch] $KeepRemote,
     [string] $Rclone = "rclone",
     [string] $WorkDir = "C:\HydrantSyncBench",
@@ -173,7 +176,8 @@ if ($Case -ne "detect") {
         if ($Rescan) { $a += "--rescan" }
         Measure-Run $HydrantExe $a $log
     }
-    function Invoke-Rclone([string[]] $a, [string] $log) { Measure-Run $Rclone ($a + @("--transfers", "8", "--checkers", "16")) $log }
+    $results.rclone_transfers = $RcloneTransfers
+    function Invoke-Rclone([string[]] $a, [string] $log) { Measure-Run $Rclone ($a + @("--transfers", "$RcloneTransfers", "--checkers", "16")) $log }
     function Test-Gates($h, $r, [string] $name) {
         $g = [ordered]@{
             hydrant_s = $h.Seconds; rclone_s = $r.Seconds; hydrant_peak_mb = $h.PeakMb; rclone_peak_mb = $r.PeakMb

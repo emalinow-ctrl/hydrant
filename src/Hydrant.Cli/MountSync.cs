@@ -60,8 +60,9 @@ internal sealed class MountSync : IDisposable
             var options = new UploadPipelineOptions
             {
                 DeviceName = Program.GetStringOption(args, "--device", Environment.MachineName),
-                MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 4), 1, 64),
-                MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 4), 1, 16),
+                MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 32), 1, 128),
+                MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 8), 1, 16),
+                MaxBufferedBytes = Math.Clamp(Program.GetIntOption(args, "--max-buffer-mb", 32), 8, 4096) * 1024L * 1024,
                 IsInSync = rel => IsUnmodifiedPlaceholder(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar))),
             };
             if (state.Count == 0)
