@@ -147,6 +147,22 @@ The run takes a few minutes. It prints a table like the ones above and saves the
 - `-Tools hydrant,rclone-off` to run only some tools.
 - `-DriveLetters X,Y` if R or S is taken.
 
+### GeeseFS and a real S3 bucket
+
+[`scripts/bench/cloud-matrix.ps1`](scripts/bench/cloud-matrix.ps1) also measures [GeeseFS](https://github.com/yandex-cloud/geesefs), an S3 file system that runs on Windows through WinFsp. Put `geesefs.exe` on the path (or pass `-GeeseFs C:\path\geesefs.exe`) and it joins the simulated S3 case. Without it, the script skips those rows and runs the rest.
+
+To compare every tool against real S3, point the script at an existing object of 1 GB or more in your own bucket. It only reads: it mounts the folder that holds the object, reads it with each tool (Hydrant, rclone with no cache and with full cache, GeeseFS) and checks that all of them return the same bytes. Credentials come from the environment, never the command line:
+
+```powershell
+$env:AWS_ACCESS_KEY_ID = "..."; $env:AWS_SECRET_ACCESS_KEY = "..."
+.\scripts\bench\cloud-matrix.ps1 -HydrantExe .\artifacts\win-x64\hydrant.exe -SkipLiveHuggingFace -SkipSimulated `
+    -RealS3Bucket my-bucket -RealS3Key datasets/shard-00.bin -RealS3Region us-east-1
+```
+
+Each tool reads about `-RealS3SeqMB` (256 MB by default) plus the random reads, so the run costs a few hundred S3 GET requests and, if you run it from outside AWS, data transfer for roughly four times that amount. Use `-RealS3Endpoint` for R2, MinIO or another S3-compatible server.
+
+Every row now has a `Rand256MBps` column: single-threaded random reads of 256 KB at 256 KB-aligned offsets. That matches the block size and pattern of [Mountpoint for Amazon S3's published `random_read` benchmark](https://github.com/awslabs/mountpoint-s3/blob/main/doc/BENCHMARKING.md), which runs on Linux only. To set Hydrant beside Mountpoint, run this on a Windows VM in the same region, and of the same size, as the Linux VM running Mountpoint's benchmark.
+
 ### Windows WebDAV drive
 
 Windows can map a WebDAV server as a drive with no extra software, so it's a fair comparison. It's off by default because the WebClient service refuses files over 50 MB until you raise a limit. To include it, run this once in an admin PowerShell, then add `-IncludeWebDav`:
