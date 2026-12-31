@@ -15,7 +15,7 @@ internal static class SyncCommands
     public static void PrintUsage()
     {
         Console.WriteLine("  hydrant sync <localDir> <endpointUrl> <bucket> --journal DIR [--prefix p/] [--region r] [--access-key K] [--secret-key S]");
-        Console.WriteLine("               [--once] [--rescan] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 32] [--pipe hydrant-sync]");
+        Console.WriteLine("               [--once] [--rescan] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 20] [--pipe hydrant-sync]");
         Console.WriteLine("  hydrant conflicts [list|keep-local|keep-remote|keep-both] [id] [--pipe hydrant-sync | --journal DIR --root DIR] [--all]");
         Console.WriteLine("  hydrant subscribe [--pipe hydrant-sync]");
     }
@@ -53,7 +53,7 @@ internal static class SyncCommands
             DeviceName = Program.GetStringOption(args, "--device", Environment.MachineName),
             MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 32), 1, 128),
             MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 8), 1, 16),
-            MaxBufferedBytes = Math.Clamp(Program.GetIntOption(args, "--max-buffer-mb", 32), 8, 4096) * 1024L * 1024,
+            MaxBufferedBytes = Math.Clamp(Program.GetIntOption(args, "--max-buffer-mb", 20), 5, 4096) * 1024L * 1024,
         };
 
         using S3MutableStore store = S3MutableStore.Create(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken);
@@ -85,13 +85,17 @@ internal static class SyncCommands
                 sw.Stop();
                 engine.DisposeAsync().AsTask().GetAwaiter().GetResult();
                 using var self = Process.GetCurrentProcess();
+                GCMemoryInfo gc = GC.GetGCMemoryInfo();
                 Console.WriteLine(
                     $"Sync round: pulled {r.Pull.Pulled}, adopted {r.Pull.Adopted}, deleted here {r.Pull.DeletedLocal}, " +
                     $"uploaded {r.Push.Uploaded}, renamed {r.Push.Renamed}, deleted there {r.Push.Deleted}, skipped {r.Push.Skipped}, " +
                     $"conflicts {r.Pull.Conflicts + r.Push.Conflicts}, failed {r.Pull.Failed + r.Push.Failed}.");
                 Console.WriteLine(
                     $"BENCH sync_seconds={sw.Elapsed.TotalSeconds:F3} bytes_up={r.Push.BytesSent} bytes_down={r.Pull.BytesReceived} " +
-                    $"peak_working_set_mb={self.PeakWorkingSet64 / (1024.0 * 1024.0):F1}");
+                    $"peak_working_set_mb={self.PeakWorkingSet64 / (1024.0 * 1024.0):F1} " +
+                    $"peak_part_buffers_mb={engine.PeakBufferedBytes / (1024.0 * 1024.0):F1} " +
+                    $"gc_heap_mb={gc.HeapSizeBytes / (1024.0 * 1024.0):F1} gc_committed_mb={gc.TotalCommittedBytes / (1024.0 * 1024.0):F1} " +
+                    $"gc_allocated_mb={GC.GetTotalAllocatedBytes() / (1024.0 * 1024.0):F1} gen2_collections={GC.CollectionCount(2)}");
                 foreach (string err in r.Pull.Errors.Concat(r.Push.Errors))
                 {
                     Console.Error.WriteLine("  " + err);

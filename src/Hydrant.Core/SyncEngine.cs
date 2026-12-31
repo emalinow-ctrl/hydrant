@@ -45,6 +45,9 @@ public sealed class SyncEngine : IAsyncDisposable
         _push.Progress += e => Progress?.Invoke(e);
     }
 
+    /// <summary>Peak bytes held by upload part buffers, for benchmarks.</summary>
+    public long PeakBufferedBytes => _push.PeakBufferedBytes;
+
     /// <summary>Every pull, upload, delete, rename, conflict and failure, from both sides. Handlers must not throw.</summary>
     public event Action<SyncEvent>? Progress;
 

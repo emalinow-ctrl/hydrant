@@ -22,7 +22,8 @@ namespace Hydrant.Core;
 /// </remarks>
 public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, IDisposable
 {
-    public const long SinglePutThreshold = 8L * 1024 * 1024;
+    /// <summary>Equal to the smallest part S3 accepts, so every multipart part can be the same size.</summary>
+    public const long SinglePutThreshold = 5L * 1024 * 1024;
     public const long MinPartSize = 5L * 1024 * 1024;
 
     private const string ResumePrefix = "s3-mpu:";

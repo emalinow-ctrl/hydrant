@@ -17,10 +17,17 @@ public sealed record UploadPipelineOptions
 
     public int MaxParallelParts { get; init; } = 8;
 
-    /// <summary>All part buffers of all uploads together stay within this many bytes.</summary>
-    public long MaxBufferedBytes { get; init; } = 32L * 1024 * 1024;
+    /// <summary>
+    /// All buffers of 1 MiB and more, across all uploads, stay within this many bytes: four 5 MiB parts by default.
+    /// Smaller files draw on a separate small budget, so they never wait behind a large file's parts.
+    /// </summary>
+    public long MaxBufferedBytes { get; init; } = 20L * 1024 * 1024;
 
-    public long PartSize { get; init; } = 8L * 1024 * 1024;
+    /// <summary>Budget for buffers under 1 MiB, the small files uploading at the same time.</summary>
+    public long MaxSmallBufferedBytes { get; init; } = 4L * 1024 * 1024;
+
+    /// <summary>Part size for large files. Every part buffer is this size, so buffers are reused instead of reallocated.</summary>
+    public long PartSize { get; init; } = 5L * 1024 * 1024;
 
     /// <summary>
     /// Host check that a file is an unmodified placeholder of the remote copy (Cloud Files in-sync state), so a
@@ -90,7 +97,8 @@ public sealed class UploadPipeline
     private readonly string _root;
     private readonly UploadPipelineOptions _options;
     private readonly SemaphoreSlim _runGate = new(1, 1);
-    private readonly UploadBufferPool _buffers;
+    private readonly UploadBufferPool _largeBuffers;
+    private readonly UploadBufferPool _smallBuffers;
 
     public UploadPipeline(ISyncJournal journal, IMutableBlobStore store, SyncStateStore state, string localRoot, UploadPipelineOptions? options = null)
     {
@@ -103,7 +111,8 @@ public sealed class UploadPipeline
         _state = state;
         _root = Path.GetFullPath(localRoot);
         _options = options ?? new UploadPipelineOptions();
-        _buffers = new UploadBufferPool(Math.Max(_options.MaxBufferedBytes, 1024 * 1024));
+        _largeBuffers = new UploadBufferPool(Math.Max(_options.MaxBufferedBytes, 1024 * 1024));
+        _smallBuffers = new UploadBufferPool(Math.Max(_options.MaxSmallBufferedBytes, 64 * 1024));
     }
 
     /// <summary>Raised for each upload, delete, rename, conflict and failure. Handlers must not throw.</summary>
@@ -191,7 +200,12 @@ public sealed class UploadPipeline
 
         using var gate = new SemaphoreSlim(Math.Max(1, _options.MaxParallelFiles));
         var tasks = new List<Task>(files.Count);
-        foreach (string file in files.Order(StringComparer.Ordinal))
+        // Largest files first, so a big upload overlaps the many small ones instead of running alone at the end.
+        foreach (string file in files
+            .Select(f => (Path: f, Size: SizeOrZero(f)))
+            .OrderByDescending(f => f.Size)
+            .ThenBy(f => f.Path, StringComparer.Ordinal)
+            .Select(f => f.Path))
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             started.TryGetValue(file, out StartedUpload resume);
@@ -223,6 +237,22 @@ public sealed class UploadPipeline
                 counters.Failed, counters.Bytes, last, checkpointed, [.. counters.Errors]);
         }
     }
+
+    private long SizeOrZero(string relative)
+    {
+        try
+        {
+            var info = new FileInfo(LocalPath(relative));
+            return info.Exists ? info.Length : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>Peak bytes held by part buffers in this pipeline's lifetime, for benchmarks.</summary>
+    public long PeakBufferedBytes => _largeBuffers.PeakHeld + _smallBuffers.PeakHeld;
 
     // Adds a path, every known file under it (it may have been a directory), and every file on disk under it.
     private void ExpandPath(string path, HashSet<string> into)
@@ -432,6 +462,8 @@ public sealed class UploadPipeline
                     for (int n = 1; n <= partCount; n++)
                     {
                         int len = (int)Math.Min(partSize, size - (n - 1) * partSize);
+                        // Parts of a multipart upload all take full-size buffers, even the last, so every buffer is reused.
+                        int bufLen = partCount > 1 ? (int)partSize : len;
                         // Wait for this file's part slot first, then for room in the shared budget, so a file
                         // never holds budget it cannot use yet.
                         bool skip = have.Contains(n);
@@ -442,7 +474,7 @@ public sealed class UploadPipeline
                         byte[] buf;
                         try
                         {
-                            buf = await _buffers.RentAsync(len, ct).ConfigureAwait(false);
+                            buf = await PoolFor(bufLen).RentAsync(bufLen, ct).ConfigureAwait(false);
                         }
                         catch
                         {
@@ -465,7 +497,7 @@ public sealed class UploadPipeline
                             {
                                 handedOff = true;
                                 heldUntilCommit = buf;
-                                heldLength = len;
+                                heldLength = bufLen;
                                 try
                                 {
                                     await session.PutPartAsync(1, buf.AsMemory(0, len), ct).ConfigureAwait(false);
@@ -488,7 +520,7 @@ public sealed class UploadPipeline
                                 }
                                 finally
                                 {
-                                    _buffers.Return(buf, len);
+                                    PoolFor(bufLen).Return(buf, bufLen);
                                     parts.Release();
                                 }
                             }, ct));
@@ -502,7 +534,7 @@ public sealed class UploadPipeline
                         {
                             if (!handedOff)
                             {
-                                _buffers.Return(buf, len);
+                                PoolFor(bufLen).Return(buf, bufLen);
                                 if (!skip)
                                 {
                                     parts.Release();
@@ -549,11 +581,13 @@ public sealed class UploadPipeline
             {
                 if (heldUntilCommit is not null)
                 {
-                    _buffers.Return(heldUntilCommit, heldLength);
+                    PoolFor(heldLength).Return(heldUntilCommit, heldLength);
                 }
             }
         }
     }
+
+    private UploadBufferPool PoolFor(int length) => length >= 1024 * 1024 ? _largeBuffers : _smallBuffers;
 
     // Network trouble or a stop: keep the multipart upload so the next run sends only the missing parts.
     private static bool IsWorthResuming(Exception ex)

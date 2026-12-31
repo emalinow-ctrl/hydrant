@@ -282,6 +282,8 @@ public sealed class UploadPipelineTests : IDisposable
         });
         UploadRunResult r = await pipeline.RunOnceAsync(default).WaitAsync(TimeSpan.FromSeconds(60));
         Assert.Equal((61, 0), (r.Uploaded, r.Failed));
+        // One 5 MiB part at a time (it is larger than the 1 MiB budget, so it goes alone), plus the small-file budget.
+        Assert.InRange(pipeline.PeakBufferedBytes, 1, 5 * 1024 * 1024 + 4 * 1024 * 1024);
         foreach ((string path, byte[] data) in expected)
         {
             Assert.Equal(data, _s3.Get(path));
