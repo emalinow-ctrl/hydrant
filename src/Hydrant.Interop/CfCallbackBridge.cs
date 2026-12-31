@@ -12,6 +12,7 @@ public interface ICfCallbackSink
     void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_PLACEHOLDERS parameters) { }
     void OnCancelFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_CANCEL parameters) { }
     void OnFileCloseCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_CLOSE_COMPLETION parameters) { }
+    void OnRenameCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_RENAME_COMPLETION parameters) { }
 }
 
 public static unsafe class CfCallbackBridge
@@ -36,6 +37,9 @@ public static unsafe class CfCallbackBridge
 
     public static delegate* unmanaged[Stdcall]<CF_CALLBACK_INFO*, CF_CALLBACK_PARAMETERS*, void> CloseCompletionPtr
         => &CloseCompletionCallback;
+
+    public static delegate* unmanaged[Stdcall]<CF_CALLBACK_INFO*, CF_CALLBACK_PARAMETERS*, void> RenameCompletionPtr
+        => &RenameCompletionCallback;
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static void ValidateDataCallback(CF_CALLBACK_INFO* info, CF_CALLBACK_PARAMETERS* parameters)
@@ -180,6 +184,27 @@ public static unsafe class CfCallbackBridge
             if (handle.Target is ICfCallbackSink sink)
             {
                 sink.OnFileCloseCompletion(in *info, in parameters->CloseCompletion);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void RenameCompletionCallback(CF_CALLBACK_INFO* info, CF_CALLBACK_PARAMETERS* parameters)
+    {
+        if (info == null || parameters == null || info->CallbackContext == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var handle = GCHandle.FromIntPtr((nint)info->CallbackContext);
+            if (handle.Target is ICfCallbackSink sink)
+            {
+                sink.OnRenameCompletion(in *info, in parameters->RenameCompletion);
             }
         }
         catch

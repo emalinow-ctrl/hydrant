@@ -79,6 +79,15 @@ public sealed class SigV4Handler(
     string? sessionToken = null,
     Func<DateTimeOffset>? clock = null) : DelegatingHandler(inner)
 {
+    // Write preconditions and copy sources are signed when a request sets them, so they cannot be altered in transit.
+    private static readonly string[] SignedIfPresent =
+    [
+        "if-match",
+        "if-none-match",
+        "x-amz-copy-source",
+        "x-amz-copy-source-if-match",
+    ];
+
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         DateTimeOffset now = (clock ?? (() => DateTimeOffset.UtcNow))();
@@ -86,15 +95,27 @@ public sealed class SigV4Handler(
         string host = uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}";
         string amzDate = now.UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
 
+        // A request with a body carries its own payload hash (set by the caller); every other request signs the empty hash.
+        string payloadHash = request.Headers.TryGetValues("x-amz-content-sha256", out IEnumerable<string>? given)
+            ? given.First()
+            : AwsSigV4.EmptyPayloadSha256;
+
         var headers = new SortedDictionary<string, string>(StringComparer.Ordinal)
         {
             ["host"] = host,
-            ["x-amz-content-sha256"] = AwsSigV4.EmptyPayloadSha256,
+            ["x-amz-content-sha256"] = payloadHash,
             ["x-amz-date"] = amzDate,
         };
         if (request.Headers.Range is { } range)
         {
             headers["range"] = range.ToString();
+        }
+        foreach (string name in SignedIfPresent)
+        {
+            if (request.Headers.TryGetValues(name, out IEnumerable<string>? values))
+            {
+                headers[name] = string.Join(',', values);
+            }
         }
         if (!string.IsNullOrEmpty(sessionToken))
         {
@@ -106,7 +127,7 @@ public sealed class SigV4Handler(
             uri.AbsolutePath,
             AwsSigV4.CanonicalQuery(uri.Query),
             headers,
-            AwsSigV4.EmptyPayloadSha256,
+            payloadHash,
             accessKey,
             secretKey,
             region,
@@ -114,7 +135,10 @@ public sealed class SigV4Handler(
             now);
 
         request.Headers.TryAddWithoutValidation("x-amz-date", amzDate);
-        request.Headers.TryAddWithoutValidation("x-amz-content-sha256", AwsSigV4.EmptyPayloadSha256);
+        if (!request.Headers.Contains("x-amz-content-sha256"))
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-content-sha256", payloadHash);
+        }
         if (!string.IsNullOrEmpty(sessionToken))
         {
             request.Headers.TryAddWithoutValidation("x-amz-security-token", sessionToken);
@@ -216,7 +240,10 @@ public static class S3Mount
             }
 
             string sizeRaw = item.Elements().FirstOrDefault(e => e.Name.LocalName == "Size")?.Value ?? "0";
-            long size = long.Parse(sizeRaw, CultureInfo.InvariantCulture);
+            if (!long.TryParse(sizeRaw, NumberStyles.None, CultureInfo.InvariantCulture, out long size))
+            {
+                throw new InvalidDataException($"S3 listing has an invalid size '{sizeRaw}' for key '{key}'.");
+            }
             string? etag = item.Elements().FirstOrDefault(e => e.Name.LocalName == "ETag")?.Value;
 
             string rel = string.IsNullOrEmpty(prefix) ? key.TrimStart('/') : key[prefix.Length..].TrimStart('/');

@@ -53,6 +53,9 @@ internal static class Program
 
         switch (cmd)
         {
+            case "journal": return JournalCommands.Dump(args[1..]);
+            case "journal-crash-test": return JournalCommands.CrashTest(args[1..]);
+            case "journal-crash-child": return JournalCommands.CrashChild(args[1..]);
             case "keygen-pq": return PqCommands.KeygenPq(args[1..]);
             case "pack-pq": return PqCommands.PackPq(args[1..]);
             case "sign":
@@ -63,6 +66,9 @@ internal static class Program
             case "mounts": return RunMountsList(args[1..]);
             case "mount-add": return RunMountAdd(args[1..]);
             case "mount-remove": return RunMountRemove(args[1..]);
+            case "sync": return SyncCommands.Sync(args[1..]);
+            case "conflicts": return SyncCommands.Conflicts(args[1..]);
+            case "subscribe": return SyncCommands.Subscribe(args[1..]);
         }
 
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299))
@@ -104,13 +110,15 @@ internal static class Program
         Console.WriteLine("  hydrant doctor [path]");
         Console.WriteLine("  hydrant --dump-abi");
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy partial|progressive|full] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--verbose] [--tui]");
+        Console.WriteLine("  hydrant journal <dir> [--from LSN]                    print a sync journal");
+        Console.WriteLine("  hydrant journal-crash-test [--rounds N]                kill a journal writer at random points and check no acknowledged append is lost");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy auto|full|partial|progressive] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
         Console.WriteLine("  hydrant mount-zip <zipUrl> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-tar <file.tar|https-url> <syncRootPath> [mount options...]");
-        Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [mount options...]");
+        Console.WriteLine("  hydrant mount-s3 <endpointUrl> <bucket> <syncRootPath> [--prefix p/] [--region us-east-1] [--access-key K] [--secret-key S] [--sync --journal DIR [--sync-interval S] [--device NAME] [--sync-pipe hydrant-sync]] [mount options...]");
         Console.WriteLine("  hydrant mount-pq <file.hpq|https-url> <syncRootPath> <recipient.pqkey> [mount options...]");
         Console.WriteLine("  hydrant inspect-remote <fileOrHttpUrl> [--token BEARER]");
         Console.WriteLine("  hydrant keygen-pq <outPrefix>   |   hydrant pack-pq <in> <out.hpq> <recipient.pqpub> [--chunk-kb 64]");
@@ -121,6 +129,7 @@ internal static class Program
         Console.WriteLine("  hydrant mount-add <mountCommand> <args...> [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant mount-remove <syncRootPath> [--unmount] [--pipe hydrant-ctl]");
         Console.WriteLine("  hydrant ctl <status|mounts|timing|dehydrate-all|stop> [--pipe hydrant-ctl]");
+        SyncCommands.PrintUsage();
         Console.WriteLine("  hydrant unmount <syncRootPath>   |   hydrant status <path>   |   hydrant dehydrate <path>   |   hydrant pin/unpin <path> [--recurse]");
         Console.WriteLine("  hydrant torture <syncRootPath> --store <storePath> [--readers 64] [--cancel-rate 0.35] [--rounds 3] [--seed 42] [--dehydrate-between-rounds]");
         Console.WriteLine("  hydrant shell-probe <syncRootPath> [--mode check|register-registry|unregister-registry]");
@@ -256,6 +265,7 @@ internal static class Program
         StoreManifest manifest;
         string syncRoot;
         string sourceLabel;
+        Func<FileSyncJournal, string, IChangeFeed, IDisposable>? startSync = null;
 
         switch (cmd)
         {
@@ -292,7 +302,7 @@ internal static class Program
                     throw new InvalidOperationException("Signature verification failed.");
                 }
                 string? token = FindOptionValue(args, "--token");
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "raw"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.Http)));
                 HttpRangeBlobStore store = File.Exists(source)
                     ? HttpRangeBlobStore.FromManifestJsonAsync(File.ReadAllText(source), bearerToken: token, clientMode: httpClientMode).GetAwaiter().GetResult()
                     : Uri.TryCreate(source, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
@@ -316,7 +326,7 @@ internal static class Program
                 string? token = FindOptionValue(args, "--token");
                 string? endpointRaw = FindOptionValue(args, "--endpoint");
                 Uri? endpoint = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "http2"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.HuggingFace)));
                 var store = HttpRangeBlobStore.FromHuggingFaceRepoAsync(repoId, repoType, revision, token, endpoint, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
@@ -337,7 +347,7 @@ internal static class Program
                 string? tokenFile = FindOptionValue(args, "--token-file");
                 string? endpointRaw = FindOptionValue(args, "--endpoint");
                 Uri? apiBase = endpointRaw is not null ? new Uri(endpointRaw, UriKind.Absolute) : null;
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "raw"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.GoogleDrive)));
 
                 string accessToken = GoogleDriveBlobStore.ResolveAccessTokenAsync(
                     tokenArg, oauthClient, oauthSecret, tokenFile, Console.Out).GetAwaiter().GetResult();
@@ -412,12 +422,18 @@ internal static class Program
                 {
                     throw new ArgumentException("Missing S3 credentials (--access-key/--secret-key or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY).");
                 }
-                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", "http2"));
+                HttpClientMode httpClientMode = HttpRangeBlobStore.ParseHttpClientMode(GetStringOption(args, "--http-client", TransportPolicy.DefaultOptionValue(MountSourceKind.S3)));
                 var store = S3Mount.OpenAsync(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, clientMode: httpClientMode).GetAwaiter().GetResult();
                 ownedBackend = store;
                 rawBackend = store;
                 manifest = store.Manifest;
                 Console.WriteLine($"Mounted S3 '{bucket}/{prefix}' ({region}): {manifest.Files.Count} object(s), {manifest.Files.Sum(f => f.Size):N0} logical bytes.");
+                if (HasFlag(args, "--sync"))
+                {
+                    string root = syncRoot;
+                    startSync = (journal, dir, changes) => MountSync.Start(
+                        root, dir, journal, changes, endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, args, Console.WriteLine);
+                }
                 break;
             }
 
@@ -438,7 +454,18 @@ internal static class Program
 
         try
         {
-            var policy = ParsePolicy(GetStringOption(args, "--policy", "partial"));
+            var policyDecision = HydrationPolicyChoice.Resolve(
+                GetStringOption(args, "--policy", HydrationPolicyChoice.AutoOptionValue),
+                AlignmentFilterProbe.IsRunning());
+            var policy = ToCfPolicy(policyDecision.Policy);
+            if (policyDecision.Warning is not null)
+            {
+                Console.Error.WriteLine($"Warning: {policyDecision.Warning}");
+            }
+            else if (policyDecision.Automatic)
+            {
+                Console.WriteLine($"Using --policy {policyDecision.Policy.ToString().ToLowerInvariant()} ({policyDecision.Reason}).");
+            }
             var mode = ParseHydrateMode(GetStringOption(args, "--hydrate-mode", "range"));
             int workers = GetIntOption(args, "--workers", 16);
             bool lazyTree = HasFlag(args, "--lazy-tree");
@@ -522,8 +549,48 @@ internal static class Program
                 timing: timingTracker,
                 useDedicatedWorkers: useDedicatedWorkers,
                 streamingAllowed: streamingAllowed);
+            FileSyncJournal? journal = null;
+            ChangeJournalRecorder? journalRecorder = null;
+            UsnBackstopTimer? usnBackstop = null;
+            IDisposable? sync = null;
+            string? journalDir = FindOptionValue(args, "--journal");
+            if (HasFlag(args, "--sync") && (journalDir is null || startSync is null))
+            {
+                throw new ArgumentException(startSync is null
+                    ? "--sync works with mount-s3 only for now."
+                    : "--sync needs --journal DIR, where changes and sync state are kept.");
+            }
+            if (journalDir is not null)
+            {
+                // Record what changes under the sync root. With --sync, the sync engine uploads it.
+                journal = FileSyncJournal.Open(Path.GetFullPath(journalDir));
+                journalRecorder = new ChangeJournalRecorder(journal, provider.Changes);
+                if (!useTui)
+                {
+                    string torn = journal.RecoveredTornBytes > 0 ? $", recovered from an interrupted write ({journal.RecoveredTornBytes} B cut)" : string.Empty;
+                    Console.WriteLine($"Recording changes to the sync journal in '{journalDir}' (next LSN {journal.NextLsn}{torn}).");
+                }
+
+                usnBackstop = UsnBackstopTimer.Start(syncRoot, Path.GetFullPath(journalDir), journal, useTui ? null : Console.WriteLine);
+            }
+
             provider.RegisterAndPopulate(manifest);
             provider.Connect();
+            if (startSync is not null && journal is not null)
+            {
+                try
+                {
+                    sync = startSync(journal, Path.GetFullPath(journalDir!), provider.Changes);
+                }
+                catch
+                {
+                    usnBackstop?.Dispose();
+                    provider.Dispose();
+                    journalRecorder?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    journal.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    throw;
+                }
+            }
 
             ShellMountBinding? shellBinding = ShellMountBinding.Attach(
                 syncRoot,
@@ -563,6 +630,10 @@ internal static class Program
                 Timing = timingTracker,
                 ShellBinding = shellBinding,
                 OwnedBackend = ownedBackend,
+                JournalRecorder = journalRecorder,
+                UsnBackstop = usnBackstop,
+                Journal = journal,
+                Sync = sync,
             };
         }
         catch
@@ -759,12 +830,11 @@ internal static class Program
         return 1;
     }
 
-    private static CF_HYDRATION_POLICY_PRIMARY ParsePolicy(string policyStr) => policyStr.ToLowerInvariant() switch
+    private static CF_HYDRATION_POLICY_PRIMARY ToCfPolicy(HydrationPolicyKind kind) => kind switch
     {
-        "partial" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PARTIAL,
-        "progressive" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PROGRESSIVE,
-        "full" => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
-        _ => throw new ArgumentException($"Unknown policy: {policyStr}"),
+        HydrationPolicyKind.Partial => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PARTIAL,
+        HydrationPolicyKind.Progressive => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_PROGRESSIVE,
+        _ => CF_HYDRATION_POLICY_PRIMARY.CF_HYDRATION_POLICY_FULL,
     };
 
     private static HydrateMode ParseHydrateMode(string modeStr) => modeStr.ToLowerInvariant() switch

@@ -126,7 +126,7 @@ internal static class PqCommands
     {
         if (args.Length < 3)
         {
-            Console.Error.WriteLine("Usage: hydrant mount-pq <file.hpq|https://url/file.hpq> <syncRootPath> <recipient.pqkey> [--policy partial|progressive|full] [--token BEARER] [--require-signature signer.sigpub]");
+            Console.Error.WriteLine("Usage: hydrant mount-pq <file.hpq|https://url/file.hpq> <syncRootPath> <recipient.pqkey> [--policy auto|full|partial|progressive] [--token BEARER] [--require-signature signer.sigpub]");
             return 1;
         }
         return Program.RunSingleMountCommand("mount-pq", args);

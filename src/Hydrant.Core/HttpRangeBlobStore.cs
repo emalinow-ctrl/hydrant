@@ -64,16 +64,13 @@ public enum HttpClientMode
 /// </summary>
 public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
 {
-    private readonly HttpClient _http;
-    private readonly bool _ownsClient;
-    private readonly RawHttpRangeClient? _rawClient;
+    private readonly IHttpTransport _transport;
+    private readonly HttpClient? _ownedHttp;
     private readonly FrozenDictionary<string, RemoteHttpResolvedEntry> _entries;
-    private readonly int _maxRetries;
-    private volatile Version? _lastNegotiatedVersion;
 
     public StoreManifest Manifest { get; }
-    public HttpClientMode ClientMode { get; }
-    public Version? LastNegotiatedVersion => _lastNegotiatedVersion;
+    public HttpClientMode ClientMode => _transport.Mode;
+    public Version? LastNegotiatedVersion => _transport.LastNegotiatedVersion;
 
     private HttpRangeBlobStore(
         HttpClient http,
@@ -82,16 +79,26 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         int maxRetries = 3,
         RawHttpRangeClient? rawClient = null,
         HttpClientMode clientMode = HttpClientMode.Sockets)
+        : this(
+            rawClient is not null
+                ? new RawHttpTransport(rawClient, maxRetries)
+                : new SocketsHttpTransport(http, clientMode, ownsClient: false, maxRetries),
+            ownsClient ? http : null,
+            entries)
     {
-        _http = http;
-        _ownsClient = ownsClient;
-        _rawClient = rawClient;
-        ClientMode = rawClient is not null ? HttpClientMode.Raw : clientMode;
-        _maxRetries = Math.Max(0, maxRetries);
+    }
+
+    private HttpRangeBlobStore(
+        IHttpTransport transport,
+        HttpClient? ownedHttp,
+        IReadOnlyList<RemoteHttpResolvedEntry> entries)
+    {
+        _transport = transport;
+        _ownedHttp = ownedHttp;
         _entries = entries.ToFrozenDictionary(e => e.IdHex, StringComparer.OrdinalIgnoreCase);
-        if (_rawClient is not null && entries.Count > 0)
+        if (entries.Count > 0)
         {
-            _rawClient.WarmUp(entries[0].Url);
+            _transport.WarmUp(entries[0].Url);
         }
 
         long nowTicks = DateTime.UtcNow.Ticks;
@@ -124,6 +131,18 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             _ => throw new ArgumentException(
                 $"Unknown --http-client value '{value}'. Expected: raw, sockets, http2, http3, or http3-exact."),
         };
+    }
+
+    /// <summary>
+    /// Builds a store over an existing transport. The store takes ownership of
+    /// <paramref name="transport"/> and disposes it.
+    /// </summary>
+    public static HttpRangeBlobStore FromTransport(
+        IHttpTransport transport,
+        IReadOnlyList<RemoteHttpResolvedEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        return new HttpRangeBlobStore(transport, ownedHttp: null, entries);
     }
 
     public static HttpRangeBlobStore FromResolved(
@@ -282,32 +301,19 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         HttpClient client = httpClient ?? CreateDefaultHttpClient(bearerToken, mode: effectiveMode);
         try
         {
-            var resolved = new List<RemoteHttpResolvedEntry>(spec.Files.Count);
-            foreach (var item in spec.Files)
+            Task<RemoteHttpResolvedEntry>[] probeTasks = new Task<RemoteHttpResolvedEntry>[spec.Files.Count];
+            for (int i = 0; i < spec.Files.Count; i++)
             {
+                RemoteHttpEntrySpec item = spec.Files[i];
                 if (string.IsNullOrWhiteSpace(item.Url))
                 {
                     throw new InvalidDataException($"Manifest entry '{item.RelativePath}' is missing a URL.");
                 }
                 var uri = new Uri(item.Url, UriKind.Absolute);
-                long size;
-                string? etag = item.ETag;
-                if (item.Size is { } explicitSize && explicitSize >= 0)
-                {
-                    size = explicitSize;
-                }
-                else
-                {
-                    (size, string? probedETag) = await ProbeRemoteLengthAndETagAsync(client, uri, cancellationToken).ConfigureAwait(false);
-                    etag ??= probedETag;
-                }
-
-                string rel = string.IsNullOrWhiteSpace(item.RelativePath)
-                    ? InferFileName(uri)
-                    : NormalizeRelativePath(item.RelativePath);
-                string idHex = ComputeSyntheticId($"http:{uri}:{size}:{etag}:{rel}");
-                resolved.Add(new RemoteHttpResolvedEntry(idHex, rel, uri, size, NormalizeStrongETag(etag)));
+                probeTasks[i] = ResolveManifestEntryAsync(client, item, uri, cancellationToken);
             }
+
+            RemoteHttpResolvedEntry[] resolved = await Task.WhenAll(probeTasks).ConfigureAwait(false);
             return new HttpRangeBlobStore(
                 client,
                 owns,
@@ -320,6 +326,31 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             if (owns) client.Dispose();
             throw;
         }
+    }
+
+    private static async Task<RemoteHttpResolvedEntry> ResolveManifestEntryAsync(
+        HttpClient client,
+        RemoteHttpEntrySpec item,
+        Uri uri,
+        CancellationToken cancellationToken)
+    {
+        long size;
+        string? etag = item.ETag;
+        if (item.Size is { } explicitSize && explicitSize >= 0)
+        {
+            size = explicitSize;
+        }
+        else
+        {
+            (size, string? probedETag) = await ProbeRemoteLengthAndETagAsync(client, uri, cancellationToken).ConfigureAwait(false);
+            etag ??= probedETag;
+        }
+
+        string rel = string.IsNullOrWhiteSpace(item.RelativePath)
+            ? InferFileName(uri)
+            : NormalizeRelativePath(item.RelativePath);
+        string idHex = ComputeSyntheticId($"http:{uri}:{size}:{etag}:{rel}");
+        return new RemoteHttpResolvedEntry(idHex, rel, uri, size, NormalizeStrongETag(etag));
     }
 
     public static async Task<HttpRangeBlobStore> FromHuggingFaceRepoAsync(
@@ -447,22 +478,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
         }
 
         int toRead = (int)Math.Min(destination.Length, entry.Size - offset);
-        if (_rawClient is not null)
-        {
-            _lastNegotiatedVersion = HttpVersion.Version11;
-            int got = _rawClient.ReadRange(entry.Url, offset, destination.Span[..toRead], entry.StrongETag, _maxRetries, cancellationToken);
-            return ValueTask.FromResult(got);
-        }
-
-        return new ValueTask<int>(FetchHttpRangeWithRetriesAsync(
-            _http,
-            entry.Url,
-            offset,
-            destination[..toRead],
-            entry.StrongETag,
-            _maxRetries,
-            cancellationToken,
-            v => _lastNegotiatedVersion = v));
+        return _transport.ReadRangeAsync(entry.Url, offset, destination[..toRead], entry.StrongETag, cancellationToken);
     }
 
     internal static async Task<(long Size, string? ETag)> ProbeRemoteLengthAndETagAsync(
@@ -703,10 +719,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
 
     public void Dispose()
     {
-        _rawClient?.Dispose();
-        if (_ownsClient)
-        {
-            _http.Dispose();
-        }
+        _transport.Dispose();
+        _ownedHttp?.Dispose();
     }
 }

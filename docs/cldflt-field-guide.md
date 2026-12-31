@@ -137,12 +137,30 @@ This proves error `327` is a **`cldflt.sys` kernel bug** in Windows' split-read 
    ```
 4. Because `cldflt.sys` did not satisfy the alignment requirement when issuing the non-cached I/O, NTFS rightly rejects it with `STATUS_INVALID_OFFSET_ALIGNMENT` (Win32 error `327`).
 
+**Microsoft Q&A #6114488 findings (Windows 11 `26200` vs `26300.9457`):**
+- Official Microsoft documentation confirms there is **no** 4-byte offset alignment requirement for ordinary cached `ReadFile` calls (`FILE_FLAG_NO_BUFFERING` sector-alignment rules do not apply, and `CF_OPERATION_PARAMETERS` 4 KB alignment applies only to the provider's `TRANSFER_DATA` call).
+- Although the `CF_HYDRATION_POLICY_PRIMARY` docs note that `CF_HYDRATION_POLICY_PARTIAL` is *"not currently supported"*, the same Error `327` failure reproduces under `CF_HYDRATION_POLICY_PROGRESSIVE` on build `26200`.
+- On **Windows 11 Pro x64 build `26300.9457` (`cldflt.sys 10.0.26100.9444`)**, testing the same `73,729`-byte repro observed the entire file hydrating during the initial `CreateFileW` call (even when `[28672, 45056)` was pre-hydrated via `CfHydratePlaceholder`), leaving no partial hydration boundary at `ReadFile` time and allowing all 20/20 reads (`42905` and `42904`) to pass. When reproducing on newer builds, check `CfGetPlaceholderRangeInfo` right after `CreateFileW` to verify whether Defender/AV or `cldflt.sys` already hydrated the whole file before `ReadFile`.
+
 Because `STREAMING_ALLOWED` commits `0` bytes to NTFS sparse extents, it avoids permanent on-disk sparse boundaries across cache evictions, whereas persistent `PARTIAL`/`PROGRESSIVE` leaves permanent boundaries on disk.
 
-**Practical guidance:**
-- Use `CF_HYDRATION_POLICY_PARTIAL` (with or without `--streaming`) when your consumers read 4-byte / 4-KB aligned blocks (media scrubbers, `mmap` / page-fault readers, archive/tensor chunk loaders).
-- Use `CF_HYDRATION_POLICY_FULL` on stock Windows 11 when arbitrary Win32 callers issue `offset % 4 != 0` `ReadFile` calls across partially-hydrated files (avoids `cldflt.sys` building partial MDLs for the user buffer).
-- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) when you want true persistent `CF_HYDRATION_POLICY_PARTIAL` *and* 100% arbitrary odd-offset sync/overlapped `ReadFile` support (bounces unaligned reads through a page-aligned `NonPagedPoolNx` buffer before `CldFlt` sees them).
+**GitHub Windows runner (`windows-latest`), `scripts/odd-offset-check.ps1`, Dec 31 2026:**
+
+The same reads, plus 200 random odd offsets read cold and then warm (sync and overlapped), byte-compared against the source:
+
+| Policy | Win32 `327` / `379` | Wrong bytes (zeros) | Byte-exact odd200 | First 64 KB at the middle of 1 GiB |
+|---|---|---|---|---|
+| `partial` | 17–21 / 9–13 | 265–286 reads | 37–46 / 200 | ~12 ms |
+| `progressive` | 19–20 / 10–13 | 267+ reads | 37–45 / 200 | ~15 ms |
+| `partial` + `STREAMING_ALLOWED` | 0 / 0 | 0 | 200 / 200 | ~9 ms |
+| `full` (with or without `STREAMING_ALLOWED`) | 0 / 0 | 0 | 200 / 200 | ~8–12 s |
+
+The wrong-byte reads return the right length with zeros where data should be, so a caller gets no error at all. That makes the on-demand policies unsafe for arbitrary readers, not just noisy. `STREAMING_ALLOWED` passed on the runner, but the Windows 11 `26200` matrix above shows it failing while pages are resident, so Hydrant doesn't rely on it.
+
+**What Hydrant does:**
+- `--policy auto` (the default) registers `CF_HYDRATION_POLICY_PARTIAL` only while the `hydrantflt` service is running, and `CF_HYDRATION_POLICY_FULL` otherwise. The mount prints which one it picked and why.
+- An explicit `--policy partial` or `--policy progressive` is honoured, with a warning when `hydrantflt.sys` isn't running. Use it when your consumers read 4-byte / 4 KB aligned blocks (media scrubbers, `mmap` / page-fault readers, archive and tensor chunk loaders) and you want on-demand ranges.
+- Load Hydrant's experimental [`drivers/hydrantflt`](../drivers/hydrantflt/) minifilter (altitude `370050` above `CldFlt` `180451`) for persistent `CF_HYDRATION_POLICY_PARTIAL` *and* arbitrary odd-offset sync/overlapped `ReadFile` support. It is test-signed only, so it needs test signing on the machine; that is why it can't be the default for everyone yet.
 
 ---
 

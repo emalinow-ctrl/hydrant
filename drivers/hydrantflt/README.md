@@ -2,7 +2,7 @@
 
 `hydrantflt.sys` is an experimental Windows File System Minifilter (`fltmgr.sys`) attached at altitude **`370050`** (`FSFilter Activity Monitor`) — strictly above Microsoft's `cldflt.sys` (`180451`) — to eliminate Win32 Error `327` (`STATUS_INVALID_OFFSET_ALIGNMENT`) on persistent `CF_HYDRATION_POLICY_PARTIAL` and `PROGRESSIVE` placeholders.
 
-> **Note:** For stock Windows 11 machines without Test Signing, you do **not** need this driver: passing `--streaming` (optionally paired with `--cache-dir <path>` for persistent local caching) already eliminates Error `327` in pure user mode. Use `hydrantflt.sys` only when you specifically need **NTFS-native persistent partial hydration** *and* arbitrary odd-offset `ReadFile` calls.
+> **Note:** You don't need this driver for correct reads. Without it, Hydrant's default `--policy auto` uses full hydration, which never fails odd-offset reads but makes the first read of a file wait for the whole file. With `hydrantflt` running, `--policy auto` switches to on-demand `partial` hydration, so you keep fast small reads *and* arbitrary odd-offset `ReadFile` calls. `hydrant doctor` shows whether the service is running.
 
 ## How It Works
 

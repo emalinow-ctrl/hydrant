@@ -15,7 +15,7 @@ internal enum HydrateMode
 }
 
 [SupportedOSPlatform("windows10.0.16299")]
-internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
+internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
 {
     // Stable provider GUID for Hydrant
     public static readonly Guid ProviderId = new("7B6C82D4-93A5-4F2B-9E11-48F2D6B8011A");
@@ -47,6 +47,12 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     private GCHandle _selfHandle;
     private long _connectionKey;
     private bool _connected;
+
+    private readonly ChangeFeed _changes = new();
+
+    public string RootPath => _syncRootPath;
+
+    public IChangeFeed Changes => _changes;
 
     public long LazyDirectoriesPopulated => Interlocked.Read(ref _lazyDirectoriesPopulated);
     public long LazyPlaceholdersTransferred => Interlocked.Read(ref _lazyPlaceholdersTransferred);
@@ -322,7 +328,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
             return;
         }
         _selfHandle = GCHandle.Alloc(this);
-        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[8];
+        var callbacks = stackalloc CF_CALLBACK_REGISTRATION[12];
         int idx = 0;
         callbacks[idx++] = new CF_CALLBACK_REGISTRATION
         {
@@ -347,12 +353,20 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
                 Callback = CfCallbackBridge.ValidateDataPtr,
             };
         }
-        if (_onFileClosed is not null)
+        if (_onFileClosed is not null || _changes.HasSubscribers)
         {
             callbacks[idx++] = new CF_CALLBACK_REGISTRATION
             {
                 Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
                 Callback = CfCallbackBridge.CloseCompletionPtr,
+            };
+        }
+        if (_changes.HasSubscribers)
+        {
+            callbacks[idx++] = new CF_CALLBACK_REGISTRATION
+            {
+                Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION,
+                Callback = CfCallbackBridge.RenameCompletionPtr,
             };
         }
         if (_lazyTreeEnabled)
@@ -388,6 +402,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         }
 
         _connected = true;
+        MountTimeline.MarkConnected();
     }
 
     public unsafe void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_PLACEHOLDERS parameters)
@@ -569,6 +584,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
     public unsafe void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_FETCH_DATA parameters)
     {
         long callbackTicks = _timing is not null ? Stopwatch.GetTimestamp() : 0;
+        MountTimeline.MarkFirstCallback();
         if (info.FileIdentity == null || info.FileIdentityLength == 0)
         {
             return;
@@ -631,11 +647,56 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IDisposable
         Win32CfExecutor.AckDehydrate(in info, CloudStatus.STATUS_SUCCESS);
     }
 
-    public void OnFileCloseCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_CLOSE_COMPLETION parameters)
+    public unsafe void OnFileCloseCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_CLOSE_COMPLETION parameters)
     {
-        if ((parameters.Flags & CF_CALLBACK_CLOSE_COMPLETION_FLAGS.CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) == 0)
+        bool deleted = (parameters.Flags & CF_CALLBACK_CLOSE_COMPLETION_FLAGS.CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED) != 0;
+        if (!deleted)
         {
             _onFileClosed?.Invoke();
+        }
+
+        // Resolve the path only when something listens, so the callback stays as cheap as before.
+        if (_changes.HasSubscribers)
+        {
+            string? volDos = info.VolumeDosName != null ? Marshal.PtrToStringUni((nint)info.VolumeDosName) : null;
+            string? normPath = info.NormalizedPath != null ? Marshal.PtrToStringUni((nint)info.NormalizedPath) : null;
+            if (LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, normPath, out string rel))
+            {
+                _changes.Publish(new HostChange(
+                    deleted ? HostChangeKind.Deleted : HostChangeKind.Closed,
+                    IVfsHost.NormalizeRelativePath(rel),
+                    null,
+                    DateTime.UtcNow.Ticks));
+            }
+        }
+    }
+
+    public unsafe void OnRenameCompletion(in CF_CALLBACK_INFO info, in CF_CALLBACK_RENAME_COMPLETION parameters)
+    {
+        if (!_changes.HasSubscribers)
+        {
+            return;
+        }
+
+        // NormalizedPath is where the file is now; SourcePath is where it was. A move into or out of the
+        // sync root resolves only one side: record it as the delete or the close of a new file it is to the root.
+        string? volDos = info.VolumeDosName != null ? Marshal.PtrToStringUni((nint)info.VolumeDosName) : null;
+        string? newPath = info.NormalizedPath != null ? Marshal.PtrToStringUni((nint)info.NormalizedPath) : null;
+        string? oldPath = parameters.SourcePath != null ? Marshal.PtrToStringUni((nint)parameters.SourcePath) : null;
+        bool hasOld = LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, oldPath, out string oldRel);
+        bool hasNew = LazyTreeIndex.TryResolveRelativeDirectory(_syncRootPath, volDos, newPath, out string newRel);
+        long now = DateTime.UtcNow.Ticks;
+        if (hasOld && hasNew)
+        {
+            _changes.Publish(new HostChange(HostChangeKind.Renamed, IVfsHost.NormalizeRelativePath(oldRel), IVfsHost.NormalizeRelativePath(newRel), now));
+        }
+        else if (hasOld)
+        {
+            _changes.Publish(new HostChange(HostChangeKind.Deleted, IVfsHost.NormalizeRelativePath(oldRel), null, now));
+        }
+        else if (hasNew)
+        {
+            _changes.Publish(new HostChange(HostChangeKind.Closed, IVfsHost.NormalizeRelativePath(newRel), null, now));
         }
     }
 
