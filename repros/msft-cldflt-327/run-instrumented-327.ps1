@@ -15,6 +15,13 @@
     The Defender exclusion is added for -TestRoot only and is removed in a finally block,
     so it is removed even if Run B fails or is interrupted with Ctrl+C.
 
+    Run A always runs. Run B runs only when Microsoft Defender is the active real-time scanner
+    (AMRunningMode = Normal and RealTimeProtectionEnabled = True). Otherwise an exclusion would
+    change nothing, so Run B is skipped and run-B-skipped.txt records why. environment.txt
+    also lists the antivirus products Windows Security Center reports and the loaded minifilters.
+
+    An existing environment.txt is never overwritten: it is renamed to environment-<time>.txt.
+
     Output files (in results-<date>\):
       environment.txt          OS build, cldflt.sys version, fltmc filters, Defender status
       run-A-console.txt        raw stdout/stderr of Run A (the policy matrix)
@@ -46,6 +53,10 @@ function Write-Section([string] $File, [string] $Title, $Value) {
 
 # ---------------------------------------------------------------- 1. Environment
 $envFile = Join-Path $ResultsDir "environment.txt"
+if (Test-Path $envFile) {
+    $stamp = (Get-Item $envFile).LastWriteTime.ToString("yyyy-MM-ddTHHmmss")
+    Move-Item $envFile (Join-Path $ResultsDir "environment-$stamp.txt")
+}
 Set-Content -Path $envFile -Value "Recorded $(Get-Date -Format o)" -Encoding utf8
 
 Write-Section $envFile "[Environment]::OSVersion" ([Environment]::OSVersion | Format-List * | Out-String)
@@ -67,12 +78,34 @@ if ($filters -match '(?im)^\s*hydrantflt\b') {
 }
 Write-Section $envFile "hydrantflt loaded" "No"
 
+$defenderActive = $false
+$defenderReason = ""
 try {
     $mp = Get-MpComputerStatus                                           # [ELEVATED]
     Write-Section $envFile "Defender status" ($mp | Select-Object AMProductVersion, AMEngineVersion, AntivirusSignatureVersion, AMRunningMode, RealTimeProtectionEnabled, OnAccessProtectionEnabled, IsTamperProtected | Format-List | Out-String)
+    if ($mp.AMRunningMode -eq "Normal" -and $mp.RealTimeProtectionEnabled) {
+        $defenderActive = $true
+    } else {
+        $defenderReason = "Defender is not the active real-time scanner: AMRunningMode=$($mp.AMRunningMode), RealTimeProtectionEnabled=$($mp.RealTimeProtectionEnabled)."
+    }
 } catch {
-    Write-Section $envFile "Defender status" "Get-MpComputerStatus failed: $($_.Exception.Message)"
+    $defenderReason = "Get-MpComputerStatus failed: $($_.Exception.Message)"
+    Write-Section $envFile "Defender status" $defenderReason
 }
+try {
+    $svc = Get-Service WinDefend -ErrorAction Stop
+    Write-Section $envFile "WinDefend service" "Status=$($svc.Status) StartType=$($svc.StartType)"
+} catch {
+    Write-Section $envFile "WinDefend service" "Not found: $($_.Exception.Message)"
+}
+try {
+    $av = Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop
+    Write-Section $envFile "Security Center antivirus products" ($av | Select-Object displayName, pathToSignedProductExe, productState | Format-List | Out-String)
+} catch {
+    Write-Section $envFile "Security Center antivirus products" "Query failed: $($_.Exception.Message)"
+}
+$decision = if ($defenderActive) { "Run B will run (Defender real-time scanning is active)." } else { "Run B skipped. $defenderReason" }
+Write-Section $envFile "Run B decision" $decision
 Write-Section $envFile "Test sync-root base folder" $TestRoot
 
 # ---------------------------------------------------------------- 2. Build
@@ -101,8 +134,20 @@ function Test-Excluded {
 }
 
 # Run A: default settings, no exclusion. Refuse to run if the folder is already excluded.
-if (Test-Excluded) { throw "$TestRoot is already a Defender exclusion; remove it before Run A." }
+if ($defenderActive -and (Test-Excluded)) { throw "$TestRoot is already a Defender exclusion; remove it before Run A." }
 Invoke-Run "A"
+
+if (-not $defenderActive) {
+    $skipFile = Join-Path $ResultsDir "run-B-skipped.txt"
+    Set-Content -Path $skipFile -Value "Run B skipped $(Get-Date -Format o)" -Encoding utf8
+    Add-Content -Path $skipFile -Value $defenderReason -Encoding utf8
+    Add-Content -Path $skipFile -Value "No Defender exclusion was added or removed." -Encoding utf8
+    Add-Content -Path $skipFile -Value "Loaded minifilters and Security Center antivirus products are in environment.txt." -Encoding utf8
+    Write-Host "== $defenderReason Run B skipped." -ForegroundColor Yellow
+    Write-Host "== Results saved in $ResultsDir" -ForegroundColor Green
+    Get-ChildItem $ResultsDir | Format-Table Name, Length
+    return
+}
 
 # Run B: one path exclusion on the test sync-root folder only, always removed afterwards.
 $exclFile = Join-Path $ResultsDir "run-B-exclusion.txt"
