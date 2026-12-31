@@ -43,7 +43,25 @@ These talk to the running sync over its pipe (`--pipe hydrant-sync` by default).
 `hydrant subscribe` prints one JSON line per event (uploaded, pulled, renamed, deleted, conflict, failed) as it
 happens.
 
+## Write-back on a mounted bucket
+
+`mount-s3 --sync --journal DIR` runs the same engine on a mounted sync root:
+
+```
+hydrant mount-s3 https://s3.us-east-1.amazonaws.com my-bucket D:\Bucket --prefix team/ --journal D:\HydrantState\team --sync
+```
+
+- A file you save is uploaded when it is closed, about a second later (saves close together go in one round).
+  The upload is conditional on the version the file was based on, so a newer remote version is never replaced.
+- Remote changes are checked every `--sync-interval` seconds (30 by default).
+- Placeholders you haven't changed are never downloaded or uploaded: Cloud Files reports them as unmodified
+  copies of the remote, and sync adopts them as they are.
+- Conflicts work as above; the sync pipe is `--sync-pipe` (`hydrant-sync` by default).
+
 ## Not yet
 
-- Mounted sync roots (`mount-s3`) are still read-only; their placeholders will use the same engine.
+- A file that changed remotely is downloaded in full to replace its placeholder, instead of turning into a
+  new placeholder that hydrates on demand.
+- A file uploaded from a mount stays marked as "sync pending" in Explorer, because its placeholder is not yet
+  updated to the new remote version. Its content is synced; the mark is cosmetic.
 - S3 only. Other backends get write support in later phases.
