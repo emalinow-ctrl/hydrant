@@ -266,6 +266,14 @@ $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 $OutFile
 
 Write-Host ""
+Write-Host "Every run (ms): tool run first_64k open read to_callback in_hydrant completion warm_lead | first chunk: http_first_byte body_read cf_execute total bytes"
+foreach ($r in $rows) {
+    $fc = $r.first_chunk
+    $chunk = if ($fc) { "{0} {1} {2} {3} {4}" -f $fc.httpFirstByteMs, $fc.bodyReadMs, $fc.cfExecuteMs, $fc.totalMs, $fc.bytesTransferred } else { "-" }
+    Write-Host ("  {0} {1} {2} {3} {4} {5} {6} {7} {8} | {9}" -f $r.tool, $r.run, $r.first_64k_ms, $r.open_ms, $r.read_ms,
+        $r.to_callback_ms, $r.in_hydrant_ms, $r.completion_ms, $r.warm_lead_ms, $chunk)
+}
+Write-Host ""
 Write-Host "| Tool | First 64 KB P50 (ms) | P90 (ms) | Open (ms) | Read (ms) | To callback (ms) | In Hydrant (ms) | Completion (ms) | Warm-up lead (ms) | Bytes match |"
 Write-Host "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
 foreach ($k in $summary.Keys) {
