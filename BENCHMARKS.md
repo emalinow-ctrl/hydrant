@@ -198,6 +198,8 @@ The 40 ms WAN numbers above come from a proxy on `127.0.0.1` that delays each re
 
 For random access to a distant server, `--http-client sockets` is the better choice for now. Its sequential speed on this link wasn't measured.
 
+**Changed after this run.** The `raw` client now asks for a lone 64 KB read plus the next 64 KB (256 KB at the start of a file) and keeps the connection. It opens the 64 MiB range only from the third contiguous read. Against a local server that logs each request, twelve random 64 KB reads went from 82 to 84 MB sent over 12 connections to 1.5 MB over 2. This link hasn't been measured again, so the table above and the advice to use `sockets` still describe the older client.
+
 ### First 64 KB on a fresh mount
 
 The first-read column above comes from one read per tool, and until December 31, 2026 it had a flaw: `compare.ps1` did not run its own read code before timing, so PowerShell's first-call costs (several milliseconds) landed on whichever tool ran first, which is always Hydrant. The script now runs the workload once on the local file before any tool. On the same runner and the same Hydrant build, that alone took Hydrant's first 64 KB from **11.0 ms to 2.8 ms**, while rclone without a cache went from 5.0 to 4.6 ms.
