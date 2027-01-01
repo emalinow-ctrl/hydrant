@@ -12,7 +12,7 @@ namespace Hydrant.Tests;
 /// </summary>
 /// <remarks>
 /// Everything runs in one thread order decided by the seed, so a seed replays exactly. HYDRANT_SYNC_SEED=n runs one
-/// seed and prints its steps; HYDRANT_SYNC_SEEDS=n runs seeds 1 to n.
+/// seed and prints its steps; HYDRANT_SYNC_FIRST and HYDRANT_SYNC_SEEDS pick another range.
 /// </remarks>
 public sealed class SyncRandomTests(ITestOutputHelper output)
 {
@@ -20,32 +20,38 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
     public async Task NoVersionIsLostAndBothDevicesEndUpTheSame()
     {
         int only = Env("HYDRANT_SYNC_SEED", 0);
-        int count = Env("HYDRANT_SYNC_SEEDS", 25);
-        var lost = new List<string>();
-        var apart = new List<string>();
+        int first = only > 0 ? only : Env("HYDRANT_SYNC_FIRST", 1);
+        int count = only > 0 ? 1 : Env("HYDRANT_SYNC_SEEDS", 25);
+        var lost = new SortedDictionary<int, string>();
+        var apart = new SortedDictionary<int, string>();
+        var traces = new SortedDictionary<int, string>();
         int versions = 0, kills = 0, errors = 0, conflicts = 0;
-        string? firstTrace = null;
-        foreach (int seed in only > 0 ? [only] : Enumerable.Range(1, count))
+        // Seeds share nothing, so they can run side by side without changing what any of them does.
+        var side = new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 4) };
+        await Parallel.ForEachAsync(Enumerable.Range(first, count), side, async (seed, _) =>
         {
             using var w = new World(seed);
             await w.RunAsync();
-            versions += w.Model.Versions;
-            kills += w.Kills;
-            errors += w.Errors;
-            conflicts += w.Conflicts;
-            if (w.Lost is not null) lost.Add($"seed {seed}: {w.Lost}");
-            if (w.Apart is not null) apart.Add($"seed {seed}: {w.Apart}");
-            if (only > 0 || (firstTrace is null && w.Lost is not null))
+            lock (lost)
             {
-                firstTrace = $"Steps of seed {seed}:\n{string.Join("\n", w.Model.Trace)}";
+                versions += w.Model.Versions;
+                kills += w.Kills;
+                errors += w.Errors;
+                conflicts += w.Conflicts;
+                if (w.Lost is not null) lost[seed] = $"seed {seed}: {w.Lost}";
+                if (w.Apart is not null) apart[seed] = $"seed {seed}: {w.Apart}";
+                if (only > 0 || w.Lost is not null || w.Apart is not null)
+                {
+                    traces[seed] = $"Steps of seed {seed}:\n{string.Join("\n", w.Model.Trace)}";
+                }
             }
-        }
+        });
         output.WriteLine($"{versions} versions, {kills} kills, {errors} failed requests, {conflicts} conflicts kept twice");
         output.WriteLine($"{lost.Count} seeds lost a version, {apart.Count} did not converge");
-        output.WriteLine(firstTrace ?? "");
+        output.WriteLine(traces.Values.FirstOrDefault() ?? "");
         Assert.True(lost.Count + apart.Count == 0,
             $"Lost versions in {lost.Count} seeds, no convergence in {apart.Count}. Replay one with HYDRANT_SYNC_SEED.\n" +
-            string.Join("\n", lost.Concat(apart).Take(20)));
+            string.Join("\n", lost.Values.Concat(apart.Values).Take(20)));
     }
 
     private static int Env(string name, int fallback) => int.TryParse(Environment.GetEnvironmentVariable(name), out int n) ? n : fallback;

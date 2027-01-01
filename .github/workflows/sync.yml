@@ -4,82 +4,100 @@ on:
   workflow_dispatch:
   push:
     branches: [ 'test/**' ]
-    paths: [ '.github/workflows/sync.yml', 'tests/**' ]
+    paths: [ '.github/workflows/sync.yml', 'tests/**', 'scripts/bench/sync-matrix.ps1' ]
 
 permissions:
   contents: read
 
+env:
+  AWS_ACCESS_KEY_ID: hydranttest
+  AWS_SECRET_ACCESS_KEY: hydranttestsecret
+  HYDRANT_TEST_S3: http://127.0.0.1:8333
+  HYDRANT_TEST_BUCKET: hydrant-test
+
 jobs:
-  probe:
-    name: Conditional writes (${{ matrix.server }})
+  random:
+    name: Random histories from ${{ matrix.first }}
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        server: [ versitygw, seaweedfs ]
-    env:
-      AWS_ACCESS_KEY_ID: hydranttest
-      AWS_SECRET_ACCESS_KEY: hydranttestsecret
-      HYDRANT_TEST_S3: http://127.0.0.1:8333
-      HYDRANT_TEST_BUCKET: hydrant-test
+        first: [ 1, 251, 501, 751 ]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '11.0.x'
-      - run: choco install rclone -y --no-progress
-      - name: Start the server
+      - name: 250 seeds
+        run: dotnet test tests/Hydrant.Tests -c Release --filter SyncRandomTests --logger "console;verbosity=detailed"
+        env:
+          HYDRANT_SYNC_FIRST: ${{ matrix.first }}
+          HYDRANT_SYNC_SEEDS: 250
+
+  real:
+    name: ${{ matrix.server }} ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [ versitygw, seaweedfs ]
+        part: [ RealS3Tests, SyncProcessTests, bench ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Install rclone
+        run: choco install rclone -y --no-progress
+      - name: Publish NativeAOT hydrant.exe
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+      - name: Run against ${{ matrix.server }}
         shell: pwsh
         run: |
           $dir = "$env:RUNNER_TEMP\s3"; New-Item -ItemType Directory -Force $dir, "$dir\data", "$dir\side" | Out-Null
           if ('${{ matrix.server }}' -eq 'versitygw') {
             $url = 'https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Windows_x86_64.zip'
             $sha = '7781769570a5e85cdeb3bcb02f9206f51267a335a16bf536123e07397f45a31d'
+            $a = @('--access', $env:AWS_ACCESS_KEY_ID, '--secret', $env:AWS_SECRET_ACCESS_KEY, '--port', '127.0.0.1:8333', '--quiet', 'posix', '--sidecar', "$dir\side", "$dir\data")
           } else {
             $url = 'https://github.com/seaweedfs/seaweedfs/releases/download/4.60/windows_amd64.zip'
             $sha = '71d244f991f903e403da20dfea3b9a1c4019592a2964b82155c186e693d351d5'
+            $a = @('server', '-ip=127.0.0.1', "-dir=$dir\data", '-s3', '-s3.port=8333')
           }
           Invoke-WebRequest $url -OutFile "$dir\s3.zip"
           if ((Get-FileHash "$dir\s3.zip").Hash -ne $sha) { throw 'Wrong SHA-256' }
           Expand-Archive "$dir\s3.zip" "$dir\bin"
           $exe = (Get-ChildItem "$dir\bin" -Recurse -Filter *.exe | Select-Object -First 1).FullName
-          Write-Host $exe
-          if ('${{ matrix.server }}' -eq 'versitygw') {
-            $a = @('--access', $env:AWS_ACCESS_KEY_ID, '--secret', $env:AWS_SECRET_ACCESS_KEY, '--port', '127.0.0.1:8333', 'posix', '--sidecar', "$dir\side", "$dir\data")
-          } else {
-            $a = @('server', '-ip=127.0.0.1', "-dir=$dir\data", '-s3', '-s3.port=8333')
-          }
-          Start-Process $exe -ArgumentList $a -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log" -WindowStyle Hidden
+          $server = Start-Process $exe -ArgumentList $a -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log" -WindowStyle Hidden -PassThru
           $env:RCLONE_CONFIG_LOCALS3_TYPE = 's3'; $env:RCLONE_CONFIG_LOCALS3_PROVIDER = 'Other'; $env:RCLONE_CONFIG_LOCALS3_ENDPOINT = $env:HYDRANT_TEST_S3
           $env:RCLONE_CONFIG_LOCALS3_ENV_AUTH = 'true'; $env:RCLONE_CONFIG_LOCALS3_REGION = 'us-east-1'; $env:RCLONE_CONFIG_LOCALS3_FORCE_PATH_STYLE = 'true'
           for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep 2
-            rclone mkdir locals3:hydrant-test --retries 1 --low-level-retries 1 --contimeout 2s; if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep 1
+            rclone mkdir "locals3:$env:HYDRANT_TEST_BUCKET" --retries 1 --low-level-retries 1 --contimeout 2s; if ($LASTEXITCODE -eq 0) { break }
           }
-          Get-Content "$dir\out.log", "$dir\err.log" -Tail 30
-          rclone lsd locals3:
-      - run: dotnet test tests/Hydrant.Tests -c Release --filter RealS3Tests --logger "console;verbosity=detailed"
-      - if: success() || failure()
-        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
-      - if: success() || failure()
+          $env:HYDRANT_EXE = (Resolve-Path artifacts/win-x64/hydrant.exe).Path
+          if ('${{ matrix.part }}' -eq 'bench') {
+            .\scripts\bench\sync-matrix.ps1 -HydrantExe $env:HYDRANT_EXE -Case upload-all -S3Endpoint $env:HYDRANT_TEST_S3 -Bucket $env:HYDRANT_TEST_BUCKET -Files 2000
+          } else {
+            dotnet test tests/Hydrant.Tests -c Release --filter ${{ matrix.part }} --logger "console;verbosity=detailed"
+          }
+          $code = $LASTEXITCODE
+          if ($server.HasExited) { Write-Host "::error::The S3 server exited with $($server.ExitCode)" }
+          if ($code -ne 0) { Get-Content "$dir\out.log", "$dir\err.log" -Tail 40 }
+          exit $code
+      - name: Show the table
+        if: always() && matrix.part == 'bench'
         shell: pwsh
         run: |
-          $env:HYDRANT_EXE = (Resolve-Path artifacts/win-x64/hydrant.exe).Path
-          dotnet test tests/Hydrant.Tests -c Release --filter SyncProcessTests --logger "console;verbosity=detailed"
-      - if: failure()
-        shell: pwsh
-        run: Get-Content "$env:RUNNER_TEMP\s3\out.log", "$env:RUNNER_TEMP\s3\err.log" -Tail 60
-
-  random:
-    name: 1,000 random histories
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+          if (Test-Path sync-results.json) {
+            $r = Get-Content sync-results.json -Raw | ConvertFrom-Json
+            "### Sync on $($r.machine), $($r.rclone)", '' + $r.table | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+          Get-Content C:\HydrantSyncBench\*.log*, C:\HydrantSyncBench\run*\*.log* -Tail 15 -ErrorAction SilentlyContinue | Select-Object -Last 60
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.part == 'bench'
         with:
-          dotnet-version: '11.0.x'
-      - run: dotnet test tests/Hydrant.Tests -c Release --filter SyncRandomTests --logger "console;verbosity=detailed"
-        env:
-          HYDRANT_SYNC_SEEDS: 1000
+          name: sync-results-${{ matrix.server }}
+          path: sync-results.json
