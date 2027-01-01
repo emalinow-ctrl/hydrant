@@ -21,6 +21,10 @@ every `--interval` seconds (30 by default) with a file watcher recording changes
 2. **Push.** Replays the journal to find what changed here, then uploads, renames (a server-side copy) or
    deletes on the remote. Every write is conditional on the version Hydrant last saw.
 
+At start the folder is compared with the last sync, so changes made while Hydrant was not running are sent too. If a
+folder that was synced before is now empty, for example because its drive is not mounted, sync refuses to start
+instead of deleting everything from the bucket; `--rescan` overrides that.
+
 Large files go up in parts of at least 8 MiB, several at a time. If Hydrant stops mid-upload, the next round
 sends only the missing parts, as long as the file hasn't changed since.
 
@@ -53,15 +57,29 @@ hydrant mount-s3 https://s3.us-east-1.amazonaws.com my-bucket D:\Bucket --prefix
 
 - A file you save is uploaded when it is closed, about a second later (saves close together go in one round).
   The upload is conditional on the version the file was based on, so a newer remote version is never replaced.
-- Remote changes are checked every `--sync-interval` seconds (30 by default).
+  Then the file is marked in sync in Explorer. If it was edited again meanwhile, it stays pending and uploads again.
+- Remote changes are checked every `--sync-interval` seconds (30 by default). A changed or new remote file becomes a
+  placeholder of that version and downloads when something reads it.
+- A file that is open when its remote copy changes is left alone until a round after it is closed. If it was edited,
+  both versions are kept.
 - Placeholders you haven't changed are never downloaded or uploaded: Cloud Files reports them as unmodified
   copies of the remote, and sync adopts them as they are.
+- Files edited or created while the mount was stopped are uploaded when it starts. A file deleted meanwhile comes back
+  as a placeholder; delete it while mounted to delete it from the bucket.
 - Conflicts work as above; the sync pipe is `--sync-pipe` (`hydrant-sync` by default).
+
+## How a mounted file is changed safely
+
+Both placeholder updates use an exclusive handle, which Windows refuses while any program has the file open or mapped.
+On that handle Hydrant checks that the file is still the one it decided about:
+
+| Step | Must hold | Otherwise |
+|---|---|---|
+| Replace with a placeholder of the new version | Same size and time as last agreed, in sync, no modified data | Left alone; an edit goes the conflict way |
+| Mark in sync after an upload | Same size and time as uploaded, and the same USN (or the same SHA-256) | Stays pending; an edit uploads again |
 
 ## Not yet
 
-- A file that changed remotely is downloaded in full to replace its placeholder, instead of turning into a
-  new placeholder that hydrates on demand.
-- A file uploaded from a mount stays marked as "sync pending" in Explorer, because its placeholder is not yet
-  updated to the new remote version. Its content is synced; the mark is cosmetic.
+- A remote file that became empty, or whose local copy is pinned ("Always keep on this device"), is downloaded instead of
+  becoming a placeholder. The new copy of a pinned file does not keep a pin set on the file itself.
 - S3 only. Other backends get write support in later phases.

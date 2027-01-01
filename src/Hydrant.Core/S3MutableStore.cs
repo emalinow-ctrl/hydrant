@@ -25,6 +25,9 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
     public const long SinglePutThreshold = 8L * 1024 * 1024;
     public const long MinPartSize = 5L * 1024 * 1024;
 
+    /// <summary>Names the object that tests conditional writes at start. Sync ignores one that a dying process left behind.</summary>
+    internal const string ProbePrefix = ".hydrant-precondition-probe-";
+
     private const string ResumePrefix = "s3-mpu:";
 
     private readonly HttpClient _http;
@@ -81,6 +84,17 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
         string encodedKey = string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
         string q = string.IsNullOrEmpty(query) ? string.Empty : "?" + query;
         return new Uri(_endpoint, $"/{Uri.EscapeDataString(_bucket)}/{encodedKey}{q}");
+    }
+
+    /// <summary>
+    /// What a mount needs to hydrate this version of an object: the id its placeholder carries, its URL, and the ETag
+    /// that every range must come from.
+    /// </summary>
+    public RemoteHttpResolvedEntry ResolveEntry(string path, RemoteVersion version)
+    {
+        string key = _prefix + path.Replace('\\', '/').TrimStart('/');
+        return new RemoteHttpResolvedEntry(S3Mount.ContentId(_bucket, key, version.Size, version.Value), path, ObjectUri(path),
+            version.Size, "\"" + version.Value.Trim('"') + "\"");
     }
 
     private string CopySource(string path)
@@ -266,7 +280,7 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
     /// </summary>
     public async Task<bool> VerifyPreconditionSupportAsync(CancellationToken cancellationToken)
     {
-        string probe = ".hydrant-precondition-probe-" + Guid.NewGuid().ToString("N");
+        string probe = ProbePrefix + Guid.NewGuid().ToString("N");
         await using (IUploadSession first = await BeginUploadAsync(probe, 1, Precondition.IfAbsent, cancellationToken).ConfigureAwait(false))
         {
             await first.PutPartAsync(1, "1"u8.ToArray(), cancellationToken).ConfigureAwait(false);

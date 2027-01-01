@@ -210,6 +210,10 @@ public static class S3Mount
         }
     }
 
+    /// <summary>The id a placeholder carries for one version of one object. Sync computes the same one for new versions.</summary>
+    internal static string ContentId(string bucket, string key, long size, string? etag)
+        => HttpRangeBlobStore.ComputeSyntheticId($"s3:{bucket}:{key}:{size}:{etag}");
+
     internal static string? ParseListPage(Stream xml, string bucket, string prefix, Uri endpoint, List<RemoteHttpResolvedEntry> entries)
     {
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
@@ -247,14 +251,14 @@ public static class S3Mount
             string? etag = item.Elements().FirstOrDefault(e => e.Name.LocalName == "ETag")?.Value;
 
             string rel = string.IsNullOrEmpty(prefix) ? key.TrimStart('/') : key[prefix.Length..].TrimStart('/');
-            if (rel.Length == 0)
+            if (rel.Length == 0 || rel.StartsWith(S3MutableStore.ProbePrefix, StringComparison.Ordinal))
             {
                 continue;
             }
 
             string encodedKey = string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
             var url = new Uri(endpoint, $"/{Uri.EscapeDataString(bucket)}/{encodedKey}");
-            string id = HttpRangeBlobStore.ComputeSyntheticId($"s3:{bucket}:{key}:{size}:{etag}");
+            string id = ContentId(bucket, key, size, etag);
             entries.Add(new RemoteHttpResolvedEntry(id, HttpRangeBlobStore.NormalizeRelativePath(rel), url, size, StrongETag: null));
         }
 

@@ -184,4 +184,175 @@ public sealed class RemoteChangePullerTests : IDisposable
         Assert.Equal((0, 0, 0), (r.Pulled, r.Adopted, r.Conflicts));
         Assert.True(state.TryGet("r.txt", out _));
     }
+
+    private SyncEngine EngineWith(UpdatePlaceholderHook hook, Action<string, SyncedFile, long>? onSynced = null)
+        => new(_journal, _store, _store, _state, _root, new UploadPipelineOptions
+        {
+            DeviceName = "laptop",
+            UtcNow = () => Clock,
+            UpdatePlaceholder = hook,
+            OnSynced = onSynced,
+        });
+
+    [Fact]
+    public async Task AChangedFileBecomesAPlaceholderWithoutADownload()
+    {
+        _s3.Put("root/a.txt", B("one"));
+        await _engine.RunOnceAsync(default);
+        _s3.Put("root/a.txt", B("version two"));
+        int gets = _s3.GetObjectRequests;
+
+        LocalStamp? asked = null;
+        await using var engine = EngineWith((string path, RemoteVersion remote, LocalStamp? expected, out LocalStamp placed) =>
+        {
+            asked = expected;
+            WriteLocal(path, new byte[remote.Size], minute: 5);
+            placed = new LocalStamp(remote.Size, new FileInfo(Local(path)).LastWriteTimeUtc.Ticks);
+            return PlaceholderUpdate.Updated;
+        });
+        SyncRunResult r = await engine.RunOnceAsync(default);
+        Assert.Equal((1, 0L, 0), (r.Pull.Pulled, r.Pull.BytesReceived, r.Push.Uploaded));
+        Assert.Equal(3, asked!.Value.Size);
+        Assert.Equal(gets, _s3.GetObjectRequests);
+
+        r = await engine.RunOnceAsync(default);
+        Assert.Equal((0, 0, 0), (r.Pull.Pulled, r.Pull.Conflicts, r.Push.Uploaded));
+    }
+
+    [Fact]
+    public async Task AnEditRightAfterThePlaceholderUpdateIsStillSeenAsAnEdit()
+    {
+        _s3.Put("root/a.txt", B("one"));
+        await _engine.RunOnceAsync(default);
+        _s3.Put("root/a.txt", B("two"));
+
+        await using var engine = EngineWith((string path, RemoteVersion remote, LocalStamp? expected, out LocalStamp placed) =>
+        {
+            placed = new LocalStamp(remote.Size, Clock.Ticks);
+            WriteLocal(path, B("mine, on top of two"), minute: 5); // saved before the engine records the update
+            return PlaceholderUpdate.Updated;
+        });
+        await Touch("a.txt");
+        SyncRunResult r = await engine.RunOnceAsync(default);
+        Assert.Equal((1, 1, 0), (r.Pull.Pulled, r.Push.Uploaded, r.Push.Conflicts));
+        Assert.Equal(B("mine, on top of two"), _s3.Get("root/a.txt"));
+    }
+
+    [Fact]
+    public async Task ABusyFileIsLeftAloneAndAnEditToItBecomesAConflict()
+    {
+        _s3.Put("root/a.txt", B("one"));
+        await _engine.RunOnceAsync(default);
+        _s3.Put("root/a.txt", B("theirs"));
+        int gets = _s3.GetObjectRequests;
+
+        await using var engine = EngineWith((string path, RemoteVersion remote, LocalStamp? expected, out LocalStamp placed) =>
+        {
+            placed = default;
+            return PlaceholderUpdate.Busy;
+        });
+        SyncRunResult r = await engine.RunOnceAsync(default);
+        Assert.Equal((0, 0, 0), (r.Pull.Pulled, r.Pull.Failed, r.Pull.Conflicts));
+        Assert.Equal(gets, _s3.GetObjectRequests);
+        Assert.Equal(B("one"), File.ReadAllBytes(Local("a.txt")));
+
+        WriteLocal("a.txt", B("mine"), minute: 5);
+        await Touch("a.txt");
+        r = await engine.RunOnceAsync(default);
+        Assert.Equal(1, r.Pull.Conflicts);
+        Assert.Equal(B("theirs"), File.ReadAllBytes(Local("a.txt")));
+        Assert.Equal(B("mine"), _s3.Get("root/a" + Copy + ".txt"));
+    }
+
+    [Fact]
+    public async Task AFileOpenForWritingIsNotReplacedOrDeleted()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // Other systems do not enforce share modes.
+        }
+        _s3.Put("root/a.txt", B("one"));
+        _s3.Put("root/b.txt", B("bee"));
+        await _engine.RunOnceAsync(default);
+        _s3.Put("root/a.txt", B("theirs"));
+        await _store.DeleteAsync("b.txt", Precondition.Unconditional, default);
+
+        using (var a = new FileStream(Local("a.txt"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        using (var b = new FileStream(Local("b.txt"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            SyncRunResult r = await _engine.RunOnceAsync(default);
+            Assert.Equal((0, 0, 0), (r.Pull.Pulled, r.Pull.DeletedLocal, r.Pull.Failed));
+            a.Write(B("mine"));
+            b.Write(B("kept"));
+        }
+        await Touch("a.txt");
+        await Touch("b.txt");
+        await _engine.RunOnceAsync(default);
+        Assert.Equal(B("theirs"), File.ReadAllBytes(Local("a.txt")));
+        Assert.Equal(B("mine"), _s3.Get("root/a" + Copy + ".txt"));
+        Assert.Equal(B("kept"), _s3.Get("root/b.txt"));
+    }
+
+    [Fact]
+    public async Task ADownloadedFileIsReportedSyncedAtTheStampItWasPlacedWith()
+    {
+        _s3.Put("root/a.txt", B("one"));
+        var synced = new List<(string, SyncedFile)>();
+        await using var engine = EngineWith(
+            (string path, RemoteVersion remote, LocalStamp? expected, out LocalStamp placed) =>
+            {
+                placed = default;
+                return PlaceholderUpdate.Unsupported;
+            },
+            (path, file, _) => synced.Add((path, file)));
+        await engine.RunOnceAsync(default);
+        (string p, SyncedFile f) = Assert.Single(synced);
+        Assert.Equal("a.txt", p);
+        Assert.Equal(new FileInfo(Local(p)).LastWriteTimeUtc.Ticks, f.LocalWriteTicks);
+        Assert.Equal(f, _state.TryGet(p, out SyncedFile s) ? s : null);
+    }
+
+    [Fact]
+    public async Task WhatADeadProcessLeftBehindIsClearedWithoutLosingAnEdit()
+    {
+        foreach (string name in new[] { "missing.txt", "same.txt", "edited.txt" })
+        {
+            _s3.Put("root/" + name, B("v1"));
+        }
+        await _engine.RunOnceAsync(default);
+
+        string partial = Local(".hydrant-" + Guid.NewGuid().ToString("N") + ".partial");
+        File.WriteAllText(partial, "half a down");
+        File.WriteAllText(Local(".hydrant-notes.partial"), "the user's own");
+        File.Move(Local("missing.txt"), Local(".hydrant-0a1b2c3d.old.missing.txt"));
+        File.Copy(Local("same.txt"), Local(".hydrant-0a1b2c3e.old.same.txt"));
+        WriteLocal(".hydrant-0a1b2c3f.old.edited.txt", B("edited just before the crash"), minute: 9);
+
+        await using var engine = new SyncEngine(_journal, _store, _store, _state, _root, new UploadPipelineOptions { DeviceName = "laptop", UtcNow = () => Clock });
+        SyncRunResult r = await engine.RunOnceAsync(default);
+
+        Assert.Equal(0, r.Push.Deleted);
+        Assert.Equal(B("v1"), File.ReadAllBytes(Local("missing.txt")));
+        Assert.Equal(B("v1"), File.ReadAllBytes(Local("edited.txt")));
+        Assert.Equal(B("edited just before the crash"), _s3.Get("root/edited" + Copy + ".txt"));
+        Assert.Equal([".hydrant-notes.partial"], Directory.GetFiles(_root, ".hydrant-*").Select(f => Path.GetFileName(f)));
+    }
+
+    [Fact]
+    public async Task AStartUpProbeLeftOnTheServerIsNotSynced()
+    {
+        _s3.Put("root/.hydrant-precondition-probe-0123456789abcdef0123456789abcdef", B("1"));
+        _s3.Put("root/real.txt", B("r"));
+        SyncRunResult r = await _engine.RunOnceAsync(default);
+        Assert.Equal(1, r.Pull.Pulled);
+        Assert.Equal("real.txt", Path.GetFileName(Assert.Single(Directory.GetFiles(_root))));
+    }
+
+    [Theory]
+    [InlineData(".hydrant-0a1b2c3d.old.report.txt", false)]
+    [InlineData("sub/.hydrant-0123456789abcdef0123456789abcdef.partial", false)]
+    [InlineData(".hydrant-settings.json", true)]
+    [InlineData(".hydrant-my-notes.old.txt", true)]
+    public void OnlyHydrantsOwnFilesAreSkipped(string path, bool syncable)
+        => Assert.Equal(syncable, UploadPipeline.IsSyncablePath(path));
 }

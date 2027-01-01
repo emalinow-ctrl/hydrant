@@ -69,9 +69,15 @@ internal static class SyncCommands
         ConflictRegistry conflicts = ConflictRegistry.Open(journalDir);
         try
         {
-            if (Program.HasFlag(args, "--rescan") || state.Count == 0)
+            // Every start compares the folder with the last sync, so changes made while nothing was running are sent. A
+            // missing file then counts as deleted, and a folder that was moved away or is not mounted looks entirely deleted.
+            if (state.Count > 0 && !Program.HasFlag(args, "--rescan") &&
+                !Directory.EnumerateFiles(root, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).Any())
             {
-                Rescan(journal);
+                Console.Error.WriteLine(
+                    $"'{root}' is empty, but {state.Count} file(s) were synced here before. Not starting, because that would delete them from the bucket. " +
+                    "Put the folder back, use a new --journal folder to download everything again, or pass --rescan if you did delete them all.");
+                return 2;
             }
 
             var engine = new SyncEngine(journal, store, store, state, root, options);
@@ -79,6 +85,7 @@ internal static class SyncCommands
 
             if (Program.HasFlag(args, "--once"))
             {
+                Rescan(journal);
                 engine.Progress += PrintEvent;
                 var sw = Stopwatch.StartNew();
                 SyncRunResult r = engine.RunOnceAsync(default).GetAwaiter().GetResult();
@@ -113,6 +120,7 @@ internal static class SyncCommands
         string pipe = Program.GetStringOption(args, "--pipe", DefaultPipeName);
         using var stop = new ManualResetEventSlim();
         using var watcher = new FolderChangeWatcher(root, journal);
+        Rescan(journal); // After the watcher is on, so nothing falls between the two.
         var host = new SyncControlHost(root, journal, engine, conflicts, stop);
         using var server = new ControlPlaneServer(host, pipe);
 
@@ -359,15 +367,23 @@ internal sealed class SyncControlHost(string root, ISyncJournal journal, SyncEng
 /// Turns file system notifications for a plain folder into journal records. If the watcher's buffer overflows,
 /// a rescan is recorded instead, so nothing is missed.
 /// </summary>
+/// <param name="root">The folder to watch.</param>
+/// <param name="journal">Where changes are recorded.</param>
+/// <param name="ignore">Files whose writes are not changes to send, such as placeholders Hydrant itself updated.</param>
+/// <param name="recorded">Called after a change is in the journal.</param>
 internal sealed class FolderChangeWatcher : IDisposable
 {
     private readonly FileSystemWatcher _watcher;
     private readonly string _root;
     private readonly ISyncJournal _journal;
+    private readonly Func<string, bool>? _ignore;
+    private readonly Action? _recorded;
 
-    public FolderChangeWatcher(string root, ISyncJournal journal)
+    public FolderChangeWatcher(string root, ISyncJournal journal, Func<string, bool>? ignore = null, Action? recorded = null)
     {
         _root = root;
+        _ignore = ignore;
+        _recorded = recorded;
         _journal = journal;
         _watcher = new FileSystemWatcher(root)
         {
@@ -391,9 +407,17 @@ internal sealed class FolderChangeWatcher : IDisposable
         {
             rel = string.Empty;
         }
+        if (kind == JournalRecordKind.Write && _ignore is not null && _ignore(rel))
+        {
+            return;
+        }
         // Fire and forget: the journal groups concurrent appends, and a failure here is caught by the next rescan.
         _ = _journal.AppendAsync(new JournalRecord(0, kind, rel, other, RemoteVersion.None, "watch", DateTime.UtcNow.Ticks), default).AsTask()
-            .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            .ContinueWith(t =>
+            {
+                _ = t.Exception;
+                _recorded?.Invoke();
+            }, TaskContinuationOptions.ExecuteSynchronously);
     }
 
     public void Dispose() => _watcher.Dispose();
