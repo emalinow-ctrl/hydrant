@@ -180,3 +180,25 @@ Adding `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` (`hydrant mount-http --s
 | On-disk NTFS space used | `267 MB` (persists across reboot) | **`0 MB`** (RAM cache only) |
 
 **Trade-off:** Use `STREAMING_ALLOWED` for read-only streaming, media, ML dataset loading, and analytics where zero disk footprint and maximum read speed matter. Omit it when you want hydrated byte ranges to persist on NTFS across cache eviction and remounts (inspectable with `CfGetPlaceholderRangeInfo` / `hydrant status <path> --ranges`).
+
+---
+
+## Trap 9: A Request Outlives Its Last Reader, but Your Answer Doesn't (`0x8007018E`, then `426` Forever)
+
+`CfExecute(TRANSFER_DATA)` only works while some handle on the file is open. If the last reader closes first, it returns `0x8007018E` (request canceled). That looks harmless, but `cldflt.sys` can still count the `FETCH_DATA` as pending, and it does not always send a `CANCEL_FETCH_DATA` to say otherwise.
+
+On Windows 11 (`10.0.26200`) with `CF_HYDRATION_POLICY_FULL`, TransferKey and RequestKey are the same throughout:
+
+```text
+.722313 FETCH  0+73729          reader 1
+.726376 TRANSFER_DATA begins
+.726842 FETCH  0+73729          reader 2 arrives while that transfer is finishing
+.730419 TRANSFER_DATA = S_OK    file is hydrated; no handle is left open by the next line
+.736317 TRANSFER_DATA = 8007018E   the answer to the second FETCH; no CANCEL was sent
+        ... file is dehydrated ...
+        every read now joins the lost request: no FETCH_DATA arrives, each read fails with Win32 426 after 60 s
+```
+
+No reader has to cancel anything for this to happen. Skipping the second transfer does not help either: the request is left pending all the same.
+
+**Defense:** When a transfer (or a failure status) is rejected as canceled, open the file yourself with `FILE_READ_ATTRIBUTES` and send the same answer again under the same TransferKey while you hold the handle (`TransferOrReopen` in `HydrationCoordinator.cs`). Open it by `CF_CALLBACK_INFO.FileId`, since the path may have changed. Bytes written locally in the meantime are kept: `cldflt.sys` accepts the late transfer without overwriting them.
