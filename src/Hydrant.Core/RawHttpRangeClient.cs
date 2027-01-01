@@ -291,8 +291,8 @@ public sealed class RawHttpRangeClient : IDisposable
         // block already hands over to the read-ahead.
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
         bool maybeWan = rttMs >= WanRttMs || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
-        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, streamLarge: maybeWan || ReadAheadBusy);
-        run.Streaming = windowBytes == StreamWindowBytes;
+        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, maybeWan, ReadAheadBusy);
+        run.Streaming = windowBytes > destination.Length + (long)HeadTailBytes;
         if (windowBytes > 0 &&
             TryOpenAndReadStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, windowBytes, isolated: runReads == 0, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
         {
@@ -336,7 +336,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
                 long reqStartTicks = Stopwatch.GetTimestamp();
                 int reqLen = BuildRequest(conn!.ReqBuf, prefix, offset, endInclusive);
-                conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
+                conn.SendRangeRequest(reqLen);
 
                 if (launchAheadInFlight)
                 {
@@ -457,20 +457,22 @@ public sealed class RawHttpRangeClient : IDisposable
         Environment.TickCount64 - Volatile.Read(ref _readAheadLastUse) < 100;
 
     /// <summary>How many bytes to request for a read, or 0 to request exactly the read itself.</summary>
-    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool streamLarge)
+    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool distant, bool readAheadBusy)
     {
         if (length >= ReadAheadMinReadBytes)
         {
             // On a distant link every new connection has to ramp up again, so a sequential reader
             // keeps one stream. So do readers next to one that already has the read-ahead.
-            return !streamLarge ? 0
+            return !distant && !readAheadBusy ? 0
                 : offset == 0 || runBytes >= ReadAheadMinReadBytes ? StreamWindowBytes
                 : (long)length + TailBytes;
         }
         // Two contiguous reads are not enough: a random 64 KB read followed by one 4 KB read is common.
         if (runReads >= 2 && runBytes >= SequentialMinRunBytes)
         {
-            return StreamWindowBytes;
+            // Windows can follow a random read with dozens of 4 KB reads. On a slow link, 64 MiB for
+            // those would crowd out the next real read, so the request grows with the run.
+            return distant ? Math.Min(StreamWindowBytes, runBytes * 8) : StreamWindowBytes;
         }
         if (length < 64 * 1024 && runReads == 0)
         {
@@ -500,7 +502,7 @@ public sealed class RawHttpRangeClient : IDisposable
         if (mayReclaimTail)
         {
             StreamingConn? parked;
-            while ((parked = tracker.TakeOldestTail(endpoint)) is not null)
+            while ((parked = tracker.TakeTail(endpoint, newest: false)) is not null)
             {
                 Retire(parked);
                 if (TryTakeDrained(pool, out conn))
@@ -516,6 +518,39 @@ public sealed class RawHttpRangeClient : IDisposable
         }
         gate.Wait(_timeoutMs, cancellationToken);
         return TryTakeDrained(pool, out conn);
+    }
+
+    /// <summary>Takes a pooled connection only if it has not carried a range yet, like the warm-up's.</summary>
+    private static bool TryTakeUnused(ConcurrentBag<PooledConn> pool, out PooledConn? conn)
+    {
+        if (pool.TryTake(out conn))
+        {
+            if (!conn.ServedRange)
+            {
+                return true;
+            }
+            pool.Add(conn);
+            conn = null;
+        }
+        return false;
+    }
+
+    /// <summary>Takes back the connection of the latest isolated read, if only a small tail is left on it.</summary>
+    private static bool TryTakeNewestTail(SeqTracker tracker, EndpointKey endpoint, out PooledConn? conn)
+    {
+        conn = null;
+        if (tracker.TakeTail(endpoint, newest: true) is not { } parked)
+        {
+            return false;
+        }
+        parked.Conn.UnreadBytes = (int)parked.Remaining - parked.BufferedLen;
+        if (parked.Conn.TryDrain())
+        {
+            conn = parked.Conn;
+            return true;
+        }
+        parked.Dispose();
+        return false;
     }
 
     /// <summary>Takes a pooled connection and discards what is left of its previous response.</summary>
@@ -888,7 +923,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
                 long reqStartTicks = Stopwatch.GetTimestamp();
                 int reqLen = BuildRequest(conn!.ReqBuf, prefix, offset, endInclusive);
-                conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
+                conn.SendRangeRequest(reqLen);
 
                 int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks, out _, onProgress);
                 long ttfbTicks = firstByteTicks - reqStartTicks;
@@ -1569,6 +1604,13 @@ public sealed class RawHttpRangeClient : IDisposable
         ConcurrentBag<PooledConn> pool = _pools.GetOrAdd(endpoint, static _ => new ConcurrentBag<PooledConn>());
         int delayMs = 50;
 
+        // Over a real 76 ms link a new connection streamed 24 MB at 14 MB/s, and one that had served
+        // random reads at 7. An idle connection starts slowly again, so an isolated large read
+        // takes the one used last.
+        bool distant = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks)) >= WanRttMs;
+        bool ownConnection = distant && windowBytes == StreamWindowBytes;
+        bool preferWarm = distant && isolated && destination.Length >= ReadAheadMinReadBytes;
+
         for (int attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1577,7 +1619,10 @@ public sealed class RawHttpRangeClient : IDisposable
 
             try
             {
-                if (TryTakePooled(pool, endpoint, tracker, mayReclaimTail: isolated, cancellationToken, out conn))
+                if (ownConnection
+                    ? TryTakeUnused(pool, out conn)
+                    : (preferWarm && TryTakeNewestTail(tracker, endpoint, out conn)) ||
+                      TryTakePooled(pool, endpoint, tracker, mayReclaimTail: isolated, cancellationToken, out conn))
                 {
                     reused = true;
                 }
@@ -1588,7 +1633,7 @@ public sealed class RawHttpRangeClient : IDisposable
 
                 long reqStartTicks = Stopwatch.GetTimestamp();
                 int reqLen = BuildRequest(conn!.ReqBuf, prefix, offset, windowEnd);
-                conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
+                conn.SendRangeRequest(reqLen);
 
                 byte[] hdr = conn.HdrBuf;
                 int filled = 0;
@@ -1972,13 +2017,14 @@ public sealed class RawHttpRangeClient : IDisposable
             }
         }
 
-        /// <summary>Removes and returns the oldest stream to this endpoint with only a small tail left.</summary>
-        public StreamingConn? TakeOldestTail(EndpointKey endpoint)
+        /// <summary>Removes and returns the oldest or newest stream to this endpoint with only a small tail left.</summary>
+        public StreamingConn? TakeTail(EndpointKey endpoint, bool newest)
         {
             lock (Sync)
             {
-                for (int i = 0; i < Streams.Count; i++)
+                for (int n = 0; n < Streams.Count; n++)
                 {
+                    int i = newest ? Streams.Count - 1 - n : n;
                     if (Streams[i].IsDrainable && Streams[i].Endpoint.Equals(endpoint))
                     {
                         StreamingConn s = Streams[i];
@@ -2430,6 +2476,16 @@ public sealed class RawHttpRangeClient : IDisposable
             {
                 ArrayPool<byte>.Shared.Return(scratch);
             }
+        }
+
+        /// <summary>True once this connection carried a range request.</summary>
+        public bool ServedRange { get; private set; }
+
+        /// <summary>Sends the range request that <see cref="BuildRequest"/> left in <see cref="ReqBuf"/>.</summary>
+        public void SendRangeRequest(int length)
+        {
+            ServedRange = true;
+            SendAll(ReqBuf.AsSpan(0, length));
         }
 
         public void SendAll(ReadOnlySpan<byte> data)
