@@ -26,8 +26,10 @@ deletes included. A file counts as deleted only when Windows says it is not ther
 reported as a failure. If the whole folder is missing or has no files, for example because its drive is not
 mounted, sync stops instead of deleting everything from the bucket. Pass `--allow-empty` if you did delete every file.
 
-Large files go up in parts of at least 8 MiB, several at a time. If Hydrant stops mid-upload, the next round
-sends only the missing parts, as long as the file hasn't changed since.
+Large files go up in parts of at least 8 MiB, several at a time. If Hydrant stops mid-upload, the next round sends only
+the missing parts. It starts over if the file changed since, here or on the server, or if the server dropped the parts.
+
+If a file was edited here and deleted on the remote, the edit is kept and uploaded again.
 
 ## Conflicts
 
@@ -83,4 +85,6 @@ On that handle Hydrant checks that the file is still the one it decided about:
 
 - A remote file that became empty, or whose local copy is pinned ("Always keep on this device"), is downloaded instead of
   becoming a placeholder. The new copy of a pinned file does not keep a pin set on the file itself.
+- A file edited within about a second of the first mount, before sync has recorded its version, ends up as a conflict copy
+  beside the remote version. Nothing is lost.
 - S3 only. Other backends get write support in later phases.
