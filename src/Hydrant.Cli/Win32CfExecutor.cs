@@ -6,7 +6,7 @@ using Hydrant.Interop;
 namespace Hydrant.Cli;
 
 [SupportedOSPlatform("windows10.0.16299")]
-internal sealed unsafe class Win32CfExecutor(string syncRootPath) : ICfExecutor, IDisposable
+internal sealed unsafe class Win32CfExecutor(string syncRootPath, Func<bool>? holdFileOpen = null) : ICfExecutor, IDisposable
 {
     private const uint ShareAll =
         Kernel32Native.FILE_SHARE_READ | Kernel32Native.FILE_SHARE_WRITE | Kernel32Native.FILE_SHARE_DELETE;
@@ -22,6 +22,13 @@ internal sealed unsafe class Win32CfExecutor(string syncRootPath) : ICfExecutor,
             Kernel32Native.FILE_FLAG_BACKUP_SEMANTICS,
             0),
         ownsHandle: true));
+
+    // On a streaming mount that Defender scans, an open that passes SECURITY_SQOS_PRESENT (every .NET FileStream
+    // does) waits out the 60 s timeout even though its data arrived. It finishes at once if another handle on
+    // the file is open during the transfer. That also makes cldflt.sys keep the data on disk, which would defeat
+    // streaming, so only do it while Defender may be scanning. See "With Microsoft Defender on" in BENCHMARKS.md.
+    private IDisposable? HoldForScan(TransferContext context) =>
+        holdFileOpen is not null && holdFileOpen() ? HoldFileOpen(context) : null;
 
     public IDisposable? HoldFileOpen(TransferContext context)
     {
@@ -59,6 +66,7 @@ internal sealed unsafe class Win32CfExecutor(string syncRootPath) : ICfExecutor,
     public int TransferData(TransferContext context, long offset, ReadOnlyMemory<byte> data)
     {
         RangeMath.ValidateTransferRange(offset, data.Length, context.FileSize);
+        using IDisposable? held = HoldForScan(context);
 
         fixed (byte* bufferPtr = data.Span)
         {
@@ -99,6 +107,7 @@ internal sealed unsafe class Win32CfExecutor(string syncRootPath) : ICfExecutor,
     {
         RangeMath.ValidateTransferRange(offset, length, context.FileSize);
         int normalized = CloudStatus.NormalizeFailureStatus(cloudStatus);
+        using IDisposable? held = HoldForScan(context);
 
         var opInfo = new CF_OPERATION_INFO
         {

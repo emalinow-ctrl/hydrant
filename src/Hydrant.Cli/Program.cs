@@ -112,7 +112,7 @@ internal static class Program
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
         Console.WriteLine("  hydrant journal <dir> [--from LSN]                    print a sync journal");
         Console.WriteLine("  hydrant journal-crash-test [--rounds N]                kill a journal writer at random points and check no acknowledged append is lost");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy auto|full|partial|progressive] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy auto|full|partial|progressive] [--streaming|--force-streaming] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
@@ -470,8 +470,10 @@ internal static class Program
             int workers = GetIntOption(args, "--workers", 16);
             bool lazyTree = HasFlag(args, "--lazy-tree");
             bool validateData = HasFlag(args, "--validate-data");
-            bool streamingAllowed = HasFlag(args, "--streaming");
-            if (DefenderScanAdvice.MountWarning(DefenderProbe.Check(syncRoot), streamingAllowed, policyDecision) is string defenderWarning)
+            bool forceStreaming = HasFlag(args, "--force-streaming");
+            bool streamingAllowed = forceStreaming || HasFlag(args, "--streaming");
+            var defender = new DefenderScanWatch(() => DefenderProbe.Check(syncRoot));
+            if (DefenderScanAdvice.MountWarning(defender.State, streamingAllowed, forceStreaming, policyDecision) is string defenderWarning)
             {
                 Console.Error.WriteLine($"Warning: {defenderWarning}");
             }
@@ -552,7 +554,8 @@ internal static class Program
                 onFileClosed: quota is null ? null : quota.NotifyFileClosed,
                 timing: timingTracker,
                 useDedicatedWorkers: useDedicatedWorkers,
-                streamingAllowed: streamingAllowed);
+                streamingAllowed: streamingAllowed,
+                holdFileOpen: streamingAllowed && !forceStreaming ? () => defender.MayScan : null);
             FileSyncJournal? journal = null;
             ChangeJournalRecorder? journalRecorder = null;
             UsnBackstopTimer? usnBackstop = null;

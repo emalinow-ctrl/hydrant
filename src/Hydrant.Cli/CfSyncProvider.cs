@@ -70,11 +70,12 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
         Action? onFileClosed = null,
         HopTimingTracker? timing = null,
         bool useDedicatedWorkers = false,
-        bool streamingAllowed = false)
+        bool streamingAllowed = false,
+        Func<bool>? holdFileOpen = null)
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
-        _executor = new Win32CfExecutor(_syncRootPath);
+        _executor = new Win32CfExecutor(_syncRootPath, holdFileOpen);
         _trace = trace;
         _hydrateMode = hydrateMode;
         _policy = policy;
