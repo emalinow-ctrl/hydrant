@@ -37,7 +37,7 @@ public sealed class SyncProcessTests(ITestOutputHelper output)
             {
                 using var p = Process.Start(new ProcessStartInfo(Exe,
                     ["sync", Path.Combine(dir, device), endpoint, RealS3.Bucket, "--prefix", prefix, "--journal", Path.Combine(dir, device + "-journal"),
-                     "--once", "--rescan", "--device", device])
+                     "--once", "--allow-empty", "--device", device])
                 { RedirectStandardOutput = true, RedirectStandardError = true })!;
                 runs++;
                 Task<string> text = p.StandardOutput.ReadToEndAsync(), err = p.StandardError.ReadToEndAsync();

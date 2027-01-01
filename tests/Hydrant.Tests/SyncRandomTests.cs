@@ -146,7 +146,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
 
             private Device Other => this == _w._a ? _w._b : _w._a;
 
-            // Like `hydrant sync --rescan`: nothing watched the folder while the process was gone.
+            // Like `hydrant sync --allow-empty`: these users do delete everything now and then.
             private async Task StartAsync()
             {
                 _died = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -155,7 +155,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
                 _seen = Scan();
                 var store = S3MutableStore.Create(new Uri("https://s3.example.invalid/"), "bucket", "", "us-east-1", "AKID", "secret", innerHandler: new Wire(this, _died));
                 _engine = new SyncEngine(new Log(this, _died, _journal), store, store, SyncStateStore.Open(_journalDir), Root,
-                    new UploadPipelineOptions { DeviceName = _name, UtcNow = _w.Model.Now, MaxParallelFiles = 1, MaxParallelParts = 1 });
+                    new UploadPipelineOptions { DeviceName = _name, UtcNow = _w.Model.Now, MaxParallelFiles = 1, MaxParallelParts = 1, AllowEmptyFolder = true });
                 _engine.Progress += e =>
                 {
                     if (e.Kind == SyncEventKind.Conflict) _w.Conflicts++;

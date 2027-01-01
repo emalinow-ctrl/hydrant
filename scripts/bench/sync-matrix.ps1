@@ -18,7 +18,7 @@
          how long the USN backstop takes to record them.
 
     full-upload   -Files files of 16 KiB plus one -LargeFileMb file, sent to an empty prefix:
-                  hydrant sync --once --rescan against rclone copy.
+                  hydrant sync --once against rclone copy.
     edit-1pct     1% of those files are edited, then every tool runs again.
     small-1000    1,000 new 4 KiB files, the per-file overhead case.
     bidir         After a first sync, files change locally, remotely and on both sides at once.
@@ -188,7 +188,7 @@ if ($Case -ne "detect") {
 
     function Invoke-HydrantSync([string] $dir, [string] $prefix, [string] $journal, [string] $log) {
         Measure-Run $HydrantExe @("sync", $dir, $S3Endpoint, $Bucket, "--prefix", "$prefix/", "--region", $Region, "--journal", $journal,
-            "--once", "--rescan", "--device", "bench", "--parallel-files", "$parallel") $log
+            "--once", "--device", "bench", "--parallel-files", "$parallel") $log
     }
 
     # Runs one case with every tool. The tool that goes first changes each time, so none always finds a warm server.
