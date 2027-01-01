@@ -365,4 +365,198 @@ public sealed class RawHttpRangeClientTests
             try { await Task.WhenAll(originTask, cdnTask); } catch { }
         }
     }
+
+    private const int Kb64 = 64 * 1024;
+
+    [Fact]
+    public async Task IsolatedRandomReadsRequestLittleMoreThanTheyNeedAndShareOneConnection()
+    {
+        await using var server = new RecordingRangeServer(8 * 1024 * 1024);
+        using var raw = new RawHttpRangeClient();
+        long[] offsets = [5_242_880, 1_048_576, 7_340_032, 3_145_728, 524_288, 6_291_456, 2_097_152, 4_194_304];
+
+        foreach (long offset in offsets)
+        {
+            server.AssertRead(raw, offset, Kb64);
+        }
+
+        Assert.Equal(1, server.Connections);
+        Assert.Equal(offsets, server.Ranges.Select(r => r.Start));
+        Assert.All(server.Ranges, r => Assert.Equal(Kb64 + RawHttpRangeClient.TailBytes, r.Length));
+    }
+
+    [Fact]
+    public async Task SmallReadsRightAfterARandomReadAreServedWithoutAnotherRequest()
+    {
+        await using var server = new RecordingRangeServer(8 * 1024 * 1024);
+        using var raw = new RawHttpRangeClient();
+
+        foreach (long offset in new long[] { 4_194_304, 1_048_576 })
+        {
+            server.AssertRead(raw, offset, Kb64);
+            for (int i = 0; i < RawHttpRangeClient.TailBytes / 4096; i++)
+            {
+                server.AssertRead(raw, offset + Kb64 + i * 4096, 4096);
+            }
+        }
+
+        Assert.Equal(2, server.Ranges.Length);
+        Assert.Equal(1, server.Connections);
+    }
+
+    [Fact]
+    public async Task LargeRandomReadsRequestExactlyTheirRangeOnOneConnection()
+    {
+        const int size = 1024 * 1024;
+        await using var server = new RecordingRangeServer(16 * size);
+        using var raw = new RawHttpRangeClient();
+        long[] offsets = [9 * size, 3 * size, 13 * size, 6 * size];
+
+        foreach (long offset in offsets)
+        {
+            server.AssertRead(raw, offset, size);
+        }
+
+        Assert.Equal(1, server.Connections);
+        Assert.Equal(offsets.Select(o => (o, (long)size)), server.Ranges);
+    }
+
+    [Fact]
+    public async Task ReadAtOffsetZeroDoesNotOpenTheStreamingWindow()
+    {
+        await using var server = new RecordingRangeServer(8 * 1024 * 1024);
+        using var raw = new RawHttpRangeClient();
+
+        server.AssertRead(raw, 0, Kb64);
+        server.AssertRead(raw, 4_194_304, Kb64);
+
+        Assert.Equal((0L, (long)Kb64 + RawHttpRangeClient.HeadTailBytes), server.Ranges[0]);
+        Assert.Equal(2, server.Ranges.Length);
+        Assert.Equal(1, server.Connections);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1024 * 1024)]
+    public async Task SequentialReadsStillOpenTheStreamingWindow(long start)
+    {
+        await using var server = new RecordingRangeServer(8 * 1024 * 1024);
+        using var raw = new RawHttpRangeClient();
+
+        for (int i = 0; i < 64; i++)
+        {
+            server.AssertRead(raw, start + (long)i * Kb64, Kb64);
+        }
+
+        // One bounded request, then a single stream to the end of the file for everything else.
+        Assert.Equal(2, server.Ranges.Length);
+        Assert.Equal(server.Payload.Length, server.Ranges[1].Start + server.Ranges[1].Length);
+        Assert.Equal(1, server.Connections);
+    }
+
+    [Fact]
+    public async Task InterleavedSequentialReadersEachGetTheirOwnStream()
+    {
+        await using var server = new RecordingRangeServer(16 * 1024 * 1024);
+        using var raw = new RawHttpRangeClient();
+        const int readers = 4;
+        const long stripe = 4 * 1024 * 1024;
+
+        for (int i = 0; i < 32; i++)
+        {
+            for (int reader = 0; reader < readers; reader++)
+            {
+                server.AssertRead(raw, reader * stripe + (long)i * Kb64, Kb64);
+            }
+        }
+
+        // At most a few bounded requests plus one stream per reader, never one request per read.
+        Assert.True(server.Ranges.Length <= readers * 4, $"{server.Ranges.Length} requests for {readers * 32} reads");
+    }
+
+    /// <summary>Keep-alive server that records each connection and each requested range (clamped to the file).</summary>
+    private sealed class RecordingRangeServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _cts = new();
+        private readonly List<(long Start, long Length)> _ranges = [];
+        private readonly Task _acceptLoop;
+        private readonly Uri _url;
+        private int _connections;
+
+        public RecordingRangeServer(int size)
+        {
+            Payload = new byte[size];
+            new Random(11).NextBytes(Payload);
+            _listener.Start();
+            _url = new Uri($"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/file.bin");
+            _acceptLoop = Task.Run(AcceptLoopAsync);
+        }
+
+        public byte[] Payload { get; }
+
+        public int Connections => Volatile.Read(ref _connections);
+
+        public (long Start, long Length)[] Ranges
+        {
+            get { lock (_ranges) { return [.. _ranges]; } }
+        }
+
+        public void AssertRead(RawHttpRangeClient raw, long offset, int length)
+        {
+            byte[] dst = new byte[length];
+            Assert.Equal(length, raw.ReadRange(_url, offset, dst, "\"v1\"", maxRetries: 0, CancellationToken.None));
+            Assert.True(Payload.AsSpan((int)offset, length).SequenceEqual(dst), $"Bytes at {offset} differ.");
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                catch { return; }
+                Interlocked.Increment(ref _connections);
+                _ = Task.Run(() => ServeAsync(client));
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    await using NetworkStream ns = client.GetStream();
+                    byte[] buf = new byte[4096];
+                    while (true)
+                    {
+                        int n = await ns.ReadAsync(buf, _cts.Token);
+                        if (n == 0) return;
+                        string range = Encoding.ASCII.GetString(buf, 0, n).Split("\r\n").First(l => l.StartsWith("Range: bytes=", StringComparison.Ordinal));
+                        string[] parts = range["Range: bytes=".Length..].Split('-');
+                        int start = int.Parse(parts[0]);
+                        int end = (int)Math.Min(Payload.Length - 1, long.Parse(parts[1]));
+                        int length = end - start + 1;
+                        lock (_ranges) { _ranges.Add((start, length)); }
+                        string hdr = $"HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{Payload.Length}\r\nETag: \"v1\"\r\n\r\n";
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token);
+                        await ns.WriteAsync(Payload.AsMemory(start, length), _cts.Token);
+                    }
+                }
+                catch
+                {
+                    // Client closed the connection.
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            await _acceptLoop;
+            _cts.Dispose();
+        }
+    }
 }
