@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Net;
 using System.Net.Http.Headers;
@@ -67,6 +68,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
     private readonly IHttpTransport _transport;
     private readonly HttpClient? _ownedHttp;
     private readonly FrozenDictionary<string, RemoteHttpResolvedEntry> _entries;
+    private readonly ConcurrentDictionary<string, RemoteHttpResolvedEntry> _added = new(StringComparer.OrdinalIgnoreCase);
 
     public StoreManifest Manifest { get; }
     public HttpClientMode ClientMode => _transport.Mode;
@@ -114,6 +116,9 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             }).ToList(),
         };
     }
+
+    /// <summary>Makes a blob that appeared after the store was opened readable, or replaces what is known about one.</summary>
+    public void AddEntry(RemoteHttpResolvedEntry entry) => _added[entry.IdHex] = entry;
 
     public static HttpClientMode ParseHttpClientMode(string? value)
     {
@@ -465,7 +470,7 @@ public sealed class HttpRangeBlobStore : IBlobStore, IDisposable
             return ValueTask.FromResult(0);
         }
 
-        if (!_entries.TryGetValue(sha256Hex, out RemoteHttpResolvedEntry? entry))
+        if (!_added.TryGetValue(sha256Hex, out RemoteHttpResolvedEntry? entry) && !_entries.TryGetValue(sha256Hex, out entry))
         {
             throw new CloudStoreException(
                 CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC,

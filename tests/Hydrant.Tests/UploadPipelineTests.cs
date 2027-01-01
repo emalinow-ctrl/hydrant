@@ -187,6 +187,119 @@ public sealed class UploadPipelineTests : IDisposable
         Assert.Equal(0, _s3.OpenUploads);
     }
 
+    // Syncs big.bin, edits it, and stops the upload of the edit after two of its three parts.
+    private async Task<byte[]> StopAnEditHalfway()
+    {
+        WriteLocal("big.bin", 11 * 1024 * 1024, 20);
+        await using Rig rig = Open(parallelParts: 1);
+        await Record(rig, JournalRecordKind.Write, "big.bin");
+        Assert.Equal(1, (await rig.Pipeline.RunOnceAsync(default)).Uploaded);
+
+        byte[] edit = WriteLocal("big.bin", 11 * 1024 * 1024, 21, minuteOffset: 1);
+        await Record(rig, JournalRecordKind.Write, "big.bin");
+        _s3.FailPartsAfter = _s3.PartRequests + 2;
+        Assert.Equal(1, (await rig.Pipeline.RunOnceAsync(default)).Failed);
+        _s3.FailPartsAfter = int.MaxValue;
+        Assert.Equal(1, _s3.OpenUploads);
+        return edit;
+    }
+
+    [Theory]
+    [InlineData("nothing", 1)]
+    [InlineData("object deleted", 4)] // the last part, then all three for the new object
+    [InlineData("upload expired", 3)]
+    public async Task AnInterruptedEditIsSentWhateverHappenedOnTheServer(string meanwhile, int partsSent)
+    {
+        byte[] edit = await StopAnEditHalfway();
+        if (meanwhile == "object deleted") _s3.Delete("big.bin");
+        if (meanwhile == "upload expired") _s3.DropUploads();
+
+        int before = _s3.PartRequests;
+        await using Rig rig = Open(parallelParts: 1);
+        UploadRunResult r = await rig.Pipeline.RunOnceAsync(default);
+        Assert.Equal((1, 0, 0, true), (r.Uploaded, r.Failed, r.Conflicts, r.Checkpointed));
+        Assert.Equal(["big.bin"], _s3.Keys);
+        Assert.Equal(edit, _s3.Get("big.bin"));
+        Assert.Equal((partsSent, 0), (_s3.PartRequests - before, _s3.OpenUploads));
+    }
+
+    [Fact]
+    public async Task AnInterruptedEditIsSentAfterAPullSawTheObjectDeleted()
+    {
+        byte[] edit = await StopAnEditHalfway();
+        _s3.Delete("big.bin");
+        await using Rig rig = Open(parallelParts: 1);
+        await using var engine = new SyncEngine(rig.Journal, _store, _store, rig.State, _root, new UploadPipelineOptions { PartSize = 5 * 1024 * 1024 });
+        SyncRunResult r = await engine.RunOnceAsync(default);
+        Assert.Equal((1, 0, 0), (r.Push.Uploaded, r.Push.Failed, r.Push.Conflicts));
+        Assert.Equal(["big.bin"], _s3.Keys);
+        Assert.Equal(edit, _s3.Get("big.bin"));
+        Assert.Equal(0, _s3.OpenUploads);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TwoConflictsOnOneFileInTheSameSecondKeepBothCopies(bool pullFirst)
+    {
+        await using Rig rig = Open(); // its clock stands still
+        await using var engine = new SyncEngine(rig.Journal, _store, _store, rig.State, _root, new UploadPipelineOptions { DeviceName = "laptop", UtcNow = () => Clock });
+        WriteLocal("a.txt", 100, 30);
+        await Record(rig, JournalRecordKind.Write, "a.txt");
+        await engine.RunOnceAsync(default);
+
+        var edits = new List<byte[]>();
+        for (int i = 1; i <= 2; i++)
+        {
+            edits.Add(WriteLocal("a.txt", 100, 30 + i, minuteOffset: i));
+            await Record(rig, JournalRecordKind.Write, "a.txt");
+            _s3.Put("a.txt", [(byte)i]);
+            SyncRunResult r = await (pullFirst ? engine.RunOnceAsync(default) : engine.PushOnceAsync(default));
+            Assert.Equal((0, 0, 1), (r.Pull.Failed, r.Push.Failed, r.Pull.Conflicts + r.Push.Conflicts));
+            await engine.RunOnceAsync(default);
+        }
+
+        string[] copies = [.. _s3.Keys.Where(k => k.StartsWith("a.conflict-laptop-", StringComparison.Ordinal))];
+        Assert.Equal(edits, copies.Select(k => _s3.Get(k)!));
+        Assert.Equal(edits, copies.Select(k => File.ReadAllBytes(Path.Combine(_root, k))));
+        Assert.Equal(new byte[] { 2 }, File.ReadAllBytes(Path.Combine(_root, "a.txt")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnInterruptedEditNeverReplacesANewerVersion(bool pullFirst)
+    {
+        byte[] edit = await StopAnEditHalfway();
+        byte[] theirs = [1, 2, 3];
+        _s3.Put("big.bin", theirs);
+        await using Rig rig = Open(parallelParts: 1);
+        await using var engine = new SyncEngine(rig.Journal, _store, _store, rig.State, _root, new UploadPipelineOptions { PartSize = 5 * 1024 * 1024, DeviceName = "laptop" });
+        await (pullFirst ? engine.RunOnceAsync(default) : engine.PushOnceAsync(default));
+        await engine.RunOnceAsync(default);
+        Assert.Equal(theirs, _s3.Get("big.bin"));
+        string copy = Assert.Single(_s3.Keys, k => k.StartsWith("big.conflict-laptop-", StringComparison.Ordinal));
+        Assert.Equal(edit, _s3.Get(copy));
+        Assert.Equal(theirs, File.ReadAllBytes(Path.Combine(_root, "big.bin")));
+        Assert.Equal(edit, File.ReadAllBytes(Path.Combine(_root, copy)));
+    }
+
+    [Fact]
+    public async Task ASmallEditOfAnObjectDeletedMeanwhileIsSentUnderItsOwnName()
+    {
+        await using Rig rig = Open();
+        WriteLocal("a.txt", 100, 22);
+        await Record(rig, JournalRecordKind.Write, "a.txt");
+        await rig.Pipeline.RunOnceAsync(default);
+        _s3.Delete("a.txt");
+        byte[] edit = WriteLocal("a.txt", 100, 23, minuteOffset: 1);
+        await Record(rig, JournalRecordKind.Write, "a.txt");
+        UploadRunResult r = await rig.Pipeline.RunOnceAsync(default);
+        Assert.Equal((1, 0, 0), (r.Uploaded, r.Failed, r.Conflicts));
+        Assert.Equal(["a.txt"], _s3.Keys);
+        Assert.Equal(edit, _s3.Get("a.txt"));
+    }
+
     [Fact]
     public async Task AFileChangedSinceTheInterruptedUploadStartsOver()
     {

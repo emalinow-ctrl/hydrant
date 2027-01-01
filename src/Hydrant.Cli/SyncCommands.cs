@@ -15,7 +15,7 @@ internal static class SyncCommands
     public static void PrintUsage()
     {
         Console.WriteLine("  hydrant sync <localDir> <endpointUrl> <bucket> --journal DIR [--prefix p/] [--region r] [--access-key K] [--secret-key S]");
-        Console.WriteLine("               [--once] [--rescan] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 32] [--pipe hydrant-sync]");
+        Console.WriteLine("               [--once] [--allow-empty] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 32] [--pipe hydrant-sync]");
         Console.WriteLine("  hydrant conflicts [list|keep-local|keep-remote|keep-both] [id] [--pipe hydrant-sync | --journal DIR --root DIR] [--all]");
         Console.WriteLine("  hydrant subscribe [--pipe hydrant-sync]");
     }
@@ -46,14 +46,13 @@ internal static class SyncCommands
             Console.Error.WriteLine("Missing S3 credentials. Pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY.");
             return 1;
         }
-        Directory.CreateDirectory(root);
-
         var options = new UploadPipelineOptions
         {
             DeviceName = Program.GetStringOption(args, "--device", Environment.MachineName),
             MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 32), 1, 128),
             MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 8), 1, 16),
             MaxBufferedBytes = Math.Clamp(Program.GetIntOption(args, "--max-buffer-mb", 32), 8, 4096) * 1024L * 1024,
+            AllowEmptyFolder = Program.HasFlag(args, "--allow-empty"),
         };
 
         using S3MutableStore store = S3MutableStore.Create(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken);
@@ -69,16 +68,24 @@ internal static class SyncCommands
         ConflictRegistry conflicts = ConflictRegistry.Open(journalDir);
         try
         {
-            if (Program.HasFlag(args, "--rescan") || state.Count == 0)
+            // Every start compares the folder with the last sync, so changes made while nothing was running are sent. A
+            // missing file then counts as deleted, and a folder that was moved away or is not mounted looks entirely deleted.
+            bool missing = !Directory.Exists(root);
+            if (state.Count > 0 && (missing || (!options.AllowEmptyFolder && UploadPipeline.IsEmpty(root))))
             {
-                Rescan(journal);
+                Console.Error.WriteLine(
+                    $"'{root}' {(missing ? "is missing" : "has no files")}, but {state.Count} file(s) were synced there before. Not starting, because that would delete them from the bucket. " +
+                    $"Put the folder back, or use a new --journal folder to download everything again.{(missing ? string.Empty : " If you did delete them all, pass --allow-empty.")}");
+                return 2;
             }
+            Directory.CreateDirectory(root);
 
             var engine = new SyncEngine(journal, store, store, state, root, options);
             engine.Progress += e => conflicts.Record(e, DateTime.UtcNow);
 
             if (Program.HasFlag(args, "--once"))
             {
+                Rescan(journal);
                 engine.Progress += PrintEvent;
                 var sw = Stopwatch.StartNew();
                 SyncRunResult r = engine.RunOnceAsync(default).GetAwaiter().GetResult();
@@ -113,6 +120,7 @@ internal static class SyncCommands
         string pipe = Program.GetStringOption(args, "--pipe", DefaultPipeName);
         using var stop = new ManualResetEventSlim();
         using var watcher = new FolderChangeWatcher(root, journal);
+        Rescan(journal); // After the watcher is on, so nothing falls between the two.
         var host = new SyncControlHost(root, journal, engine, conflicts, stop);
         using var server = new ControlPlaneServer(host, pipe);
 
@@ -359,15 +367,23 @@ internal sealed class SyncControlHost(string root, ISyncJournal journal, SyncEng
 /// Turns file system notifications for a plain folder into journal records. If the watcher's buffer overflows,
 /// a rescan is recorded instead, so nothing is missed.
 /// </summary>
+/// <param name="root">The folder to watch.</param>
+/// <param name="journal">Where changes are recorded.</param>
+/// <param name="ignore">Files whose writes are not changes to send, such as placeholders Hydrant itself updated.</param>
+/// <param name="recorded">Called after a change is in the journal.</param>
 internal sealed class FolderChangeWatcher : IDisposable
 {
     private readonly FileSystemWatcher _watcher;
     private readonly string _root;
     private readonly ISyncJournal _journal;
+    private readonly Func<string, bool>? _ignore;
+    private readonly Action? _recorded;
 
-    public FolderChangeWatcher(string root, ISyncJournal journal)
+    public FolderChangeWatcher(string root, ISyncJournal journal, Func<string, bool>? ignore = null, Action? recorded = null)
     {
         _root = root;
+        _ignore = ignore;
+        _recorded = recorded;
         _journal = journal;
         _watcher = new FileSystemWatcher(root)
         {
@@ -391,9 +407,17 @@ internal sealed class FolderChangeWatcher : IDisposable
         {
             rel = string.Empty;
         }
+        if (kind == JournalRecordKind.Write && _ignore is not null && _ignore(rel))
+        {
+            return;
+        }
         // Fire and forget: the journal groups concurrent appends, and a failure here is caught by the next rescan.
         _ = _journal.AppendAsync(new JournalRecord(0, kind, rel, other, RemoteVersion.None, "watch", DateTime.UtcNow.Ticks), default).AsTask()
-            .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            .ContinueWith(t =>
+            {
+                _ = t.Exception;
+                _recorded?.Invoke();
+            }, TaskContinuationOptions.ExecuteSynchronously);
     }
 
     public void Dispose() => _watcher.Dispose();
