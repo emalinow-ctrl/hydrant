@@ -568,6 +568,27 @@ public sealed class RawHttpRangeClientTests
         }
 
         Assert.Equal([(40L * block, 2L * Kb64), (0L, 64L * block)], server.Ranges);
+        Assert.Equal([1, 2], server.ConnectionOfRange); // a used connection would stream slower
+    }
+
+    [Fact]
+    public async Task DistantLargeReadReusesTheConnectionUsedLast()
+    {
+        const int block = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * block, delayMs: 40);
+        using var raw = new RawHttpRangeClient();
+        await Task.WhenAll(
+            Task.Run(() => server.AssertRead(raw, 20 * block, Kb64)),
+            Task.Run(() => server.AssertRead(raw, 30 * block, Kb64)));
+
+        for (int i = 0; i < 4; i++)
+        {
+            server.AssertRead(raw, (40 + 4 * i) * block, block);
+        }
+
+        // An idle connection has to ramp up again, so the reads must not take turns on the two.
+        Assert.Equal(2, server.Connections);
+        Assert.Single(server.ConnectionOfRange.Skip(2).Distinct());
     }
 
     [Fact]
@@ -616,6 +637,7 @@ public sealed class RawHttpRangeClientTests
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _cts = new();
         private readonly List<(long Start, long Length)> _ranges = [];
+        private readonly List<int> _connectionOfRange = [];
         private readonly Task _acceptLoop;
         private readonly Uri _url;
         private readonly int _delayMs;
@@ -642,6 +664,12 @@ public sealed class RawHttpRangeClientTests
             get { lock (_ranges) { return [.. _ranges]; } }
         }
 
+        /// <summary>Which connection carried each range, numbered from 1.</summary>
+        public int[] ConnectionOfRange
+        {
+            get { lock (_ranges) { return [.. _connectionOfRange]; } }
+        }
+
         public void AssertRead(RawHttpRangeClient raw, long offset, int length)
         {
             byte[] dst = new byte[length];
@@ -656,12 +684,12 @@ public sealed class RawHttpRangeClientTests
                 TcpClient client;
                 try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
                 catch { return; }
-                Interlocked.Increment(ref _connections);
-                _ = Task.Run(() => ServeAsync(client));
+                int id = Interlocked.Increment(ref _connections);
+                _ = Task.Run(() => ServeAsync(client, id));
             }
         }
 
-        private async Task ServeAsync(TcpClient client)
+        private async Task ServeAsync(TcpClient client, int id)
         {
             using (client)
             {
@@ -678,7 +706,7 @@ public sealed class RawHttpRangeClientTests
                         int start = int.Parse(parts[0]);
                         int end = (int)Math.Min(Payload.Length - 1, long.Parse(parts[1]));
                         int length = end - start + 1;
-                        lock (_ranges) { _ranges.Add((start, length)); }
+                        lock (_ranges) { _ranges.Add((start, length)); _connectionOfRange.Add(id); }
                         if (_delayMs > 0) await Task.Delay(_delayMs, _cts.Token);
                         string hdr = $"HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{Payload.Length}\r\nETag: \"v1\"\r\n\r\n";
                         await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token);
