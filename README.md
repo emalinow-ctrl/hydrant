@@ -106,7 +106,7 @@ On a simulated 40 ms cloud WAN link, Hydrant streams 1 GB 4K MP4 video at **`72.
 | Google Drive folder or root | `mount-gdrive` | File list via Drive API v3 (OAuth2 device flow or token) |
 | Remote `.zip` / ZIP64 | `mount-zip` | The archive's index, about 65 KB |
 | `.tar`, local or remote | `mount-tar` | Headers |
-| S3, Cloudflare R2, MinIO | `mount-s3` | The object list |
+| S3, Cloudflare R2 ([guide](docs/guides/cloudflare-r2.md)), Backblaze B2 ([guide](docs/guides/backblaze-b2.md)), MinIO | `mount-s3` | The object list |
 | Encrypted Hydrant container | `mount-pq` | The container header |
 
 Several mounts can run in one background process (`hydrant daemon`), and Hydrant can also run as a Windows service. Run `hydrant.exe` with no arguments for every command.
