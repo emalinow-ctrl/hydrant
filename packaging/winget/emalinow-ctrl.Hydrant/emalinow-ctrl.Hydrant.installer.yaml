@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: emalinow-ctrl.Hydrant
-PackageVersion: 0.9.0
+PackageVersion: 0.10.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -8,7 +8,10 @@ NestedInstallerFiles:
     PortableCommandAlias: hydrant
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/emalinow-ctrl/hydrant/releases/download/v0.9.0/hydrant-0.9.0-win-x64.zip
-    InstallerSha256: 5CCB83A685E0200749D6B5590B8481305C78C51164A23597F5AD304F8A198CAA
+    InstallerUrl: https://github.com/emalinow-ctrl/hydrant/releases/download/v0.10.0/hydrant-v0.10.0-win-x64.zip
+    InstallerSha256: 78C6A012825C077F619576C31A753C8D97BBE98FD3AEBB42EE5B2637FA331BBA
+  - Architecture: arm64
+    InstallerUrl: https://github.com/emalinow-ctrl/hydrant/releases/download/v0.10.0/hydrant-v0.10.0-win-arm64.zip
+    InstallerSha256: 8914D3561DD626F39D8FC8E476846B9BAFCDC832884B7D4C224F9B09675F9223
 ManifestType: installer
 ManifestVersion: 1.6.0

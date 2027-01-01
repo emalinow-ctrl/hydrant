@@ -1,0 +1,31 @@
+{
+    "version": "0.10.0",
+    "description": "See cloud storage (S3, Hugging Face, web files) as a normal Windows folder, and open big files without downloading them first.",
+    "homepage": "https://github.com/emalinow-ctrl/hydrant",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/emalinow-ctrl/hydrant/releases/download/v0.10.0/hydrant-v0.10.0-win-x64.zip",
+            "hash": "78c6a012825c077f619576c31a753c8d97bbe98fd3aebb42ee5b2637fa331bba"
+        },
+        "arm64": {
+            "url": "https://github.com/emalinow-ctrl/hydrant/releases/download/v0.10.0/hydrant-v0.10.0-win-arm64.zip",
+            "hash": "8914d3561dd626f39d8fc8e476846b9bafcdc832884b7d4c224f9b09675f9223"
+        }
+    },
+    "bin": "hydrant.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/emalinow-ctrl/hydrant/releases/download/v$version/hydrant-v$version-win-x64.zip"
+            },
+            "arm64": {
+                "url": "https://github.com/emalinow-ctrl/hydrant/releases/download/v$version/hydrant-v$version-win-arm64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}
