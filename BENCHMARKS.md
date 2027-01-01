@@ -144,7 +144,7 @@ A second Windows 11 PC (build 26300, `cldflt.sys` 10.0.26100.10248, the same Ryz
 
 Over a real 74 ms link (about 7 MB/s), that open took **14.3 s** for a 64 MB file and **91.2 s** for a 512 MB file.
 
-**`--streaming` stalled.** Every open stalled for more than 6 s, when the test gave up. Opens that were left to finish took about 60 or 121 s, in steps of Windows' 60 s cloud-file timeout, although Hydrant had sent every byte within milliseconds. While streaming opens were stuck, opens on other mounts could stall too.
+**`--streaming` stalled in 0.9.0.** This is fixed in 0.10.0; see [the fix](#the---streaming-stall-and-its-fix) below. Every open in this test stalled for more than 6 s, when the test gave up. Opens that were left to finish took about 60 or 121 s, in steps of Windows' 60 s cloud-file timeout, although Hydrant had sent every byte within milliseconds. While streaming opens were stuck, opens on other mounts could stall too.
 
 | 4 MB files with new contents | Opens | Stalled more than 6 s |
 |---|---:|---:|
@@ -170,6 +170,28 @@ In the excluded folder, `compare.ps1` (one run, 2 GB file) was back to on-demand
 | Hydrant `--streaming` | 68 | 1.0 | 20.5 | 884.6 | 798.5 | 0 |
 
 **An exclusion isn't a safe fix for `partial`.** Defender's whole-file fetch also hides the kernel's odd-offset bug. Under `--policy partial`, `odd-offset-check.ps1` passed 200 of 200 in the scanned folder and 45 of 200 in the excluded one, where 263 reads did not match the source and 32 failed with Win32 `327` or `379`. So a pass with Defender on doesn't mean Windows has fixed the bug; this build still has it. `hydrant doctor` and every mount now warn when Defender will scan the folder.
+
+#### The `--streaming` stall and its fix
+
+The stall depends on how the program opens the file. Opens that pass `SECURITY_SQOS_PRESENT` to `CreateFileW` stalled, and .NET's `FileStream` always passes it. The same opens of 4 MB files without that flag took 7 to 45 ms. Chunk size, transfer order, sending the data twice, sending it later and `ACK_DATA` made no difference.
+
+What does help is a second handle on the file, held open by Hydrant while it sends the data. Without Defender that would be a bad trade: `cldflt.sys` then keeps the data on disk, and random reads fell from about 270 to 47 MB/s. With Defender scanning there is nothing to lose, because the open puts the whole file on disk either way. So Hydrant holds the handle only while Defender scans the folder, or might. It checks again at most once a second, because Defender can turn itself back on.
+
+Same PC as above, Defender on, files with new random contents, opened with `FileStream`:
+
+| `--streaming` opens | Opens | Stalled |
+|---|---:|---:|
+| Before, commit `70a5f6f` | 9 | **9** |
+| After: 4 MB files, all three policies, one at a time and 8 at once | 50 | 0 |
+| After: 5 KB, 64 KB, 16 MB and 256 MB files | 23 | 0 |
+| After: 8 MB files, most with parts already on disk | 10 | 0 |
+| After: the `mount-http` test that stalled 20 of 20 on 0.9.0 | 12 | 0 |
+
+The median open of a 4 MB file took 15 ms. With Defender off, speed and disk use were the same as before within run-to-run noise (12 alternating rounds, 512 MB file).
+
+- **While Defender scans the folder, `--streaming` saves no disk space.** Each file you open is downloaded and kept, as without the option.
+- **An excluded folder still streams**, but only an administrator can read Defender's exclusions. If Hydrant runs without admin rights it assumes the folder is scanned. Pass `--force-streaming` if you know it is excluded. In a scanned folder that option brings the stall back.
+- **Not tested:** other antivirus products, and Defender being switched on during a mount (covered by a unit test only).
 
 **SSH and background logons can't read a mount.** Over SSH with a key, every read failed with Win32 `395` (access to the cloud file is denied) under `auto`, `partial` and `progressive --streaming`. A scheduled task that runs without a stored password (S4U) failed the same way under `auto`, the only policy tried there. The same commands worked from the desktop session, with or without admin rights.
 

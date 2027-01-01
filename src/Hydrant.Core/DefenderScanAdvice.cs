@@ -19,9 +19,42 @@ public enum DefenderScanState
 }
 
 /// <summary>
+/// The current scan state of a mounted folder, checked again at most once a second. Defender can turn
+/// itself back on, and an exclusion can be added or removed, while the folder is mounted.
+/// </summary>
+public sealed class DefenderScanWatch(Func<DefenderScanState> check, TimeProvider? time = null)
+{
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+    private readonly Lock _sync = new();
+    private DefenderScanState _state;
+    private long _checkedAt;
+    private bool _checked;
+
+    public DefenderScanState State
+    {
+        get
+        {
+            lock (_sync)
+            {
+                if (!_checked || _time.GetElapsedTime(_checkedAt) >= TimeSpan.FromSeconds(1))
+                {
+                    _state = check();
+                    _checkedAt = _time.GetTimestamp();
+                    _checked = true;
+                }
+                return _state;
+            }
+        }
+    }
+
+    /// <summary>True when Defender scans the folder, or when that can't be ruled out.</summary>
+    public bool MayScan => State is DefenderScanState.Scanned or DefenderScanState.ScannedUnlessExcluded;
+}
+
+/// <summary>
 /// Explains what Defender's on-open scan does to a mount. The scan reads the whole placeholder, so
-/// opening a file downloads all of it, and with <c>--streaming</c> the open stalls for 60 seconds or
-/// more. See "With Microsoft Defender on" in BENCHMARKS.md for the measurements.
+/// opening a file downloads all of it and keeps it on disk, even with <c>--streaming</c>. See
+/// "With Microsoft Defender on" in BENCHMARKS.md for the measurements.
 /// </summary>
 public static class DefenderScanAdvice
 {
@@ -40,15 +73,18 @@ public static class DefenderScanAdvice
     }
 
     /// <summary>The warning for a mount, or null when Defender won't scan it.</summary>
-    public static string? MountWarning(DefenderScanState state, bool streaming, HydrationPolicyDecision policy)
+    public static string? MountWarning(DefenderScanState state, bool streaming, bool forceStreaming, HydrationPolicyDecision policy)
     {
         if (state is DefenderScanState.Off or DefenderScanState.Excluded)
         {
             return null;
         }
 
-        string effect = streaming
-            ? "With --streaming, opening a file can hang for 60 seconds or more. Mount without --streaming to avoid that; opening a file will then download all of it."
+        string effect = forceStreaming
+            ? "With --force-streaming, opening a file can then hang for 60 seconds or more. Use --streaming to avoid that."
+            : streaming
+            ? "While it does, --streaming has no effect: opening a file downloads all of it and keeps it on disk." +
+              (state == DefenderScanState.ScannedUnlessExcluded ? " If the folder is excluded, pass --force-streaming to stream anyway." : "")
             : "Opening a file will download all of it, even if the program reads only a small part.";
         return $"{Subject(state)} {effect} {ExclusionRisk(policy.OddOffsetReadsSafe)}";
     }
@@ -57,7 +93,7 @@ public static class DefenderScanAdvice
     public static string? DoctorWarning(DefenderScanState state) =>
         state is DefenderScanState.Off or DefenderScanState.Excluded
             ? null
-            : $"{Subject(state)} Opening a file on a mount here will download all of it, and with --streaming the open can hang for 60 seconds or more. {ExclusionRisk(false)}";
+            : $"{Subject(state)} Opening a file on a mount here will download all of it and keep it on disk, even with --streaming. {ExclusionRisk(false)}";
 
     private static string Subject(DefenderScanState state) =>
         state == DefenderScanState.Scanned

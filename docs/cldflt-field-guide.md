@@ -181,6 +181,8 @@ Adding `CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED` (`hydrant mount-http --s
 
 **Trade-off:** Use `STREAMING_ALLOWED` for read-only streaming, media, ML dataset loading, and analytics where zero disk footprint and maximum read speed matter. Omit it when you want hydrated byte ranges to persist on NTFS across cache eviction and remounts (inspectable with `CfGetPlaceholderRangeInfo` / `hydrant status <path> --ranges`).
 
+**With Microsoft Defender scanning the folder:** an open that passes `SECURITY_SQOS_PRESENT` (every .NET `FileStream` does) waits for the 60 s timeout, even though every `CfExecute` returned `S_OK`. Holding a second handle on the file (`FILE_READ_ATTRIBUTES` is enough) during `CfExecute` lets the open finish. It also makes `cldflt.sys` write the data to disk, so do it only when a scan is likely. See [the measurements](../BENCHMARKS.md#the---streaming-stall-and-its-fix).
+
 ---
 
 ## Trap 9: A Request Outlives Its Last Reader, but Your Answer Doesn't (`0x8007018E`, then `426` Forever)
