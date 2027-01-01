@@ -140,10 +140,13 @@ function New-LargeFile([string] $path, [int] $mb, [int] $seed) {
 }
 
 # Runs a process to completion, sampling its peak working set. Returns seconds, peak MB and the exit code.
+# Output goes through a pipe: Start-Process opens its log file write-through, which adds a disk flush per printed line.
 function Measure-Run([string] $exe, [string[]] $argList, [string] $log) {
+    $start = [Diagnostics.ProcessStartInfo]::new($exe, ($argList -join ' '))
+    $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process $exe -ArgumentList $argList -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-    $null = $p.Handle # keeps the exit code readable after the process ends
+    $p = [Diagnostics.Process]::Start($start)
+    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
     $peak = 0L
     while (-not $p.HasExited) {
         try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 } } catch { }
@@ -151,6 +154,7 @@ function Measure-Run([string] $exe, [string[]] $argList, [string] $log) {
     }
     $p.WaitForExit()
     $sw.Stop()
+    [IO.File]::WriteAllText($log, $out.Result); [IO.File]::WriteAllText("$log.err", $err.Result)
     $bench = Select-String -LiteralPath $log -Pattern 'peak_working_set_mb=([0-9.]+)' | Select-Object -Last 1
     if ($bench) { $peak = [Math]::Max($peak, [double]$bench.Matches[0].Groups[1].Value * 1MB) }
     return [pscustomobject]@{ Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); PeakMb = [Math]::Round($peak / 1MB, 1); Exit = $p.ExitCode }

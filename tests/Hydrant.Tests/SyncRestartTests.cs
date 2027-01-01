@@ -109,6 +109,7 @@ public sealed class SyncRestartTests : IDisposable
         try
         {
             await RunUntil(args, "old.txt=edited on the mount, sub/deep.txt=before, unwanted.txt=before",
+                ready: () => File.Exists(Path.Combine(_dir, "mount-journal", SyncStateStore.FileName)), // the first round is done
                 whenReady: () => File.WriteAllText(Path.Combine(mount, "old.txt"), "edited on the mount"));
             File.WriteAllText(Path.Combine(mount, "old.txt"), "edited while stopped");
             await RunUntil(args, "old.txt=edited while stopped, sub/deep.txt=before, unwanted.txt=before");
@@ -147,7 +148,7 @@ public sealed class SyncRestartTests : IDisposable
     }
 
     // Runs hydrant until the bucket holds what it should, then a little longer, and kills it.
-    private async Task RunUntil(string[] args, string want, Action? whenReady = null)
+    private async Task RunUntil(string[] args, string want, Func<bool>? ready = null, Action? whenReady = null)
     {
         using var p = new Process { StartInfo = new ProcessStartInfo(Exe, args) { RedirectStandardOutput = true, RedirectStandardError = true } };
         var said = new List<string>();
@@ -164,7 +165,7 @@ public sealed class SyncRestartTests : IDisposable
             var sw = Stopwatch.StartNew();
             if (whenReady is not null)
             {
-                while (!Said().Contains("Hydrant connected", StringComparison.Ordinal))
+                while (!Said().Contains("Hydrant connected", StringComparison.Ordinal) || ready?.Invoke() == false)
                 {
                     Assert.True(sw.Elapsed < TimeSpan.FromSeconds(20) && !p.HasExited, "No mount:\n" + Said());
                     await Task.Delay(100);
