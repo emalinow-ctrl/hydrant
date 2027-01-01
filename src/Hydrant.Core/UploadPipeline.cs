@@ -183,7 +183,7 @@ public sealed class UploadPipeline
         public readonly List<string> Errors = [];
     }
 
-    private readonly record struct StartedUpload(long Size, long WriteTicks, long PartSize, string Token);
+    private readonly record struct StartedUpload(long Size, long WriteTicks, long PartSize, string Token, RemoteVersion Replaces);
 
     private async Task<UploadRunResult> RunCoreAsync(CancellationToken cancellationToken)
     {
@@ -211,7 +211,7 @@ public sealed class UploadPipeline
                 case JournalRecordKind.RescanNeeded:
                     rescan = true;
                     break;
-                case JournalRecordKind.UploadStarted when TryParseStarted(r.Detail, out StartedUpload s):
+                case JournalRecordKind.UploadStarted when TryParseStarted(r, out StartedUpload s):
                     started[path] = s;
                     break;
                 case JournalRecordKind.Committed:
@@ -397,7 +397,15 @@ public sealed class UploadPipeline
             Precondition pre = known && !agreed!.Remote.IsNone ? Precondition.IfMatch(agreed.Remote) : Precondition.IfAbsent;
             try
             {
-                await UploadAsync(path, path, info, pre, resume, c, recordAsSynced: true, ct).ConfigureAwait(false);
+                try
+                {
+                    await UploadAsync(path, path, info, pre, resume, c, recordAsSynced: true, ct).ConfigureAwait(false);
+                }
+                catch (PreconditionFailedException gone) when (gone.Actual.IsNone && pre.Kind == PreconditionKind.MustMatch)
+                {
+                    // Changed here, deleted there: keep the edit, as the pull does, unless someone else uses the name by now.
+                    await UploadAsync(path, path, info, Precondition.IfAbsent, default, c, recordAsSynced: true, ct).ConfigureAwait(false);
+                }
                 lock (c) { c.Uploaded++; }
             }
             catch (PreconditionFailedException conflict)
@@ -453,25 +461,28 @@ public sealed class UploadPipeline
         partSize = Math.Min(partSize, caps.MaxPartSize);
         int partCount = size == 0 ? 1 : checked((int)((size + partSize - 1) / partSize));
 
-        IUploadSession session;
-        bool resumed = false;
+        IUploadSession? session = null;
         if (recordAsSynced && !string.IsNullOrEmpty(resume.Token))
         {
-            if (resume.Size == size && resume.WriteTicks == ticks && resume.PartSize == partSize)
+            // The token carries the version the upload may replace, so it is of use only while that is still the agreed one.
+            if (resume.Size == size && resume.WriteTicks == ticks && resume.PartSize == partSize && resume.Replaces == pre.Expected)
             {
-                session = await _store.ResumeUploadAsync(remotePath, resume.Token, ct).ConfigureAwait(false);
-                resumed = true;
+                try
+                {
+                    session = await _store.ResumeUploadAsync(remotePath, resume.Token, ct).ConfigureAwait(false);
+                }
+                catch (CloudStoreException ex) when (IsNotFound(ex))
+                {
+                    // Expired or aborted on the server: start over.
+                }
             }
             else
             {
                 await AbortStaleAsync(remotePath, resume.Token, ct).ConfigureAwait(false);
-                session = await _store.BeginUploadAsync(remotePath, size, pre, ct).ConfigureAwait(false);
             }
         }
-        else
-        {
-            session = await _store.BeginUploadAsync(remotePath, size, pre, ct).ConfigureAwait(false);
-        }
+        bool resumed = session is not null;
+        session ??= await _store.BeginUploadAsync(remotePath, size, pre, ct).ConfigureAwait(false);
 
         await using (session.ConfigureAwait(false))
         {
@@ -626,7 +637,10 @@ public sealed class UploadPipeline
 
     // Network trouble or a stop: keep the multipart upload so the next run sends only the missing parts.
     private static bool IsWorthResuming(Exception ex)
-        => ex is HttpRequestException or CloudStoreException or OperationCanceledException or TimeoutException;
+        => (ex is HttpRequestException or CloudStoreException or OperationCanceledException or TimeoutException) && !IsNotFound(ex);
+
+    private static bool IsNotFound(Exception ex)
+        => ex is CloudStoreException { CloudStatusCode: CloudStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC };
 
     private async Task AbortStaleAsync(string path, string token, CancellationToken ct)
     {
@@ -641,16 +655,16 @@ public sealed class UploadPipeline
         }
     }
 
-    private static bool TryParseStarted(string? detail, out StartedUpload s)
+    private static bool TryParseStarted(JournalRecord r, out StartedUpload s)
     {
         s = default;
-        string[] f = (detail ?? string.Empty).Split('|', 4);
+        string[] f = (r.Detail ?? string.Empty).Split('|', 4);
         if (f.Length == 4 &&
             long.TryParse(f[0], NumberStyles.None, CultureInfo.InvariantCulture, out long size) &&
             long.TryParse(f[1], NumberStyles.None, CultureInfo.InvariantCulture, out long ticks) &&
             long.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out long partSize) && f[3].Length > 0)
         {
-            s = new StartedUpload(size, ticks, partSize, f[3]);
+            s = new StartedUpload(size, ticks, partSize, f[3], r.Version);
             return true;
         }
         return false;

@@ -364,6 +364,12 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
     private async Task<PreconditionFailedException> PreconditionFailureAsync(string path, CancellationToken cancellationToken)
         => new(path, await StatAsync(path, cancellationToken).ConfigureAwait(false) ?? RemoteVersion.None);
 
+    // S3 answers If-Match on an object that is gone with 404 NoSuchKey, not 412.
+    private static async Task<bool> IsRefusedAsync(HttpResponseMessage resp, Precondition precondition, CancellationToken cancellationToken)
+        => resp.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict ||
+           (resp.StatusCode == HttpStatusCode.NotFound && precondition.Kind == PreconditionKind.MustMatch &&
+            TryErrorCode(await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)) == "NoSuchKey");
+
     private static async Task EnsureOkAsync(HttpResponseMessage resp, string operation, string path, CancellationToken cancellationToken)
     {
         if (resp.IsSuccessStatusCode)
@@ -457,7 +463,7 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
             SetBody(req, body);
             AddPrecondition(req, precondition);
             using HttpResponseMessage resp = await owner._http.SendAsync(req, cancellationToken).ConfigureAwait(false);
-            if (resp.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
+            if (await IsRefusedAsync(resp, precondition, cancellationToken).ConfigureAwait(false))
             {
                 throw await owner.PreconditionFailureAsync(path, cancellationToken).ConfigureAwait(false);
             }
@@ -532,7 +538,7 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
             SetBody(req, body);
             AddPrecondition(req, precondition);
             using HttpResponseMessage resp = await owner._http.SendAsync(req, cancellationToken).ConfigureAwait(false);
-            if (resp.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
+            if (await IsRefusedAsync(resp, precondition, cancellationToken).ConfigureAwait(false))
             {
                 throw await owner.PreconditionFailureAsync(path, cancellationToken).ConfigureAwait(false);
             }

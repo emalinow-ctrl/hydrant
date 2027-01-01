@@ -34,6 +34,11 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
 
     public void Put(string key, byte[] data) { lock (_gate) { _objects[key] = (data, ETag(data)); } }
 
+    public void Delete(string key) { lock (_gate) { _objects.Remove(key); } }
+
+    /// <summary>What an expiry rule for incomplete uploads does.</summary>
+    public void DropUploads() { lock (_gate) { _uploads.Clear(); } }
+
     public int OpenUploads { get { lock (_gate) { return _uploads.Count; } } }
 
     public IReadOnlyList<string> Keys { get { lock (_gate) { return [.. _objects.Keys.Order(StringComparer.Ordinal)]; } } }
@@ -94,6 +99,8 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
             bool preconditionOk = IgnorePreconditions ||
                 ((ifMatch is null || (exists && current.ETag == ifMatch)) && (ifNoneMatch != "*" || !exists));
 
+            bool matchOnMissing = !IgnorePreconditions && ifMatch is not null && !exists; // AWS answers 404, not 412
+
             if (request.Method == HttpMethod.Head)
             {
                 if (!exists) return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -135,6 +142,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
             if (request.Method == HttpMethod.Post && q.TryGetValue("uploadId", out string? doneId))
             {
                 if (!_uploads.TryGetValue(doneId, out var up)) return Error(HttpStatusCode.NotFound, "NoSuchUpload");
+                if (matchOnMissing) return Error(HttpStatusCode.NotFound, "NoSuchKey");
                 if (!preconditionOk) return Error(HttpStatusCode.PreconditionFailed, "PreconditionFailed");
                 var listed = XDocument.Parse(Encoding.UTF8.GetString(body)).Root!.Elements("Part")
                     .Select(p => (N: int.Parse(p.Element("PartNumber")!.Value), ETag: p.Element("ETag")!.Value)).ToList();
@@ -173,6 +181,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
             if (request.Method == HttpMethod.Put)
             {
                 if (Interlocked.Increment(ref PutObjectRequests) > FailPutsAfter) return Error(HttpStatusCode.ServiceUnavailable, "SlowDown");
+                if (matchOnMissing) return Error(HttpStatusCode.NotFound, "NoSuchKey");
                 if (!preconditionOk) return Error(HttpStatusCode.PreconditionFailed, "PreconditionFailed");
                 string etag = ETag(body);
                 _objects[key] = (body, etag);
