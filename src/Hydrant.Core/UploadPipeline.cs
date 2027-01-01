@@ -28,17 +28,71 @@ public sealed record UploadPipelineOptions
     /// </summary>
     public Func<string, bool>? IsInSync { get; init; }
 
-    /// <summary>Called after each commit so the host can mark the placeholder in sync. Must not throw.</summary>
-    public Action<string, RemoteVersion>? OnCommitted { get; init; }
+    /// <summary>
+    /// Host check that a file is an unmodified placeholder of exactly this remote version. Without it, an
+    /// <see cref="IsInSync"/> file of the right size is taken to be one.
+    /// </summary>
+    public Func<string, RemoteVersion, bool>? IsPlaceholderOf { get; init; }
 
     /// <summary>
-    /// Host hook for a remote change: turn the local file into a placeholder of the new version instead of
-    /// downloading it. Returns false to fall back to a download.
+    /// Leaves a changed file alone while a program has it open for writing, and uploads it in a round after it is closed.
     /// </summary>
-    public Func<string, RemoteVersion, CancellationToken, Task<bool>>? UpdatePlaceholder { get; init; }
+    public bool WaitForClose { get; init; }
+
+    /// <summary>
+    /// Whether a rescan takes a missing file as deleted here. False on a mount, where its placeholder may just not be
+    /// there; a delete reported on its own always counts.
+    /// </summary>
+    public bool RescanFindsDeletes { get; init; } = true;
+
+    /// <summary>Lets a rescan of a folder with no files in it delete everything that was synced from it.</summary>
+    public bool AllowEmptyFolder { get; init; }
+
+    /// <summary>
+    /// Clear up what an earlier process left in the folder when it died in the middle of a pull. This lists every folder.
+    /// </summary>
+    public bool CleanUpAtStart { get; init; } = true;
+
+    /// <summary>
+    /// Host counter that moves whenever a file is written, read just before an upload reads the file, so
+    /// <see cref="OnSynced"/> can tell whether the file changed since. 0 means unknown.
+    /// </summary>
+    public Func<string, long>? ReadChangeCounter { get; init; }
+
+    /// <summary>
+    /// Called when a local file and the remote reach a new agreed version by upload, rename or download, so the host can
+    /// mark the file in sync. The last argument is the <see cref="ReadChangeCounter"/> value the synced bytes were read
+    /// at, or 0. The file may have been edited since: the host must check before marking it. Must not throw.
+    /// </summary>
+    public Action<string, SyncedFile, long>? OnSynced { get; init; }
+
+    /// <summary>Host hook for a remote change; see <see cref="UpdatePlaceholderHook"/>.</summary>
+    public UpdatePlaceholderHook? UpdatePlaceholder { get; init; }
 
     public Func<DateTime> UtcNow { get; init; } = static () => DateTime.UtcNow;
 }
+
+/// <summary>A file's size and last-write time, which is how sync tells whether it changed.</summary>
+public readonly record struct LocalStamp(long Size, long WriteTicks);
+
+public enum PlaceholderUpdate : byte
+{
+    /// <summary>The file is now a placeholder of the new version.</summary>
+    Updated,
+
+    /// <summary>The file changed or is open. Leave it; the next round looks again.</summary>
+    Busy,
+
+    /// <summary>The file cannot become a placeholder of this version; download it instead.</summary>
+    Unsupported,
+}
+
+/// <summary>
+/// Turns the local file into a placeholder of <paramref name="remote"/> without downloading it, but only if it is
+/// unmodified and still at <paramref name="expected"/> (null: no file there), checked while nobody else can write to it.
+/// <paramref name="placed"/> is what the host set, not what it read back, so a later edit still shows as one.
+/// </summary>
+public delegate PlaceholderUpdate UpdatePlaceholderHook(string path, RemoteVersion remote, LocalStamp? expected, out LocalStamp placed);
 
 public enum SyncEventKind : byte
 {
@@ -124,7 +178,7 @@ public sealed class UploadPipeline
 
     private sealed class RunCounters
     {
-        public int Uploaded, Deleted, Renamed, Skipped, Conflicts, Failed;
+        public int Uploaded, Deleted, Renamed, Skipped, Conflicts, Failed, Waiting;
         public long Bytes;
         public readonly List<string> Errors = [];
     }
@@ -170,6 +224,7 @@ public sealed class UploadPipeline
             }
         }
 
+        CheckFolder(_root, _state, rescan, _options);
         var counters = new RunCounters();
 
         // 2. Renames first, in order, so a moved file is copied on the server instead of sent again.
@@ -186,7 +241,12 @@ public sealed class UploadPipeline
         }
         if (rescan)
         {
+            var reported = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
             ExpandPath(string.Empty, files);
+            if (!_options.RescanFindsDeletes)
+            {
+                files.RemoveWhere(f => !reported.Contains(f) && !File.Exists(LocalPath(f)));
+            }
         }
 
         using var gate = new SemaphoreSlim(Math.Max(1, _options.MaxParallelFiles));
@@ -211,7 +271,7 @@ public sealed class UploadPipeline
 
         _state.Save();
         bool checkpointed = false;
-        if (counters.Failed == 0 && last > 0)
+        if (counters.Failed == 0 && counters.Waiting == 0 && last > 0)
         {
             await _journal.CheckpointAsync(last, cancellationToken).ConfigureAwait(false);
             checkpointed = true;
@@ -272,7 +332,7 @@ public sealed class UploadPipeline
             string? newPath = string.Equals(oldPath, from, StringComparison.OrdinalIgnoreCase) ? to
                 : oldPath.StartsWith(fromPrefix, StringComparison.OrdinalIgnoreCase) ? to + "/" + oldPath[fromPrefix.Length..]
                 : null;
-            if (newPath is null || !IsSafeRelative(newPath) || _state.TryGet(newPath, out _))
+            if (newPath is null || !IsSyncablePath(newPath) || _state.TryGet(newPath, out _))
             {
                 continue;
             }
@@ -289,8 +349,9 @@ public sealed class UploadPipeline
                 await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, newPath, oldPath, moved,
                     SyncStateFolding.FormatSynced(RenameDetail, f.LocalSize, f.LocalWriteTicks, f.ContentSha256), Now()), ct).ConfigureAwait(false);
                 _state.Remove(oldPath);
-                _state.Set(newPath, f with { Remote = moved });
-                _options.OnCommitted?.Invoke(newPath, moved);
+                SyncedFile synced = f with { Remote = moved };
+                _state.Set(newPath, synced);
+                _options.OnSynced?.Invoke(newPath, synced, 0);
                 lock (c) { c.Renamed++; }
                 Raise(new SyncEvent(SyncEventKind.Renamed, oldPath, newPath, 0, null));
             }
@@ -314,7 +375,7 @@ public sealed class UploadPipeline
             var info = new FileInfo(LocalPath(path));
             if (!info.Exists)
             {
-                if (known)
+                if (known && IsMissing(_root, info.FullName))
                 {
                     await DeleteRemoteAsync(path, agreed!, c, ct).ConfigureAwait(false);
                 }
@@ -324,6 +385,12 @@ public sealed class UploadPipeline
                 (_options.IsInSync?.Invoke(path) ?? false))
             {
                 lock (c) { c.Skipped++; }
+                return;
+            }
+
+            if (_options.WaitForClose && IsOpenForWriting(info.FullName))
+            {
+                lock (c) { c.Waiting++; } // Keeps the journal records, so the next round looks again.
                 return;
             }
 
@@ -380,6 +447,7 @@ public sealed class UploadPipeline
     {
         long size = info.Length;
         long ticks = info.LastWriteTimeUtc.Ticks;
+        long counter = _options.ReadChangeCounter?.Invoke(localPath) ?? 0;
         UploadCaps caps = _store.Caps;
         long partSize = Math.Max(Math.Max(_options.PartSize, caps.MinPartSize), (size + caps.MaxParts - 1) / caps.MaxParts);
         partSize = Math.Min(partSize, caps.MaxPartSize);
@@ -533,8 +601,9 @@ public sealed class UploadPipeline
                 {
                     await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Committed, remotePath, null, version,
                         SyncStateFolding.FormatSynced(null, size, ticks, sha), Now()), ct).ConfigureAwait(false);
-                    _state.Set(remotePath, new SyncedFile(version, size, ticks, sha));
-                    _options.OnCommitted?.Invoke(remotePath, version);
+                    var synced = new SyncedFile(version, size, ticks, sha);
+                    _state.Set(remotePath, synced);
+                    _options.OnSynced?.Invoke(remotePath, synced, counter);
                 }
                 lock (c) { c.Bytes += Interlocked.Read(ref sent); }
                 Raise(new SyncEvent(SyncEventKind.Uploaded, remotePath, null, size, resumed ? "resumed" : null));
@@ -599,15 +668,87 @@ public sealed class UploadPipeline
         return $"{dir}{stem}.conflict-{safeDevice}-{utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture)}{ext}";
     }
 
-    /// <summary>False for paths sync never touches: unsafe ones and Hydrant's own partial downloads.</summary>
+    /// <summary>
+    /// Stops a round that would take an unplugged, moved or emptied folder for one whose files were all deleted.
+    /// Runs before the pull as well, which could otherwise put one file back and make the folder look used.
+    /// </summary>
+    internal static void CheckFolder(string root, SyncStateStore state, bool rescan, UploadPipelineOptions options)
+    {
+        if (state.Count == 0)
+        {
+            return;
+        }
+        if (!Directory.Exists(root))
+        {
+            throw new DirectoryNotFoundException($"'{root}' is missing, but {state.Count} file(s) were synced there before. Nothing was deleted from the bucket.");
+        }
+        if (rescan && options.RescanFindsDeletes && !options.AllowEmptyFolder && IsEmpty(root))
+        {
+            throw new IOException($"'{root}' has no files, but {state.Count} were synced there before. Nothing was deleted from the bucket.");
+        }
+    }
+
+    public static bool IsEmpty(string root) => !Directory.EnumerateFiles(root, "*",
+        new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).Any();
+
+    /// <summary>
+    /// True only when the file is certainly gone. File.Exists also says no when a folder cannot be read or a drive
+    /// fails; here those throw.
+    /// </summary>
+    internal static bool IsMissing(string root, string full)
+    {
+        try
+        {
+            return (File.GetAttributes(full) & FileAttributes.Directory) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Directory.Exists(root) ? true : throw new DirectoryNotFoundException($"'{root}' is missing.");
+        }
+    }
+
+    /// <summary>True while any program has the file open for writing. Only Windows can tell.</summary>
+    internal static bool IsOpenForWriting(string full)
+    {
+        const int SharingViolation = unchecked((int)0x80070020);
+        try
+        {
+            using var _ = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 1);
+            return false;
+        }
+        catch (IOException ex) when (ex.HResult == SharingViolation)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false; // Whatever is wrong shows up, with its reason, when the file is used.
+        }
+    }
+
+    /// <summary>False for paths sync never touches: unsafe ones and Hydrant's own files.</summary>
     internal static bool IsSyncablePath(string path)
     {
         if (!IsSafeRelative(path) || path.Length == 0)
         {
             return false;
         }
-        string name = path[(path.LastIndexOf('/') + 1)..];
-        return !(name.StartsWith(RemoteChangePuller.TempPrefix, StringComparison.Ordinal) && name.EndsWith(RemoteChangePuller.TempSuffix, StringComparison.Ordinal));
+        return !IsOwnFile(path[(path.LastIndexOf('/') + 1)..]);
+    }
+
+    /// <summary>Partial downloads, files set aside during a pull, and the object that tests a server at start.</summary>
+    internal static bool IsOwnFile(string name)
+    {
+        if (!name.StartsWith(RemoteChangePuller.TempPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        const int IdLength = 8;
+        ReadOnlySpan<char> rest = name.AsSpan(RemoteChangePuller.TempPrefix.Length);
+        return name.EndsWith(RemoteChangePuller.TempSuffix, StringComparison.Ordinal) ||
+               S3MutableStore.IsProbe(name) ||
+               (rest.Length > IdLength && rest[IdLength..].StartsWith(RemoteChangePuller.OldMarker + ".", StringComparison.Ordinal) &&
+                !rest[..IdLength].ContainsAnyExcept("0123456789abcdef"));
     }
 
     private static bool IsSafeRelative(string path)

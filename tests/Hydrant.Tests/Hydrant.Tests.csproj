@@ -14,4 +14,9 @@
     <ProjectReference Include="..\..\src\Hydrant.Core\Hydrant.Core.csproj" />
     <ProjectReference Include="..\..\src\Hydrant.Interop\Hydrant.Interop.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The CLI is a Windows executable the tests cannot reference; its placeholder code is tested on a real sync root. -->
+    <Compile Include="..\..\src\Hydrant.Cli\SyncPlaceholders.cs" Link="Cli\SyncPlaceholders.cs" />
+    <Compile Include="..\..\src\Hydrant.Cli\PendingMarks.cs" Link="Cli\PendingMarks.cs" />
+  </ItemGroup>
 </Project>

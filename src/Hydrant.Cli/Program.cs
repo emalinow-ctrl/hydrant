@@ -432,7 +432,7 @@ internal static class Program
                 {
                     string root = syncRoot;
                     startSync = (journal, dir, changes) => MountSync.Start(
-                        root, dir, journal, changes, endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, args, Console.WriteLine);
+                        root, dir, journal, changes, store, endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken, args, Console.WriteLine);
                 }
                 break;
             }
@@ -575,6 +575,8 @@ internal static class Program
                     Console.WriteLine($"Recording changes to the sync journal in '{journalDir}' (next LSN {journal.NextLsn}{torn}).");
                 }
 
+                PathSecurity.ValidateSyncRootPath(syncRoot);
+                Directory.CreateDirectory(syncRoot); // The backstop opens it, and on a first mount it is not there yet.
                 usnBackstop = UsnBackstopTimer.Start(syncRoot, Path.GetFullPath(journalDir), journal, useTui ? null : Console.WriteLine);
             }
 

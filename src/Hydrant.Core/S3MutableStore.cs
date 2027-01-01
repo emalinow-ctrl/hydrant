@@ -25,6 +25,12 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
     public const long SinglePutThreshold = 8L * 1024 * 1024;
     public const long MinPartSize = 5L * 1024 * 1024;
 
+    /// <summary>Names the object that tests conditional writes at start. Sync ignores one that a dying process left behind.</summary>
+    private const string ProbePrefix = ".hydrant-precondition-probe-";
+
+    internal static bool IsProbe(string name) => name.StartsWith(ProbePrefix, StringComparison.Ordinal) &&
+        Guid.TryParseExact(name.AsSpan(ProbePrefix.Length), "N", out _);
+
     private const string ResumePrefix = "s3-mpu:";
 
     private readonly HttpClient _http;
@@ -81,6 +87,17 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
         string encodedKey = string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
         string q = string.IsNullOrEmpty(query) ? string.Empty : "?" + query;
         return new Uri(_endpoint, $"/{Uri.EscapeDataString(_bucket)}/{encodedKey}{q}");
+    }
+
+    /// <summary>
+    /// What a mount needs to hydrate this version of an object: the id its placeholder carries, its URL, and the ETag
+    /// that every range must come from.
+    /// </summary>
+    public RemoteHttpResolvedEntry ResolveEntry(string path, RemoteVersion version)
+    {
+        string key = _prefix + path.Replace('\\', '/').TrimStart('/');
+        return new RemoteHttpResolvedEntry(S3Mount.ContentId(_bucket, key, version.Size, version.Value), path, ObjectUri(path),
+            version.Size, "\"" + version.Value.Trim('"') + "\"");
     }
 
     private string CopySource(string path)
@@ -266,28 +283,32 @@ public sealed class S3MutableStore : IMutableBlobStore, IRemoteSnapshotSource, I
     /// </summary>
     public async Task<bool> VerifyPreconditionSupportAsync(CancellationToken cancellationToken)
     {
-        string probe = ".hydrant-precondition-probe-" + Guid.NewGuid().ToString("N");
-        await using (IUploadSession first = await BeginUploadAsync(probe, 1, Precondition.IfAbsent, cancellationToken).ConfigureAwait(false))
+        string probe = ProbePrefix + Guid.NewGuid().ToString("N");
+        try
         {
-            await first.PutPartAsync(1, "1"u8.ToArray(), cancellationToken).ConfigureAwait(false);
-            await first.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        bool refused;
-        await using (IUploadSession second = await BeginUploadAsync(probe, 1, Precondition.IfAbsent, cancellationToken).ConfigureAwait(false))
-        {
+            await using (IUploadSession first = await BeginUploadAsync(probe, 1, Precondition.IfAbsent, cancellationToken).ConfigureAwait(false))
+            {
+                await first.PutPartAsync(1, "1"u8.ToArray(), cancellationToken).ConfigureAwait(false);
+                await first.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            await using IUploadSession second = await BeginUploadAsync(probe, 1, Precondition.IfAbsent, cancellationToken).ConfigureAwait(false);
             await second.PutPartAsync(1, "2"u8.ToArray(), cancellationToken).ConfigureAwait(false);
             try
             {
                 await second.CommitAsync(cancellationToken).ConfigureAwait(false);
-                refused = false;
+                return false;
             }
             catch (PreconditionFailedException)
             {
-                refused = true;
+                return true;
             }
         }
-        await DeleteAsync(probe, Precondition.Unconditional, cancellationToken).ConfigureAwait(false);
-        return refused;
+        finally
+        {
+            // Also after a failure or a stop. If this fails too, sync ignores the object that stays behind.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try { await DeleteAsync(probe, Precondition.Unconditional, limit.Token).ConfigureAwait(false); } catch (Exception) { }
+        }
     }
 
     internal static string BuildResumeToken(string uploadId, Precondition precondition)

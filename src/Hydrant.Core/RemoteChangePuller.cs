@@ -20,7 +20,7 @@ public sealed record PullRunResult(
 /// <para>With the default <see cref="KeepBothConflictResolver"/>, a file changed on both sides is kept twice: the
 /// local version moves to <c>name.conflict-&lt;device&gt;-&lt;UTC&gt;.ext</c> (and is queued for upload) and the remote
 /// version takes the original name. A local file is only replaced or deleted when it still matches the last agreed
-/// state, checked again right before the change, so an edit made during a pull is never lost.</para>
+/// state, checked again at the moment of the change, so an edit made during a pull is never lost.</para>
 /// <para>Every applied change is journaled as <see cref="JournalRecordKind.RemoteChanged"/> before the state file is
 /// saved, so a crash in between is repaired from the journal on the next run.</para>
 /// </remarks>
@@ -30,6 +30,7 @@ public sealed class RemoteChangePuller
     internal const string DeletedLocalDetail = "deleted-local";
     internal const string TempPrefix = ".hydrant-";
     internal const string TempSuffix = ".partial";
+    internal const string OldMarker = ".old";
 
     private readonly ISyncJournal _journal;
     private readonly IRemoteSnapshotSource _remote;
@@ -37,6 +38,7 @@ public sealed class RemoteChangePuller
     private readonly string _root;
     private readonly UploadPipelineOptions _options;
     private readonly IConflictResolver _resolver;
+    private bool _cleaned;
 
     public RemoteChangePuller(
         ISyncJournal journal,
@@ -71,10 +73,19 @@ public sealed class RemoteChangePuller
     public async Task<PullRunResult> RunOnceAsync(CancellationToken cancellationToken)
     {
         // Repair the state from anything journaled after its last save.
+        bool rescan = false;
         await foreach (JournalRecord r in _journal.ReplayAsync(0, cancellationToken).ConfigureAwait(false))
         {
+            rescan |= r.Kind == JournalRecordKind.RescanNeeded;
             SyncStateFolding.Apply(_state, r);
         }
+        UploadPipeline.CheckFolder(_root, _state, rescan, _options);
+
+        if (!_cleaned && _options.CleanUpAtStart)
+        {
+            await CleanUpAfterCrashAsync(cancellationToken).ConfigureAwait(false);
+        }
+        _cleaned = true;
 
         IReadOnlyList<RemoteObject> listing = await _remote.ListAsync(cancellationToken).ConfigureAwait(false);
         var c = new Counters();
@@ -125,6 +136,49 @@ public sealed class RemoteChangePuller
         }
     }
 
+    // A process that died in the middle of a pull leaves partial downloads, which are dropped, and perhaps a local file
+    // it had set aside, which goes back to its name, or beside it when the name is taken and the file is not the agreed one.
+    private async Task CleanUpAfterCrashAsync(CancellationToken ct)
+    {
+        if (!Directory.Exists(_root))
+        {
+            return;
+        }
+        var all = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (string left in Directory.EnumerateFiles(_root, TempPrefix + "*", all).ToList())
+        {
+            string file = Path.GetFileName(left);
+            if (file.Length == TempPrefix.Length + 32 + TempSuffix.Length && file.EndsWith(TempSuffix, StringComparison.Ordinal) &&
+                Guid.TryParseExact(file.AsSpan(TempPrefix.Length, 32), "N", out _))
+            {
+                TryDelete(left);
+                continue;
+            }
+            int at = file.IndexOf(OldMarker + ".", StringComparison.Ordinal);
+            if (at < 0 || !UploadPipeline.IsOwnFile(file))
+            {
+                continue;
+            }
+            string full = Path.Combine(Path.GetDirectoryName(left)!, file[(at + OldMarker.Length + 1)..]);
+            string path = IVfsHost.NormalizeRelativePath(Path.GetRelativePath(_root, full));
+            if (!File.Exists(full))
+            {
+                File.Move(left, full, overwrite: false);
+                await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Write, path, null, RemoteVersion.None, "restored", Now()), ct).ConfigureAwait(false);
+            }
+            else if (_state.TryGet(path, out SyncedFile? agreed) && Snapshot.Of(new FileInfo(left)).Matches(agreed))
+            {
+                TryDelete(left);
+            }
+            else
+            {
+                string copy = UploadPipeline.ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+                File.Move(left, LocalPath(copy), overwrite: false);
+                await RecordConflictAsync(path, copy, RemoteVersion.None, new Counters(), ct).ConfigureAwait(false);
+            }
+        }
+    }
+
     private async Task ApplyRemoteObjectAsync(string path, RemoteVersion remote, Counters c, CancellationToken ct)
     {
         bool known = _state.TryGet(path, out SyncedFile? agreed);
@@ -150,36 +204,46 @@ public sealed class RemoteChangePuller
             return;
         }
 
-        LocalChange local = !before.Exists ? LocalChange.Deleted
-            : before.Matches(agreed!) ? LocalChange.Clean
+        LocalChange local = !before.Exists && UploadPipeline.IsMissing(_root, full) ? LocalChange.Deleted
+            : before.Matches(agreed!) || IsUntouchedPlaceholder(path) ? LocalChange.Clean
             : LocalChange.Modified;
         switch (_resolver.Resolve(local, RemoteChange.Modified))
         {
             case SyncAction.PullRemote or SyncAction.RestoreFromRemote:
                 await PullAsync(path, remote, before, c, ct).ConfigureAwait(false);
                 break;
-            case SyncAction.KeepBothAsConflict:
+            case SyncAction.KeepBothAsConflict when !UploadPipeline.IsOpenForWriting(full):
                 await KeepBothAsync(path, remote, before, c, ct).ConfigureAwait(false);
                 break;
         }
     }
 
+    // A mount puts back placeholders that are missing, with a new time. They hold nothing of the user's.
+    private bool IsUntouchedPlaceholder(string path) => _options.IsInSync?.Invoke(path) ?? false;
+
     private async Task ApplyRemoteDeleteAsync(string path, SyncedFile agreed, Counters c, CancellationToken ct)
     {
         string full = LocalPath(path);
         Snapshot now = Snapshot.Of(new FileInfo(full));
-        LocalChange local = !now.Exists ? LocalChange.Deleted : now.Matches(agreed) ? LocalChange.Clean : LocalChange.Modified;
+        LocalChange local = !now.Exists && UploadPipeline.IsMissing(_root, full) ? LocalChange.Deleted : now.Matches(agreed) || IsUntouchedPlaceholder(path) ? LocalChange.Clean : LocalChange.Modified;
         switch (_resolver.Resolve(local, RemoteChange.Deleted))
         {
             case SyncAction.DropLocalRecord:
                 if (local == LocalChange.Clean)
                 {
-                    // Re-check right before deleting, so an edit made a moment ago survives.
-                    if (!Snapshot.Of(new FileInfo(full)).Matches(agreed))
+                    if (UploadPipeline.IsOpenForWriting(full))
                     {
                         return;
                     }
-                    File.Delete(full);
+                    // Checked again under a name no one else can open it by, so an edit made a moment ago survives.
+                    string old = OldPath(path);
+                    File.Move(full, old, overwrite: false);
+                    if (UploadPipeline.IsOpenForWriting(old) || Snapshot.Of(new FileInfo(old)) != now)
+                    {
+                        File.Move(old, full, overwrite: false);
+                        return;
+                    }
+                    File.Delete(old);
                     lock (c) { c.DeletedLocal++; }
                     Raise(new SyncEvent(SyncEventKind.DeletedLocal, path, null, 0, "Deleted on the remote."));
                 }
@@ -202,12 +266,24 @@ public sealed class RemoteChangePuller
 
     private async Task AdoptOrKeepBothAsync(string path, RemoteVersion remote, Snapshot before, Counters c, CancellationToken ct)
     {
-        // A placeholder the host reports as an unmodified copy of the remote is adopted as is, never downloaded.
-        if (before.Size == remote.Size && (_options.IsInSync?.Invoke(path) ?? false))
+        // An unmodified placeholder holds nothing of the user's: adopt it if it is of this version, else update it.
+        if (_options.IsInSync?.Invoke(path) ?? false)
         {
-            await RecordPulledAsync(path, remote, before.Size, before.WriteTicks, string.Empty, ct).ConfigureAwait(false);
-            lock (c) { c.Adopted++; }
-            return;
+            if (_options.IsPlaceholderOf?.Invoke(path, remote) ?? before.Size == remote.Size)
+            {
+                await RecordPulledAsync(path, remote, before.Size, before.WriteTicks, string.Empty, ct).ConfigureAwait(false);
+                lock (c) { c.Adopted++; }
+                return;
+            }
+            if (_options.UpdatePlaceholder is not null)
+            {
+                await PullAsync(path, remote, before, c, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+        if (UploadPipeline.IsOpenForWriting(LocalPath(path)))
+        {
+            return; // Moved aside or adopted once it is closed.
         }
         if (before.Size != remote.Size)
         {
@@ -222,6 +298,7 @@ public sealed class RemoteChangePuller
             if (remoteSha == localSha && Snapshot.Of(new FileInfo(LocalPath(path))) == before)
             {
                 await RecordPulledAsync(path, remote, before.Size, before.WriteTicks, localSha, ct).ConfigureAwait(false);
+                _options.OnSynced?.Invoke(path, new SyncedFile(remote, before.Size, before.WriteTicks, localSha), 0);
                 lock (c) { c.Adopted++; }
                 return;
             }
@@ -253,6 +330,11 @@ public sealed class RemoteChangePuller
     {
         string copy = UploadPipeline.ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
         File.Move(LocalPath(path), LocalPath(copy), overwrite: false);
+        await RecordConflictAsync(path, copy, remote, c, ct).ConfigureAwait(false);
+    }
+
+    private async Task RecordConflictAsync(string path, string copy, RemoteVersion remote, Counters c, CancellationToken ct)
+    {
         await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Conflict, path, copy, remote, "both-changed", Now()), ct).ConfigureAwait(false);
         await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Write, copy, null, RemoteVersion.None, "conflict-copy", Now()), ct).ConfigureAwait(false);
         lock (c) { c.Conflicts++; }
@@ -261,14 +343,25 @@ public sealed class RemoteChangePuller
 
     private async Task PullAsync(string path, RemoteVersion remote, Snapshot before, Counters c, CancellationToken ct)
     {
-        if (_options.UpdatePlaceholder is { } host && await host(path, remote, ct).ConfigureAwait(false))
+        if (_options.UpdatePlaceholder is { } host)
         {
-            // The host turned the file into a placeholder of the new version; it hydrates on first read.
-            var placed = new FileInfo(LocalPath(path));
-            await RecordPulledAsync(path, remote, placed.Length, placed.LastWriteTimeUtc.Ticks, string.Empty, ct).ConfigureAwait(false);
-            lock (c) { c.Pulled++; }
-            Raise(new SyncEvent(SyncEventKind.Pulled, path, null, 0, "placeholder"));
-            return;
+            LocalStamp? expected = before.Exists ? new LocalStamp(before.Size, before.WriteTicks) : null;
+            switch (host(path, remote, expected, out LocalStamp placed))
+            {
+                case PlaceholderUpdate.Updated:
+                    // It hydrates on first read.
+                    await RecordPulledAsync(path, remote, placed.Size, placed.WriteTicks, string.Empty, ct).ConfigureAwait(false);
+                    lock (c) { c.Pulled++; }
+                    Raise(new SyncEvent(SyncEventKind.Pulled, path, null, 0, "placeholder"));
+                    return;
+                case PlaceholderUpdate.Busy:
+                    // Nothing is recorded, so the next round sees the same remote change; an edit by then is a conflict.
+                    return;
+            }
+        }
+        if (before.Exists && UploadPipeline.IsOpenForWriting(LocalPath(path)))
+        {
+            return; // Looked at before the download, so a file kept open does not cost one every round.
         }
 
         string temp = TempPath(path);
@@ -287,15 +380,55 @@ public sealed class RemoteChangePuller
     private async Task PlaceAsync(string path, RemoteVersion remote, string temp, string sha, Snapshot expectedLocal, Counters c, CancellationToken ct)
     {
         string full = LocalPath(path);
-        if (Snapshot.Of(new FileInfo(full)) != expectedLocal)
+        // Stamped before the move: read after it, an edit made in between would be recorded as already synced.
+        Snapshot placed = Snapshot.Of(new FileInfo(temp));
+        string? old = null;
+        if (Snapshot.Of(new FileInfo(full)) is { Exists: true } now)
         {
-            await MoveLocalAsideAsync(path, remote, c, ct).ConfigureAwait(false);
+            if (now == expectedLocal)
+            {
+                // Checked again under its new name, where no one else can open it by path to edit it.
+                old = OldPath(path);
+                File.Move(full, old, overwrite: false);
+            }
+            else
+            {
+                await MoveLocalAsideAsync(path, remote, c, ct).ConfigureAwait(false);
+            }
         }
-        File.Move(temp, full, overwrite: true);
-        var placed = new FileInfo(full);
-        await RecordPulledAsync(path, remote, placed.Length, placed.LastWriteTimeUtc.Ticks, sha, ct).ConfigureAwait(false);
+        try
+        {
+            File.Move(temp, full, overwrite: false);
+        }
+        catch when (old is not null && !File.Exists(full))
+        {
+            File.Move(old, full, overwrite: false);
+            throw;
+        }
+        finally
+        {
+            if (old is not null && File.Exists(old))
+            {
+                await DropOldVersionAsync(path, old, expectedLocal, remote, c, ct).ConfigureAwait(false);
+            }
+        }
+        await RecordPulledAsync(path, remote, placed.Size, placed.WriteTicks, sha, ct).ConfigureAwait(false);
+        _options.OnSynced?.Invoke(path, new SyncedFile(remote, placed.Size, placed.WriteTicks, sha), 0);
         lock (c) { c.Pulled++; }
-        Raise(new SyncEvent(SyncEventKind.Pulled, path, null, placed.Length, null));
+        Raise(new SyncEvent(SyncEventKind.Pulled, path, null, placed.Size, null));
+    }
+
+    // Deletes the replaced version, or keeps it as a conflict copy if it was edited, or still can be.
+    private async Task DropOldVersionAsync(string path, string old, Snapshot expected, RemoteVersion remote, Counters c, CancellationToken ct)
+    {
+        if (!UploadPipeline.IsOpenForWriting(old) && Snapshot.Of(new FileInfo(old)) == expected)
+        {
+            TryDelete(old);
+            return;
+        }
+        string copy = UploadPipeline.ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+        File.Move(old, LocalPath(copy), overwrite: false);
+        await RecordConflictAsync(path, copy, remote, c, ct).ConfigureAwait(false);
     }
 
     private async Task RecordPulledAsync(string path, RemoteVersion remote, long size, long ticks, string sha, CancellationToken ct)
@@ -333,6 +466,14 @@ public sealed class RemoteChangePuller
     {
         string full = LocalPath(path);
         return Path.Combine(Path.GetDirectoryName(full)!, TempPrefix + Guid.NewGuid().ToString("N") + TempSuffix);
+    }
+
+    // Where a local file waits while its replacement moves in. It holds the file's own name, so a crash cannot orphan it.
+    private string OldPath(string path)
+    {
+        string full = LocalPath(path);
+        string old = TempPrefix + Guid.NewGuid().ToString("N")[..8] + OldMarker + "." + Path.GetFileName(full);
+        return Path.Combine(Path.GetDirectoryName(full)!, old);
     }
 
     private string LocalPath(string relative) => Path.Combine(_root, relative.Replace('/', Path.DirectorySeparatorChar));
