@@ -94,7 +94,7 @@ jobs:
           $bench = @{ HydrantExe = $env:HYDRANT_EXE; S3Endpoint = $env:HYDRANT_TEST_S3; Bucket = $env:HYDRANT_TEST_BUCKET }
           $failed = 0
           if ('${{ matrix.part }}' -eq 'tests') {
-            dotnet test tests/Hydrant.Tests -c Release --filter "RealS3Tests|SyncProcessTests" --logger "console;verbosity=detailed"
+            dotnet test tests/Hydrant.Tests -c Release --filter "RealS3Tests|SyncProcessTests|SyncRestartTests" --logger "console;verbosity=detailed"
             $failed += $LASTEXITCODE
             .\scripts\bench\sync-matrix.ps1 @bench -Case bidir -Runs 1
             $failed += $LASTEXITCODE

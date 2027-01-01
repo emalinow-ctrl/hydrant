@@ -97,45 +97,6 @@ public sealed class SyncProcessTests(ITestOutputHelper output)
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
-    /// <summary>A PC restarts, files change before sync is running again, and then it starts with its usual command line.</summary>
-    [RealS3Fact]
-    public async Task ChangesMadeWhileSyncWasStoppedAreSentWhenItStartsAgain()
-    {
-        string dir = Directory.CreateTempSubdirectory("hydrant-stopped-").FullName;
-        string prefix = "stopped-" + Guid.NewGuid().ToString("N") + "/", root = Path.Combine(dir, "files");
-        Directory.CreateDirectory(root);
-        File.WriteAllText(Path.Combine(root, "old.txt"), "before");
-        File.WriteAllText(Path.Combine(root, "unwanted.txt"), "before");
-        using S3MutableStore s3 = RealS3.Open(prefix);
-
-        async Task RunUntil(Func<Task<bool>> done)
-        {
-            using var p = Process.Start(new ProcessStartInfo(Exe,
-                ["sync", root, RealS3.Endpoint, RealS3.Bucket, "--prefix", prefix, "--journal", Path.Combine(dir, "journal"), "--interval", "1", "--pipe", "hydrant-stopped-test"])
-            { RedirectStandardOutput = true, RedirectStandardError = true })!;
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-            for (var sw = Stopwatch.StartNew(); sw.Elapsed < TimeSpan.FromSeconds(10) && !await done();) await Task.Delay(200);
-            await Task.Delay(1500); // let the round finish and checkpoint
-            p.Kill();
-            await p.WaitForExitAsync();
-        }
-
-        async Task<string> Listing() => string.Join(", ", (await s3.ListAsync(default)).Select(o => $"{o.Path} ({o.Version.Size} bytes)").Order(StringComparer.Ordinal));
-
-        await RunUntil(async () => (await s3.ListAsync(default)).Count == 2);
-        Assert.Equal("old.txt (6 bytes), unwanted.txt (6 bytes)", await Listing());
-
-        File.WriteAllText(Path.Combine(root, "old.txt"), "edited while stopped");
-        File.WriteAllText(Path.Combine(root, "new.txt"), "new");
-        File.Delete(Path.Combine(root, "unwanted.txt"));
-        const string want = "new.txt (3 bytes), old.txt (20 bytes)";
-        await RunUntil(async () => await Listing() == want);
-        string got = await Listing();
-        Directory.Delete(dir, true);
-        Assert.Equal(want, got);
-    }
-
     private static async Task<SortedDictionary<string, int>> Remote(S3MutableStore s3)
     {
         var tree = new SortedDictionary<string, int>(StringComparer.Ordinal);
