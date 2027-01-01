@@ -351,8 +351,124 @@ public sealed class RemoteChangePullerTests : IDisposable
     [Theory]
     [InlineData(".hydrant-0a1b2c3d.old.report.txt", false)]
     [InlineData("sub/.hydrant-0123456789abcdef0123456789abcdef.partial", false)]
+    [InlineData(".hydrant-precondition-probe-0123456789abcdef0123456789abcdef", false)]
+    [InlineData(".hydrant-precondition-probe-notes.txt", true)]
     [InlineData(".hydrant-settings.json", true)]
     [InlineData(".hydrant-my-notes.old.txt", true)]
     public void OnlyHydrantsOwnFilesAreSkipped(string path, bool syncable)
         => Assert.Equal(syncable, UploadPipeline.IsSyncablePath(path));
+
+    private Task Rescan() => _journal.AppendAsync(
+        new JournalRecord(0, JournalRecordKind.RescanNeeded, "", null, RemoteVersion.None, "start", Clock.Ticks), default).AsTask();
+
+    private async Task SyncThreeFiles()
+    {
+        foreach (string name in new[] { "a.txt", "sub/b.txt", "sub/c.txt" })
+        {
+            _s3.Put("root/" + name, B(name));
+        }
+        await _engine.RunOnceAsync(default);
+    }
+
+    [Fact]
+    public async Task ARescanSendsARealDelete()
+    {
+        await SyncThreeFiles();
+        File.Delete(Local("sub/b.txt"));
+        await Rescan();
+        SyncRunResult r = await _engine.RunOnceAsync(default);
+        Assert.Equal(1, r.Push.Deleted);
+        Assert.Equal(["root/a.txt", "root/sub/c.txt"], _s3.Keys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AMissingOrEmptyFolderStopsTheRoundAndDeletesNothing(bool missing)
+    {
+        await SyncThreeFiles();
+        Directory.Delete(_root, true);
+        if (!missing)
+        {
+            Directory.CreateDirectory(Local("sub"));
+        }
+        _s3.Put("root/a.txt", B("changed, so a pull would put it back"));
+        await Rescan();
+        for (int round = 0; round < 2; round++)
+        {
+            await Assert.ThrowsAnyAsync<IOException>(() => _engine.RunOnceAsync(default));
+            await Assert.ThrowsAnyAsync<IOException>(() => _engine.PushOnceAsync(default));
+        }
+        Assert.Equal(3, _s3.Keys.Count);
+        Assert.Equal(!missing, Directory.Exists(_root));
+    }
+
+    [Fact]
+    public async Task AnEmptyFolderCanBeAllowed()
+    {
+        await SyncThreeFiles();
+        Directory.Delete(Local("sub"), true);
+        File.Delete(Local("a.txt"));
+        await Rescan();
+        await using var engine = new SyncEngine(_journal, _store, _store, _state, _root, new UploadPipelineOptions { AllowEmptyFolder = true });
+        SyncRunResult r = await engine.RunOnceAsync(default);
+        Assert.Equal(3, r.Push.Deleted);
+    }
+
+    [Fact]
+    public async Task FilesInAFolderThatCannotBeReadAreNotDeleted()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        await SyncThreeFiles();
+        var sub = new DirectoryInfo(Local("sub"));
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var deny = new System.Security.AccessControl.FileSystemAccessRule(me,
+            System.Security.AccessControl.FileSystemRights.Read | System.Security.AccessControl.FileSystemRights.ExecuteFile,
+            System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+            System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Deny);
+        var acl = sub.GetAccessControl();
+        acl.AddAccessRule(deny);
+        sub.SetAccessControl(acl);
+        try
+        {
+            Assert.False(File.Exists(Local("sub/b.txt"))); // what made them look deleted
+            await Rescan();
+            SyncRunResult r = await _engine.RunOnceAsync(default);
+            Assert.Equal((0, 2, false), (r.Push.Deleted, r.Push.Failed, r.Push.Checkpointed));
+            Assert.Equal(3, _s3.Keys.Count);
+        }
+        finally
+        {
+            acl.RemoveAccessRule(deny);
+            sub.SetAccessControl(acl);
+        }
+        SyncRunResult after = await _engine.RunOnceAsync(default);
+        Assert.Equal((0, 0, 3), (after.Push.Deleted, after.Push.Failed, _s3.Keys.Count));
+    }
+
+    [Fact]
+    public async Task OnAMountARescanNeverTurnsAMissingPlaceholderIntoADelete()
+    {
+        await SyncThreeFiles();
+        File.Delete(Local("a.txt"));
+        File.Delete(Local("sub/b.txt"));
+        await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Delete, "sub/b.txt", null, RemoteVersion.None, null, 0), default);
+        await Rescan();
+        await using var engine = new SyncEngine(_journal, _store, _store, _state, _root, new UploadPipelineOptions { RescanFindsDeletes = false });
+        SyncRunResult r = await engine.RunOnceAsync(default);
+        Assert.Equal(1, r.Push.Deleted); // the one that was reported
+        Assert.Equal(["root/a.txt", "root/sub/c.txt"], _s3.Keys);
+    }
+
+    [Fact]
+    public async Task TheStartUpProbeIsRemovedEvenWhenTheCheckFails()
+    {
+        Assert.True(await _store.VerifyPreconditionSupportAsync(default));
+        _s3.FailPutsAfter = _s3.PutObjectRequests + 1; // the second write fails, with the first already stored
+        await Assert.ThrowsAnyAsync<Exception>(() => _store.VerifyPreconditionSupportAsync(default));
+        Assert.Empty(_s3.Keys);
+    }
 }

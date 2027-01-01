@@ -21,6 +21,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
     public bool IgnorePreconditions;
     public int FailPartsAfter = int.MaxValue;
     public int PutObjectRequests;
+    public int FailPutsAfter = int.MaxValue;
     public int CopyRequests;
     public int ListPageSize = 1000;
     public int ListRequests;
@@ -171,7 +172,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
 
             if (request.Method == HttpMethod.Put)
             {
-                Interlocked.Increment(ref PutObjectRequests);
+                if (Interlocked.Increment(ref PutObjectRequests) > FailPutsAfter) return Error(HttpStatusCode.ServiceUnavailable, "SlowDown");
                 if (!preconditionOk) return Error(HttpStatusCode.PreconditionFailed, "PreconditionFailed");
                 string etag = ETag(body);
                 _objects[key] = (body, etag);

@@ -21,9 +21,10 @@ every `--interval` seconds (30 by default) with a file watcher recording changes
 2. **Push.** Replays the journal to find what changed here, then uploads, renames (a server-side copy) or
    deletes on the remote. Every write is conditional on the version Hydrant last saw.
 
-At start the folder is compared with the last sync, so changes made while Hydrant was not running are sent too. If a
-folder that was synced before is now empty, for example because its drive is not mounted, sync refuses to start
-instead of deleting everything from the bucket; `--rescan` overrides that.
+At start the folder is compared with the last sync, so changes made while Hydrant was not running are sent too,
+deletes included. A file counts as deleted only when Windows says it is not there; one in a folder that cannot be read is
+reported as a failure. If the whole folder is missing or has no files, for example because its drive is not
+mounted, sync stops instead of deleting everything from the bucket. Pass `--allow-empty` if you did delete every file.
 
 Large files go up in parts of at least 8 MiB, several at a time. If Hydrant stops mid-upload, the next round
 sends only the missing parts, as long as the file hasn't changed since.

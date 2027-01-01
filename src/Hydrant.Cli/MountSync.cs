@@ -77,6 +77,7 @@ internal sealed class MountSync : IDisposable
             var options = new UploadPipelineOptions
             {
                 CleanUpAtStart = !lazyTree,
+                RescanFindsDeletes = false,
                 DeviceName = Program.GetStringOption(args, "--device", Environment.MachineName),
                 MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 32), 1, 128),
                 MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 8), 1, 16),

@@ -15,7 +15,7 @@ internal static class SyncCommands
     public static void PrintUsage()
     {
         Console.WriteLine("  hydrant sync <localDir> <endpointUrl> <bucket> --journal DIR [--prefix p/] [--region r] [--access-key K] [--secret-key S]");
-        Console.WriteLine("               [--once] [--rescan] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 32] [--pipe hydrant-sync]");
+        Console.WriteLine("               [--once] [--allow-empty] [--interval SECONDS] [--device NAME] [--parallel-files 32] [--parallel-parts 8] [--max-buffer-mb 32] [--pipe hydrant-sync]");
         Console.WriteLine("  hydrant conflicts [list|keep-local|keep-remote|keep-both] [id] [--pipe hydrant-sync | --journal DIR --root DIR] [--all]");
         Console.WriteLine("  hydrant subscribe [--pipe hydrant-sync]");
     }
@@ -46,14 +46,13 @@ internal static class SyncCommands
             Console.Error.WriteLine("Missing S3 credentials. Pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY.");
             return 1;
         }
-        Directory.CreateDirectory(root);
-
         var options = new UploadPipelineOptions
         {
             DeviceName = Program.GetStringOption(args, "--device", Environment.MachineName),
             MaxParallelFiles = Math.Clamp(Program.GetIntOption(args, "--parallel-files", 32), 1, 128),
             MaxParallelParts = Math.Clamp(Program.GetIntOption(args, "--parallel-parts", 8), 1, 16),
             MaxBufferedBytes = Math.Clamp(Program.GetIntOption(args, "--max-buffer-mb", 32), 8, 4096) * 1024L * 1024,
+            AllowEmptyFolder = Program.HasFlag(args, "--allow-empty"),
         };
 
         using S3MutableStore store = S3MutableStore.Create(endpoint, bucket, prefix, region, accessKey, secretKey, sessionToken);
@@ -71,14 +70,15 @@ internal static class SyncCommands
         {
             // Every start compares the folder with the last sync, so changes made while nothing was running are sent. A
             // missing file then counts as deleted, and a folder that was moved away or is not mounted looks entirely deleted.
-            if (state.Count > 0 && !Program.HasFlag(args, "--rescan") &&
-                !Directory.EnumerateFiles(root, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).Any())
+            bool missing = !Directory.Exists(root);
+            if (state.Count > 0 && (missing || (!options.AllowEmptyFolder && UploadPipeline.IsEmpty(root))))
             {
                 Console.Error.WriteLine(
-                    $"'{root}' is empty, but {state.Count} file(s) were synced here before. Not starting, because that would delete them from the bucket. " +
-                    "Put the folder back, use a new --journal folder to download everything again, or pass --rescan if you did delete them all.");
+                    $"'{root}' {(missing ? "is missing" : "has no files")}, but {state.Count} file(s) were synced there before. Not starting, because that would delete them from the bucket. " +
+                    $"Put the folder back, or use a new --journal folder to download everything again.{(missing ? string.Empty : " If you did delete them all, pass --allow-empty.")}");
                 return 2;
             }
+            Directory.CreateDirectory(root);
 
             var engine = new SyncEngine(journal, store, store, state, root, options);
             engine.Progress += e => conflicts.Record(e, DateTime.UtcNow);

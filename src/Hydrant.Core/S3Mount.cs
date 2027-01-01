@@ -251,7 +251,7 @@ public static class S3Mount
             string? etag = item.Elements().FirstOrDefault(e => e.Name.LocalName == "ETag")?.Value;
 
             string rel = string.IsNullOrEmpty(prefix) ? key.TrimStart('/') : key[prefix.Length..].TrimStart('/');
-            if (rel.Length == 0 || rel.StartsWith(S3MutableStore.ProbePrefix, StringComparison.Ordinal))
+            if (rel.Length == 0 || S3MutableStore.IsProbe(rel))
             {
                 continue;
             }

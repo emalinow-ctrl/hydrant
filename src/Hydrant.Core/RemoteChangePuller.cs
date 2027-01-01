@@ -73,10 +73,13 @@ public sealed class RemoteChangePuller
     public async Task<PullRunResult> RunOnceAsync(CancellationToken cancellationToken)
     {
         // Repair the state from anything journaled after its last save.
+        bool rescan = false;
         await foreach (JournalRecord r in _journal.ReplayAsync(0, cancellationToken).ConfigureAwait(false))
         {
+            rescan |= r.Kind == JournalRecordKind.RescanNeeded;
             SyncStateFolding.Apply(_state, r);
         }
+        UploadPipeline.CheckFolder(_root, _state, rescan, _options);
 
         if (!_cleaned && _options.CleanUpAtStart)
         {
@@ -201,7 +204,7 @@ public sealed class RemoteChangePuller
             return;
         }
 
-        LocalChange local = !before.Exists ? LocalChange.Deleted
+        LocalChange local = !before.Exists && UploadPipeline.IsMissing(_root, full) ? LocalChange.Deleted
             : before.Matches(agreed!) || IsUntouchedPlaceholder(path) ? LocalChange.Clean
             : LocalChange.Modified;
         switch (_resolver.Resolve(local, RemoteChange.Modified))
@@ -222,7 +225,7 @@ public sealed class RemoteChangePuller
     {
         string full = LocalPath(path);
         Snapshot now = Snapshot.Of(new FileInfo(full));
-        LocalChange local = !now.Exists ? LocalChange.Deleted : now.Matches(agreed) || IsUntouchedPlaceholder(path) ? LocalChange.Clean : LocalChange.Modified;
+        LocalChange local = !now.Exists && UploadPipeline.IsMissing(_root, full) ? LocalChange.Deleted : now.Matches(agreed) || IsUntouchedPlaceholder(path) ? LocalChange.Clean : LocalChange.Modified;
         switch (_resolver.Resolve(local, RemoteChange.Deleted))
         {
             case SyncAction.DropLocalRecord:

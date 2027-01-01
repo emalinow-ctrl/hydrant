@@ -40,6 +40,15 @@ public sealed record UploadPipelineOptions
     public bool WaitForClose { get; init; }
 
     /// <summary>
+    /// Whether a rescan takes a missing file as deleted here. False on a mount, where its placeholder may just not be
+    /// there; a delete reported on its own always counts.
+    /// </summary>
+    public bool RescanFindsDeletes { get; init; } = true;
+
+    /// <summary>Lets a rescan of a folder with no files in it delete everything that was synced from it.</summary>
+    public bool AllowEmptyFolder { get; init; }
+
+    /// <summary>
     /// Clear up what an earlier process left in the folder when it died in the middle of a pull. This lists every folder.
     /// </summary>
     public bool CleanUpAtStart { get; init; } = true;
@@ -215,6 +224,7 @@ public sealed class UploadPipeline
             }
         }
 
+        CheckFolder(_root, _state, rescan, _options);
         var counters = new RunCounters();
 
         // 2. Renames first, in order, so a moved file is copied on the server instead of sent again.
@@ -231,7 +241,12 @@ public sealed class UploadPipeline
         }
         if (rescan)
         {
+            var reported = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
             ExpandPath(string.Empty, files);
+            if (!_options.RescanFindsDeletes)
+            {
+                files.RemoveWhere(f => !reported.Contains(f) && !File.Exists(LocalPath(f)));
+            }
         }
 
         using var gate = new SemaphoreSlim(Math.Max(1, _options.MaxParallelFiles));
@@ -360,7 +375,7 @@ public sealed class UploadPipeline
             var info = new FileInfo(LocalPath(path));
             if (!info.Exists)
             {
-                if (known)
+                if (known && IsMissing(_root, info.FullName))
                 {
                     await DeleteRemoteAsync(path, agreed!, c, ct).ConfigureAwait(false);
                 }
@@ -653,6 +668,45 @@ public sealed class UploadPipeline
         return $"{dir}{stem}.conflict-{safeDevice}-{utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture)}{ext}";
     }
 
+    /// <summary>
+    /// Stops a round that would take an unplugged, moved or emptied folder for one whose files were all deleted.
+    /// Runs before the pull as well, which could otherwise put one file back and make the folder look used.
+    /// </summary>
+    internal static void CheckFolder(string root, SyncStateStore state, bool rescan, UploadPipelineOptions options)
+    {
+        if (state.Count == 0)
+        {
+            return;
+        }
+        if (!Directory.Exists(root))
+        {
+            throw new DirectoryNotFoundException($"'{root}' is missing, but {state.Count} file(s) were synced there before. Nothing was deleted from the bucket.");
+        }
+        if (rescan && options.RescanFindsDeletes && !options.AllowEmptyFolder && IsEmpty(root))
+        {
+            throw new IOException($"'{root}' has no files, but {state.Count} were synced there before. Nothing was deleted from the bucket.");
+        }
+    }
+
+    public static bool IsEmpty(string root) => !Directory.EnumerateFiles(root, "*",
+        new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 }).Any();
+
+    /// <summary>
+    /// True only when the file is certainly gone. File.Exists also says no when a folder cannot be read or a drive
+    /// fails; here those throw.
+    /// </summary>
+    internal static bool IsMissing(string root, string full)
+    {
+        try
+        {
+            return (File.GetAttributes(full) & FileAttributes.Directory) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Directory.Exists(root) ? true : throw new DirectoryNotFoundException($"'{root}' is missing.");
+        }
+    }
+
     /// <summary>True while any program has the file open for writing. Only Windows can tell.</summary>
     internal static bool IsOpenForWriting(string full)
     {
@@ -692,7 +746,7 @@ public sealed class UploadPipeline
         const int IdLength = 8;
         ReadOnlySpan<char> rest = name.AsSpan(RemoteChangePuller.TempPrefix.Length);
         return name.EndsWith(RemoteChangePuller.TempSuffix, StringComparison.Ordinal) ||
-               name.StartsWith(S3MutableStore.ProbePrefix, StringComparison.Ordinal) ||
+               S3MutableStore.IsProbe(name) ||
                (rest.Length > IdLength && rest[IdLength..].StartsWith(RemoteChangePuller.OldMarker + ".", StringComparison.Ordinal) &&
                 !rest[..IdLength].ContainsAnyExcept("0123456789abcdef"));
     }
