@@ -127,11 +127,11 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
             private FileSyncJournal? _journal;
             private SyncEngine? _engine;
             private Dictionary<string, (long, long)> _seen = [];
-            private TaskCompletionSource _died = new();
+            private TaskCompletionSource _died = new(TaskCreationOptions.RunContinuationsAsynchronously);
             private int _point;
             private bool _inRound;
 
-            public readonly string Root;
+            public string Root { get; private set; }
             public int KillAt, EditAt, OtherAt;
             public double ErrorRate;
 
@@ -149,7 +149,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
             // Like `hydrant sync --rescan`: nothing watched the folder while the process was gone.
             private async Task StartAsync()
             {
-                _died = new TaskCompletionSource();
+                _died = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _journal = FileSyncJournal.Open(_journalDir);
                 await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.RescanNeeded, "", null, RemoteVersion.None, "start", 0), default);
                 _seen = Scan();
@@ -193,6 +193,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
                     _w.Kills++;
                     _w.Model.Trace.Add($"{_name} is killed at point {_point}");
                     Stop();
+                    LeaveOpenFilesBehind();
                     return true;
                 }
                 Watch();
@@ -208,6 +209,25 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
                     _w.Model.Trace.Add($"    {_name} round failed: {ex.Message}");
                     return true;
                 }
+            }
+
+            // Windows closes a dead process's files, but the stuck round still holds its own. So carry on in a copy of the
+            // folder. Only partial downloads are left out: they are locked, and SyncProcessTests covers them.
+            private void LeaveOpenFilesBehind()
+            {
+                string copy = Path.Combine(_w._dir, $"{_name}{_w.Kills}");
+                Directory.CreateDirectory(copy);
+                foreach (string d in Directory.EnumerateDirectories(Root, "*", SearchOption.AllDirectories))
+                {
+                    Directory.CreateDirectory(Path.Combine(copy, Path.GetRelativePath(Root, d)));
+                }
+                foreach (string f in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories).Where(f => !f.EndsWith(".partial", StringComparison.Ordinal)))
+                {
+                    string to = Path.Combine(copy, Path.GetRelativePath(Root, f));
+                    File.Copy(f, to);
+                    File.SetLastWriteTimeUtc(to, File.GetLastWriteTimeUtc(f));
+                }
+                Root = copy;
             }
 
             /// <summary>Called before and after every request and journal write.</summary>
