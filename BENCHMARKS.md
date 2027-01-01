@@ -318,6 +318,50 @@ The first-read column above comes from one read per tool, and until December 31,
 
 Where Hydrant's streaming read goes, medians of the first run: opening the file 0.07 ms, ReadFile until Hydrant's callback starts 0.11 ms, inside Hydrant 0.72 ms (the server's first byte 0.49 ms, the body 0.04 ms, `CfExecute` 0.15 ms), and the rest is Windows completing the read. Hydrant answers the first request on the callback thread itself, so there is no worker hop, and the warm-up connection was ready 12 to 27 ms before every first read. That puts the first read inside the 2 ms budget in [docs/performance-plan.md](docs/performance-plan.md) on the runner. It still has to be repeated on Windows 11.
 
+### Two-way sync (January 1, 2027)
+
+`hydrant sync --once` against `rclone copy`, and against `rclone bisync` for `bidir`. Measured by [`scripts/bench/sync-matrix.ps1`](scripts/bench/sync-matrix.ps1) in the [Sync workflow](.github/workflows/sync.yml) on GitHub's `windows-latest` runner, with the S3 server on the same machine. Engine at `4365a8a`, NativeAOT build, rclone v1.76.1. Each time is the median of 3 runs, from process start to exit. rclone ran with the same parallelism as Hydrant (`--transfers 32 --checkers 32`) and with its defaults (4 and 8).
+
+| Case | What changes |
+|---|---|
+| full-upload | 2,000 files of 16 KiB and one of 256 MB, to an empty prefix |
+| edit-1pct | 20 of those files are edited, then everything is synced again |
+| small-1000 | 1,000 files of 4 KiB, to an empty prefix |
+| bidir | 200 files in sync; then 5 are edited here, 5 on the remote and 3 on both sides |
+
+SeaweedFS 4.60, AMD EPYC 9V74. Seconds, lower is better:
+
+| Case | Hydrant, 32 | rclone, 32 | rclone, defaults | rclone, 32, `--update --use-server-modtime` |
+|---|---:|---:|---:|---:|
+| full-upload | **1.55** | 2.30 | 2.46 | |
+| edit-1pct | **0.14** | 0.38 | 0.43 | 0.15 |
+| small-1000 | **0.60** | 0.61 | 0.71 | |
+| bidir | **0.23** | 0.31 | 0.32 | |
+
+versitygw 1.12.0, AMD EPYC 7763:
+
+| Case | Hydrant, 32 | rclone, 32 | rclone, defaults | rclone, 32, `--update --use-server-modtime` |
+|---|---:|---:|---:|---:|
+| full-upload | 7.92 | 8.12 | **7.91** | |
+| edit-1pct | 0.46 | 1.35 | 1.41 | **0.42** |
+| small-1000 | 3.70 | 4.13 | **3.60** | |
+| bidir | **0.25** | 0.62 | 0.62 | |
+
+- **Syncing changes:** rclone's usual modes took 1.3 to 3.1 times as long as Hydrant. With `--update --use-server-modtime`, rclone is about even on `edit-1pct`, and ahead on versitygw.
+- **First upload:** it depends on the server. On SeaweedFS Hydrant was 1.5 to 1.6 times as fast on `full-upload` and about even with rclone at 32 on `small-1000`. On versitygw the tools are about even, and an earlier run there had rclone ahead by 5 to 14%.
+- **Memory:** on `full-upload` Hydrant peaked at 73 to 78 MB and rclone at 62 to 82 MB. On the other cases Hydrant used 17 to 34 MB and rclone 52 to 67 MB.
+- **Not measured:** a distant server, or AWS itself. The two servers ran on different processors, so compare tools within a table, not across the two.
+
+Both tools kept every edit in `bidir`. Hydrant was also tested for lost edits, with two devices on one prefix, random edits, renames and deletes, and syncs that were cut off:
+
+| Test | Versions written | Syncs killed | Requests or connections broken | Versions lost |
+|---|---:|---:|---:|---:|
+| `SyncRandomTests`, 1,000 seeds, simulated S3 | 12,433 | 973 | 1,154 | 0 |
+| `SyncProcessTests`, 40 seeds, SeaweedFS | 936 | 70 | 50 | 0 |
+| `SyncProcessTests`, 40 seeds, versitygw | 927 | 69 | 119 | 0 |
+
+A version counts as lost if it is gone without a later edit by someone who had seen it. Every history also had to end with both devices and the bucket holding the same files, and all of them did.
+
 ### What these numbers say
 
 The figures below are from the December runs. For Hydrant against rclone, use the [January 1, 2027 rerun](#read-rerun-against-rclone-january-1-2027), which also lists where rclone wins.

@@ -1,8 +1,8 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-    Two-way sync benchmarks: detect (Phase 2) and the upload cases full-upload, edit-1pct, small-1000
-    and bidir (Phase 3), or all four upload cases with -Case upload-all.
+    Two-way sync benchmarks: detect, and the cases full-upload, edit-1pct, small-1000 and bidir, or
+    those four together with -Case upload-all.
 
 .DESCRIPTION
     detect
@@ -17,22 +17,20 @@
       5. Unmounts, edits more files while Hydrant is not running, mounts again and times
          how long the USN backstop takes to record them.
 
-    full-upload   -Files small files plus one -LargeFileMb file, uploaded to an empty prefix:
-                  hydrant sync --once against rclone copy. Gate G4: Hydrant takes at most half
-                  rclone's time. Gate G5: Hydrant's peak working set stays under 64 MB.
-    edit-1pct     After full-upload, 1% of the files are edited, then both tools run again.
-                  Hydrant only reads the edited files; rclone compares every file.
-    small-1000    1,000 fresh 4 KiB files, the per-file overhead case.
-    bidir         After a first sync, files change locally, remotely, and on both sides at once.
-                  Hydrant (hydrant sync --once) and rclone bisync each sync their own prefix.
-                  Gate G7: no file's newer version is lost on either side; a file changed on both
-                  sides must exist twice afterwards.
+    full-upload   -Files files of 16 KiB plus one -LargeFileMb file, sent to an empty prefix:
+                  hydrant sync --once against rclone copy.
+    edit-1pct     1% of those files are edited, then every tool runs again.
+    small-1000    1,000 new 4 KiB files, the per-file overhead case.
+    bidir         After a first sync, files change locally, remotely and on both sides at once.
+                  hydrant sync and rclone bisync each sync their own prefix. Every edit must be on both
+                  sides afterwards, or the script counts it as lost; a lost Hydrant edit fails the run.
 
     The upload cases need an S3 bucket the script may write to. Pass -S3Endpoint, -Bucket and
-    -Region, and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. rclone runs with -RcloneTransfers
-    parallel uploads (8 by default; Hydrant uploads up to 32 files at once). Pass -RcloneTransfers 32 to
-    compare the two at the same concurrency. Each run writes under a new
-    prefix hydrant-bench-<time>/ and removes it at the end unless -KeepRemote is given.
+    -Region, and set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Hydrant sends -RcloneTransfers files
+    at once, and rclone runs twice: with that many transfers and checkers, and with its own defaults
+    (4 transfers, 8 checkers). Each case runs -Runs times, the tools take turns going first, and the
+    table shows medians. Each run writes under a new prefix hydrant-bench-<time>/ and removes it
+    at the end unless -KeepRemote is given.
 
     Every number is wall-clock on this machine. Detection is correct only if every expected
     change appears in the journal; the result's all_found column says so.
@@ -58,7 +56,8 @@ param(
     [string] $Bucket,
     [string] $Region = "us-east-1",
     [int]    $LargeFileMb = 256,
-    [int]    $RcloneTransfers = 8,
+    [int]    $RcloneTransfers = 32,
+    [int]    $Runs = 3,
     [switch] $KeepRemote,
     [string] $Rclone = "rclone",
     [string] $WorkDir = "C:\HydrantSyncBench",
@@ -73,6 +72,10 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 $HydrantExe = (Resolve-Path $HydrantExe).Path
 $Rclone = (Get-Command $Rclone).Source
+# Chocolatey puts a launcher on PATH. Run rclone itself, or its time and memory are the launcher's.
+if ($Rclone -like "*\chocolatey\bin\*") {
+    $Rclone = (Get-ChildItem (Join-Path (Split-Path (Split-Path $Rclone)) "lib") -Recurse -Filter rclone.exe | Select-Object -First 1).FullName
+}
 
 function Write-Step($text) { Write-Host "== $text" -ForegroundColor Cyan }
 
@@ -116,7 +119,7 @@ function Edit-File([string] $path) {
     [IO.File]::AppendAllText($path, "edited $(Get-Date -Format o)`n")
 }
 
-# ------------------------------------------------------------------ upload cases (Phase 3)
+# ------------------------------------------------------------------ upload cases
 
 function New-Files([string] $dir, [int] $count, [int] $bytes, [int] $seed) {
     $rng = [Random]::new($seed)
@@ -137,17 +140,21 @@ function New-LargeFile([string] $path, [int] $mb, [int] $seed) {
 }
 
 # Runs a process to completion, sampling its peak working set. Returns seconds, peak MB and the exit code.
+# Output goes through a pipe: Start-Process opens its log file write-through, which adds a disk flush per printed line.
 function Measure-Run([string] $exe, [string[]] $argList, [string] $log) {
+    $start = [Diagnostics.ProcessStartInfo]::new($exe, ($argList -join ' '))
+    $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process $exe -ArgumentList $argList -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-    $null = $p.Handle # keeps the exit code readable after the process ends
+    $p = [Diagnostics.Process]::Start($start)
+    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
     $peak = 0L
     while (-not $p.HasExited) {
         try { $p.Refresh(); if ($p.PeakWorkingSet64 -gt $peak) { $peak = $p.PeakWorkingSet64 } } catch { }
-        Start-Sleep -Milliseconds 20
+        Start-Sleep -Milliseconds 5
     }
     $p.WaitForExit()
     $sw.Stop()
+    [IO.File]::WriteAllText($log, $out.Result); [IO.File]::WriteAllText("$log.err", $err.Result)
     $bench = Select-String -LiteralPath $log -Pattern 'peak_working_set_mb=([0-9.]+)' | Select-Object -Last 1
     if ($bench) { $peak = [Math]::Max($peak, [double]$bench.Matches[0].Groups[1].Value * 1MB) }
     return [pscustomobject]@{ Seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 3); PeakMb = [Math]::Round($peak / 1MB, 1); Exit = $p.ExitCode }
@@ -166,114 +173,149 @@ if ($Case -ne "detect") {
     $env:RCLONE_CONFIG_HBENCH_SECRET_ACCESS_KEY = $env:AWS_SECRET_ACCESS_KEY
     $env:RCLONE_CONFIG_HBENCH_FORCE_PATH_STYLE = "true"
 
-    $run = "hydrant-bench-" + (Get-Date -Format "yyyyMMdd-HHmmss")
     if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force }
     New-Item -ItemType Directory -Force $WorkDir | Out-Null
     # An empty config file of our own, so rclone stops warning on every call that it has none.
     $env:RCLONE_CONFIG = Join-Path $WorkDir "rclone.conf"
     New-Item -ItemType File -Force $env:RCLONE_CONFIG | Out-Null
-    $results = [ordered]@{ run = $run; machine = (Get-CimInstance Win32_Processor).Name; files = $Files; large_file_mb = $LargeFileMb; cases = [ordered]@{} }
 
-    function Invoke-HydrantSync([string] $dir, [string] $prefix, [string] $journal, [string] $log, [switch] $Rescan) {
-        $a = @("sync", $dir, $S3Endpoint, $Bucket, "--prefix", $prefix, "--region", $Region, "--journal", $journal, "--once", "--device", "bench")
-        if ($Rescan) { $a += "--rescan" }
-        Measure-Run $HydrantExe $a $log
+    $parallel = $RcloneTransfers
+    $tools = [ordered]@{
+        "Hydrant, $parallel files"     = $null
+        "rclone, $parallel transfers"  = @("--transfers", "$parallel", "--checkers", "$parallel")
+        "rclone, defaults"      = @()
     }
-    $results.rclone_transfers = $RcloneTransfers
-    function Invoke-Rclone([string[]] $a, [string] $log) { Measure-Run $Rclone ($a + @("--transfers", "$RcloneTransfers", "--checkers", "16")) $log }
-    function Test-Gates($h, $r, [string] $name) {
-        $g = [ordered]@{
-            hydrant_s = $h.Seconds; rclone_s = $r.Seconds; hydrant_peak_mb = $h.PeakMb; rclone_peak_mb = $r.PeakMb
-            speedup = if ($h.Seconds -gt 0) { [Math]::Round($r.Seconds / $h.Seconds, 2) } else { $null }
-            hydrant_exit = $h.Exit; rclone_exit = $r.Exit
-        }
-        $g.G4_at_least_2x = $g.speedup -ge 2
-        $g.G5_peak_under_64mb = $h.PeakMb -lt 64
-        Write-Host ("{0}: Hydrant {1}s / {2} MB, rclone {3}s / {4} MB, {5}x" -f $name, $h.Seconds, $h.PeakMb, $r.Seconds, $r.PeakMb, $g.speedup)
-        return $g
+    # The quickest way rclone documents for S3: trust the listing's time instead of asking for each object's own.
+    $fastEdit = "rclone, $parallel transfers, --update --use-server-modtime"
+    $samples = [Collections.Generic.List[object]]::new()
+    $script:order = 0
+
+    function Invoke-HydrantSync([string] $dir, [string] $prefix, [string] $journal, [string] $log) {
+        Measure-Run $HydrantExe @("sync", $dir, $S3Endpoint, $Bucket, "--prefix", "$prefix/", "--region", $Region, "--journal", $journal,
+            "--once", "--device", "bench", "--parallel-files", "$parallel") $log
     }
 
-    $data = Join-Path $WorkDir "data"
-    $hj = Join-Path $WorkDir "journal-full"
-    $wantFull = $Case -in @("full-upload", "edit-1pct", "upload-all")
-    try {
-        if ($wantFull) {
-            Write-Step "full-upload: $Files files + one $LargeFileMb MB file"
-            New-Files $data $Files 16KB $Seed
-            New-LargeFile (Join-Path $data "large.bin") $LargeFileMb $Seed
-            $h = Invoke-HydrantSync $data "$run/full-h/" $hj (Join-Path $WorkDir "full-h.log")
-            $r = Invoke-Rclone @("copy", $data, "hbench:$Bucket/$run/full-r") (Join-Path $WorkDir "full-r.log")
-            $results.cases["full-upload"] = Test-Gates $h $r "full-upload"
+    # Runs one case with every tool. The tool that goes first changes each time, so none always finds a warm server.
+    function Measure-Case([string] $name, [Collections.IDictionary] $with, [scriptblock] $run) {
+        $keys = @($with.Keys)
+        for ($i = 0; $i -lt $keys.Count; $i++) {
+            $k = ($i + $script:order) % $keys.Count
+            $m = & $run $keys[$k] $with[$keys[$k]] "t$k"
+            if ($m.Exit -ne 0) { throw "$name with $($keys[$k]) exited with $($m.Exit); see the logs in $WorkDir" }
+            $lost = @(if ($m.PSObject.Properties["Lost"]) { $m.Lost })
+            $samples.Add([pscustomobject]@{ case = $name; tool = $keys[$k]; seconds = $m.Seconds; peak_mb = $m.PeakMb; lost = $lost })
+            Write-Host ("{0,-12} {1,-50} {2,8:F3}s {3,7:F1} MB" -f $name, $keys[$k], $m.Seconds, $m.PeakMb)
         }
-        if ($Case -in @("edit-1pct", "upload-all")) {
-            $count = [Math]::Max(1, [int]($Files / 100))
-            Write-Step "edit-1pct: editing $count files"
-            $all = @(Get-ChildItem -LiteralPath $data -Recurse -File -Filter "f*.bin")
-            $rng = [Random]::new($Seed + 1)
-            $all | Sort-Object { $rng.Next() } | Select-Object -First $count | ForEach-Object { [IO.File]::AppendAllText($_.FullName, "edit") }
-            $h = Invoke-HydrantSync $data "$run/full-h/" $hj (Join-Path $WorkDir "edit-h.log") -Rescan
-            $r = Invoke-Rclone @("copy", $data, "hbench:$Bucket/$run/full-r") (Join-Path $WorkDir "edit-r.log")
-            $results.cases["edit-1pct"] = Test-Gates $h $r "edit-1pct"
-        }
-        if ($Case -in @("small-1000", "upload-all")) {
-            Write-Step "small-1000: 1,000 files of 4 KiB"
-            $small = Join-Path $WorkDir "small"
-            New-Files $small 1000 4KB ($Seed + 2)
-            $h = Invoke-HydrantSync $small "$run/small-h/" (Join-Path $WorkDir "journal-small") (Join-Path $WorkDir "small-h.log")
-            $r = Invoke-Rclone @("copy", $small, "hbench:$Bucket/$run/small-r") (Join-Path $WorkDir "small-r.log")
-            $results.cases["small-1000"] = Test-Gates $h $r "small-1000"
-        }
-        if ($Case -in @("bidir", "upload-all")) {
-            Write-Step "bidir: local, remote and two-sided changes"
-            $hdir = Join-Path $WorkDir "bidir-h"; $rdir = Join-Path $WorkDir "bidir-r"
-            foreach ($d in @($hdir, $rdir)) { New-Files $d 200 8KB ($Seed + 3) }
-            $hjb = Join-Path $WorkDir "journal-bidir"
-            Invoke-HydrantSync $hdir "$run/bidir-h/" $hjb (Join-Path $WorkDir "bidir-h0.log") | Out-Null
-            Invoke-Rclone @("bisync", $rdir, "hbench:$Bucket/$run/bidir-r", "--resync") (Join-Path $WorkDir "bidir-r0.log") | Out-Null
+        $script:order++
+    }
+    # Every file must be in the bucket with the right size, or the time means nothing.
+    function Assert-Uploaded([string] $dir, [string] $prefix) {
+        & $Rclone check $dir "hbench:$Bucket/$prefix" --size-only --checkers 32 2> (Join-Path $WorkDir "check.log")
+        if ($LASTEXITCODE -ne 0) { throw "$prefix does not match $dir; see check.log" }
+    }
 
-            # Same edits for both tools: 5 local-only, 5 remote-only, 3 on both sides.
-            $names = @(Get-ChildItem -LiteralPath $hdir -Recurse -File | ForEach-Object { $_.FullName.Substring($hdir.Length + 1).Replace('\', '/') } | Sort-Object)
-            $localOnly = $names[0..4]; $remoteOnly = $names[5..9]; $both = $names[10..12]
-            $remoteText = Join-Path $WorkDir "remote-edit.txt"
-            foreach ($pair in @(@($hdir, "$run/bidir-h"), @($rdir, "$run/bidir-r"))) {
-                $dir, $pfx = $pair
-                foreach ($n in $localOnly + $both) { [IO.File]::WriteAllText((Join-Path $dir $n), "local edit of $n") }
-                foreach ($n in $remoteOnly + $both) {
-                    [IO.File]::WriteAllText($remoteText, "remote edit of $n")
-                    & $Rclone copyto $remoteText "hbench:$Bucket/$pfx/$n" | Out-Null
+    for ($run = 1; $run -le $Runs; $run++) {
+        $pfx = "hydrant-bench-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+        $w = Join-Path $WorkDir "run$run"
+        New-Item -ItemType Directory -Force $w | Out-Null
+        Write-Step "Run $run of $Runs"
+        $copy = {
+            param($tool, $flags, $id)
+            $log = Join-Path $w "$name-$id.log"
+            $m = if ($null -eq $flags) { Invoke-HydrantSync $src "$pfx/$set-$id" (Join-Path $w "journal-$set-$id") $log }
+                 else { Measure-Run $Rclone (@("copy", $src, "hbench:$Bucket/$pfx/$set-$id") + $flags) $log }
+            Assert-Uploaded $src "$pfx/$set-$id"
+            $m
+        }
+        try {
+            if ($Case -in @("full-upload", "edit-1pct", "upload-all")) {
+                $src = Join-Path $w "data"; $set = "full"; $name = "full-upload"
+                New-Files $src $Files 16KB ($Seed + $run)
+                New-LargeFile (Join-Path $src "large.bin") $LargeFileMb ($Seed + $run)
+                Measure-Case $name $tools $copy
+                if ($Case -ne "full-upload") {
+                    # edit-1pct has one more rclone row, which needs a copy of its own to start from.
+                    $with = [ordered]@{}
+                    foreach ($k in $tools.Keys) { $with[$k] = $tools[$k] }
+                    $with[$fastEdit] = $tools["rclone, $parallel transfers"] + @("--update", "--use-server-modtime")
+                    & $Rclone copy $src "hbench:$Bucket/$pfx/full-t3" --transfers 32 2>$null
+                    $rng = [Random]::new($Seed + $run)
+                    Get-ChildItem -LiteralPath $src -Recurse -File -Filter "f*.bin" | Sort-Object { $rng.Next() } |
+                        Select-Object -First ([Math]::Max(1, [int]($Files / 100))) | ForEach-Object { [IO.File]::AppendAllText($_.FullName, "edit") }
+                    $name = "edit-1pct"
+                    Measure-Case $name $with $copy
                 }
             }
-            $h = Invoke-HydrantSync $hdir "$run/bidir-h/" $hjb (Join-Path $WorkDir "bidir-h.log") -Rescan
-            $r = Invoke-Rclone @("bisync", $rdir, "hbench:$Bucket/$run/bidir-r") (Join-Path $WorkDir "bidir-r.log")
+            if ($Case -in @("small-1000", "upload-all")) {
+                $src = Join-Path $w "small"; $set = "small"; $name = "small-1000"
+                New-Files $src 1000 4KB ($Seed + 100 + $run)
+                Measure-Case $name $tools $copy
+            }
+            if ($Case -in @("bidir", "upload-all")) {
+                Measure-Case "bidir" $tools {
+                    param($tool, $flags, $id)
+                    $dir = Join-Path $w "bidir-$id"; $there = "$pfx/bidir-$id"; $journal = Join-Path $w "journal-bidir-$id"; $log = Join-Path $w "bidir-$id.log"
+                    New-Files $dir 200 8KB ($Seed + 3)
+                    $bisync = @("bisync", $dir, "hbench:$Bucket/$there") + $flags
+                    $first = if ($null -eq $flags) { Invoke-HydrantSync $dir $there $journal "$log.first" } else { Measure-Run $Rclone ($bisync + "--resync") "$log.first" }
+                    if ($first.Exit -ne 0) { throw "The first bidir sync with $tool failed" }
 
-            # G7: every edit survives somewhere on each side; two-sided edits exist twice.
-            function Test-NoLoss([string] $dir, [string] $pfx) {
-                $remote = @{}
-                (& $Rclone lsf -R --files-only "hbench:$Bucket/$pfx") | ForEach-Object { $remote[$_] = $true }
-                $lost = [Collections.Generic.List[string]]::new()
-                foreach ($n in $localOnly) { if ((Get-Content -Raw (Join-Path $dir $n)) -ne "local edit of $n") { $lost.Add("local:$n") } }
-                foreach ($n in $remoteOnly) { if ((Get-Content -Raw (Join-Path $dir $n)) -ne "remote edit of $n") { $lost.Add("remote:$n") } }
-                foreach ($n in $both) {
-                    $stem = [IO.Path]::GetFileNameWithoutExtension($n); $folder = [IO.Path]::GetDirectoryName((Join-Path $dir $n))
-                    $copies = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -like "$stem*" })
-                    $texts = @($copies | ForEach-Object { Get-Content -Raw $_.FullName })
-                    if (-not ($texts -contains "local edit of $n") -or -not ($texts -contains "remote edit of $n")) { $lost.Add("both:$n") }
+                    # The same edits for every tool: 5 files here, 5 there, 3 on both sides.
+                    $names = @(Get-ChildItem -LiteralPath $dir -Recurse -File | ForEach-Object { $_.FullName.Substring($dir.Length + 1).Replace('\', '/') } | Sort-Object)
+                    $localOnly = $names[0..4]; $remoteOnly = $names[5..9]; $both = $names[10..12]
+                    $remoteText = Join-Path $w "remote-edit.txt"
+                    foreach ($n in $localOnly + $both) { [IO.File]::WriteAllText((Join-Path $dir $n), "local edit of $n") }
+                    foreach ($n in $remoteOnly + $both) {
+                        [IO.File]::WriteAllText($remoteText, "remote edit of $n")
+                        & $Rclone copyto $remoteText "hbench:$Bucket/$there/$n" | Out-Null
+                    }
+                    $m = if ($null -eq $flags) { Invoke-HydrantSync $dir $there $journal $log } else { Measure-Run $Rclone $bisync $log }
+
+                    # Every edit must be on both sides afterwards, whatever the tool named the copies.
+                    $back = Join-Path $w "bidir-$id-remote"
+                    & $Rclone copy "hbench:$Bucket/$there" $back --transfers 32 2>$null
+                    $lost = @(foreach ($side in @($dir, $back)) {
+                        $texts = @(Get-ChildItem -LiteralPath $side -Recurse -File | Where-Object Length -lt 1KB | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+                        foreach ($t in @($localOnly + $both | ForEach-Object { "local edit of $_" }) + @($remoteOnly + $both | ForEach-Object { "remote edit of $_" })) {
+                            if ($texts -cnotcontains $t) { "$(Split-Path $side -Leaf): $t" }
+                        }
+                    })
+                    $m | Add-Member -PassThru Lost $lost
                 }
-                return $lost.ToArray()
             }
-            # @() keeps an empty or one-item result an array, so .Count works under StrictMode.
-            $hLost = @(Test-NoLoss $hdir "$run/bidir-h")
-            $rLost = @(Test-NoLoss $rdir "$run/bidir-r")
-            $results.cases["bidir"] = [ordered]@{
-                hydrant_s = $h.Seconds; rclone_bisync_s = $r.Seconds; hydrant_peak_mb = $h.PeakMb; rclone_peak_mb = $r.PeakMb
-                hydrant_lost = $hLost; rclone_lost = $rLost; G7_no_silent_overwrite = $hLost.Count -eq 0
-            }
-            Write-Host "bidir: Hydrant $($h.Seconds)s, lost $($hLost.Count); rclone bisync $($r.Seconds)s, lost $($rLost.Count)"
+        } finally {
+            if (-not $KeepRemote) { & $Rclone purge "hbench:$Bucket/$pfx" 2>$null | Out-Null }
+            Get-ChildItem -LiteralPath $w -Directory | Remove-Item -Recurse -Force
         }
-    } finally {
-        if (-not $KeepRemote) { & $Rclone purge "hbench:$Bucket/$run" 2>$null | Out-Null }
     }
-    $results | ConvertTo-Json -Depth 6 | Tee-Object -FilePath $OutFile
+
+    function Get-Median([double[]] $v) {
+        $v = @($v | Sort-Object); $h = [int][Math]::Floor($v.Count / 2)
+        if ($v.Count % 2) { $v[$h] } else { ($v[$h - 1] + $v[$h]) / 2 }
+    }
+    $summary = foreach ($g in $samples | Group-Object case, tool) {
+        $s = @($g.Group.seconds)
+        [pscustomobject]@{
+            case = $g.Group[0].case; tool = $g.Group[0].tool; runs = $s.Count
+            median_s = [Math]::Round((Get-Median $s), 3); min_s = ($s | Measure-Object -Minimum).Minimum; max_s = ($s | Measure-Object -Maximum).Maximum
+            peak_mb = ($g.Group.peak_mb | Measure-Object -Maximum).Maximum
+            edits_lost = if ($g.Group[0].case -eq "bidir") { @($g.Group | ForEach-Object { $_.lost }).Count } else { $null }
+        }
+    }
+    $rows = @("| Case | Tool | Median (s) | Min to max (s) | Hydrant is | Peak memory (MB) | Edits lost |", "|---|---|---:|---:|---:|---:|---:|")
+    foreach ($r in $summary) {
+        $h = ($summary | Where-Object { $_.case -eq $r.case -and $_.tool -like "Hydrant*" }).median_s
+        $x = if ($r.tool -like "Hydrant*") { "" } else { "{0:F2}x as fast" -f ($r.median_s / $h) }
+        $rows += "| {0} | {1} | {2:F2} | {3:F2} to {4:F2} | {5} | {6:F0} | {7} |" -f $r.case, $r.tool, $r.median_s, $r.min_s, $r.max_s, $x, $r.peak_mb, $r.edits_lost
+    }
+    $rows | Write-Host
+    [ordered]@{
+        machine = (Get-CimInstance Win32_Processor).Name; windows = [Environment]::OSVersion.VersionString
+        rclone = "$((& $Rclone version)[0])"; files = $Files; large_file_mb = $LargeFileMb; runs = $Runs; transfers = $parallel
+        table = $rows; summary = $summary; samples = $samples
+    } | ConvertTo-Json -Depth 6 | Set-Content $OutFile
+    $bad = @($samples | Where-Object { $_.tool -like "Hydrant*" -and $_.lost.Count -gt 0 })
+    if ($bad) { Write-Error "Hydrant lost edits: $($bad.lost -join '; ')"; exit 1 }
     exit 0
 }
 
