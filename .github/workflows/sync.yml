@@ -51,15 +51,35 @@ jobs:
             $a = @('server', '-ip=127.0.0.1', "-dir=$dir\data", '-s3', '-s3.port=8333')
           }
           Start-Process $exe -ArgumentList $a -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log" -WindowStyle Hidden
-          $env:RCLONE_CONFIG_T_TYPE = 's3'; $env:RCLONE_CONFIG_T_PROVIDER = 'Other'; $env:RCLONE_CONFIG_T_ENDPOINT = $env:HYDRANT_TEST_S3
-          $env:RCLONE_CONFIG_T_ENV_AUTH = 'true'; $env:RCLONE_CONFIG_T_REGION = 'us-east-1'; $env:RCLONE_CONFIG_T_FORCE_PATH_STYLE = 'true'
+          $env:RCLONE_CONFIG_LOCALS3_TYPE = 's3'; $env:RCLONE_CONFIG_LOCALS3_PROVIDER = 'Other'; $env:RCLONE_CONFIG_LOCALS3_ENDPOINT = $env:HYDRANT_TEST_S3
+          $env:RCLONE_CONFIG_LOCALS3_ENV_AUTH = 'true'; $env:RCLONE_CONFIG_LOCALS3_REGION = 'us-east-1'; $env:RCLONE_CONFIG_LOCALS3_FORCE_PATH_STYLE = 'true'
           for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep 2
-            rclone mkdir t:hydrant-test --retries 1 --low-level-retries 1 --contimeout 2s; if ($LASTEXITCODE -eq 0) { break }
+            rclone mkdir locals3:hydrant-test --retries 1 --low-level-retries 1 --contimeout 2s; if ($LASTEXITCODE -eq 0) { break }
           }
           Get-Content "$dir\out.log", "$dir\err.log" -Tail 30
-          rclone lsd t:
+          rclone lsd locals3:
       - run: dotnet test tests/Hydrant.Tests -c Release --filter RealS3Tests --logger "console;verbosity=detailed"
+      - if: success() || failure()
+        run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+      - if: success() || failure()
+        shell: pwsh
+        run: |
+          $env:HYDRANT_EXE = (Resolve-Path artifacts/win-x64/hydrant.exe).Path
+          dotnet test tests/Hydrant.Tests -c Release --filter SyncProcessTests --logger "console;verbosity=detailed"
       - if: failure()
         shell: pwsh
         run: Get-Content "$env:RUNNER_TEMP\s3\out.log", "$env:RUNNER_TEMP\s3\err.log" -Tail 60
+
+  random:
+    name: 1,000 random histories
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - run: dotnet test tests/Hydrant.Tests -c Release --filter SyncRandomTests --logger "console;verbosity=detailed"
+        env:
+          HYDRANT_SYNC_SEEDS: 1000
