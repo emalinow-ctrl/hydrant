@@ -25,7 +25,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
         var lost = new SortedDictionary<int, string>();
         var apart = new SortedDictionary<int, string>();
         var traces = new SortedDictionary<int, string>();
-        int versions = 0, kills = 0, errors = 0, conflicts = 0;
+        int versions = 0, kills = 0, errors = 0, conflicts = 0, twice = 0;
         // Seeds share nothing, so they can run side by side without changing what any of them does.
         var side = new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 1, 4) };
         await Parallel.ForEachAsync(Enumerable.Range(first, count), side, async (seed, _) =>
@@ -38,6 +38,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
                 kills += w.Kills;
                 errors += w.Errors;
                 conflicts += w.Conflicts;
+                twice += w.Twice;
                 if (w.Lost is not null) lost[seed] = $"seed {seed}: {w.Lost}";
                 if (w.Apart is not null) apart[seed] = $"seed {seed}: {w.Apart}";
                 if (only > 0 || w.Lost is not null || w.Apart is not null)
@@ -46,7 +47,8 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
                 }
             }
         });
-        output.WriteLine($"{versions} versions, {kills} kills, {errors} failed requests, {conflicts} conflicts kept twice");
+        output.WriteLine($"{versions} versions, {kills} kills, {errors} failed requests, {conflicts} conflicts");
+        output.WriteLine($"{twice} versions ended up under two names, the file and a conflict copy with the same content");
         output.WriteLine($"{lost.Count} seeds lost a version, {apart.Count} did not converge");
         output.WriteLine(traces.Values.FirstOrDefault() ?? "");
         Assert.True(lost.Count + apart.Count == 0,
@@ -64,7 +66,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
         private readonly Device _a, _b;
 
         public readonly SyncModel Model;
-        public int Kills, Errors, Conflicts;
+        public int Kills, Errors, Conflicts, Twice;
         public string? Lost, Apart;
 
         public World(int seed)
@@ -103,6 +105,7 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
             var a = SyncModel.Tree(_a.Root);
             var b = SyncModel.Tree(_b.Root);
             var s = new SortedDictionary<string, int>(_s3.Keys.ToDictionary(k => k, k => SyncModel.VersionOf(_s3.Get(k)!)), StringComparer.Ordinal);
+            Twice = s.Count - s.Values.Distinct().Count();
             List<string> lost = Model.Lost(a.Values.Concat(b.Values).Concat(s.Values));
             string trees = $"A has [{SyncModel.Show(a)}], B has [{SyncModel.Show(b)}], S3 has [{SyncModel.Show(s)}]";
             Lost = lost.Count == 0 ? null : $"{string.Join(", ", lost)} is gone; {trees}";
@@ -274,7 +277,11 @@ public sealed class SyncRandomTests(ITestOutputHelper output)
                     HttpResponseMessage r = await base.SendAsync(request, cancellationToken);
                     if (luck < d.ErrorRate) throw new HttpRequestException("connection reset before the response arrived");
                     await d.PointAsync(life);
-                    return r;
+                    // As on AWS: If-Match on an object that is gone is a 404, not a 412.
+                    return r.StatusCode == HttpStatusCode.PreconditionFailed && request.Headers.Contains("If-Match") && request.Method != HttpMethod.Delete &&
+                        d._w._s3.Get(Uri.UnescapeDataString(request.RequestUri!.AbsolutePath)["/bucket/".Length..]) is null
+                        ? new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("") }
+                        : r;
                 }
             }
 

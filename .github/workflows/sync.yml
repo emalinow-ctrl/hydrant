@@ -3,8 +3,16 @@ name: Sync
 on:
   workflow_dispatch:
   push:
-    branches: [ 'test/**' ]
-    paths: [ '.github/workflows/sync.yml', 'tests/**', 'scripts/bench/sync-matrix.ps1' ]
+    branches: [ main ]
+    paths: &paths
+      - 'src/Hydrant.Core/**'
+      - 'src/Hydrant.Cli/Sync*.cs'
+      - 'tests/Hydrant.Tests/*S3*.cs'
+      - 'tests/Hydrant.Tests/Sync*.cs'
+      - 'scripts/bench/sync-matrix.ps1'
+      - '.github/workflows/sync.yml'
+  pull_request:
+    paths: *paths
 
 permissions:
   contents: read
@@ -17,7 +25,7 @@ env:
 
 jobs:
   random:
-    name: Random histories from ${{ matrix.first }}
+    name: Random histories from seed ${{ matrix.first }}
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -35,15 +43,17 @@ jobs:
           HYDRANT_SYNC_FIRST: ${{ matrix.first }}
           HYDRANT_SYNC_SEEDS: 250
 
-  real:
-    name: ${{ matrix.server }} ${{ matrix.part }}
+  # hydrant.exe against real servers, pinned by version and SHA-256. RealS3Tests checks first that the server
+  # refuses every conditional request sync depends on.
+  server:
+    name: ${{ matrix.server }}, ${{ matrix.part }}
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        server: [ versitygw, seaweedfs ]
-        part: [ RealS3Tests, SyncProcessTests, bench ]
+        server: [ seaweedfs, versitygw ]
+        part: [ tests, timings ]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -53,18 +63,20 @@ jobs:
         run: choco install rclone -y --no-progress
       - name: Publish NativeAOT hydrant.exe
         run: dotnet publish src/Hydrant.Cli/Hydrant.Cli.csproj -c Release -r win-x64 -o artifacts/win-x64
+
+      # One step, because the runner ends a step's background processes with it.
       - name: Run against ${{ matrix.server }}
         shell: pwsh
         run: |
           $dir = "$env:RUNNER_TEMP\s3"; New-Item -ItemType Directory -Force $dir, "$dir\data", "$dir\side" | Out-Null
-          if ('${{ matrix.server }}' -eq 'versitygw') {
-            $url = 'https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Windows_x86_64.zip'
-            $sha = '7781769570a5e85cdeb3bcb02f9206f51267a335a16bf536123e07397f45a31d'
-            $a = @('--access', $env:AWS_ACCESS_KEY_ID, '--secret', $env:AWS_SECRET_ACCESS_KEY, '--port', '127.0.0.1:8333', '--quiet', 'posix', '--sidecar', "$dir\side", "$dir\data")
-          } else {
+          if ('${{ matrix.server }}' -eq 'seaweedfs') {
             $url = 'https://github.com/seaweedfs/seaweedfs/releases/download/4.60/windows_amd64.zip'
             $sha = '71d244f991f903e403da20dfea3b9a1c4019592a2964b82155c186e693d351d5'
             $a = @('server', '-ip=127.0.0.1', "-dir=$dir\data", '-s3', '-s3.port=8333')
+          } else {
+            $url = 'https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Windows_x86_64.zip'
+            $sha = '7781769570a5e85cdeb3bcb02f9206f51267a335a16bf536123e07397f45a31d'
+            $a = @('--access', $env:AWS_ACCESS_KEY_ID, '--secret', $env:AWS_SECRET_ACCESS_KEY, '--port', '127.0.0.1:8333', '--quiet', 'posix', '--sidecar', "$dir\side", "$dir\data")
           }
           Invoke-WebRequest $url -OutFile "$dir\s3.zip"
           if ((Get-FileHash "$dir\s3.zip").Hash -ne $sha) { throw 'Wrong SHA-256' }
@@ -78,26 +90,31 @@ jobs:
             rclone mkdir "locals3:$env:HYDRANT_TEST_BUCKET" --retries 1 --low-level-retries 1 --contimeout 2s; if ($LASTEXITCODE -eq 0) { break }
           }
           $env:HYDRANT_EXE = (Resolve-Path artifacts/win-x64/hydrant.exe).Path
-          if ('${{ matrix.part }}' -eq 'bench') {
-            .\scripts\bench\sync-matrix.ps1 -HydrantExe $env:HYDRANT_EXE -Case upload-all -S3Endpoint $env:HYDRANT_TEST_S3 -Bucket $env:HYDRANT_TEST_BUCKET -Files 2000
+          $env:HYDRANT_SYNC_PROCESS_SEEDS = 40
+          $bench = @{ HydrantExe = $env:HYDRANT_EXE; S3Endpoint = $env:HYDRANT_TEST_S3; Bucket = $env:HYDRANT_TEST_BUCKET }
+          $failed = 0
+          if ('${{ matrix.part }}' -eq 'tests') {
+            dotnet test tests/Hydrant.Tests -c Release --filter "RealS3Tests|SyncProcessTests" --logger "console;verbosity=detailed"
+            $failed += $LASTEXITCODE
+            .\scripts\bench\sync-matrix.ps1 @bench -Case bidir -Runs 1
+            $failed += $LASTEXITCODE
           } else {
-            dotnet test tests/Hydrant.Tests -c Release --filter ${{ matrix.part }} --logger "console;verbosity=detailed"
+            .\scripts\bench\sync-matrix.ps1 @bench -Case upload-all -Files 2000
+            $failed += $LASTEXITCODE
+            $r = Get-Content sync-results.json -Raw | ConvertFrom-Json
+            @("### $($r.machine), $($r.rclone), ${{ matrix.server }}", '') + $r.table | Add-Content $env:GITHUB_STEP_SUMMARY
           }
-          $code = $LASTEXITCODE
-          if ($server.HasExited) { Write-Host "::error::The S3 server exited with $($server.ExitCode)" }
-          if ($code -ne 0) { Get-Content "$dir\out.log", "$dir\err.log" -Tail 40 }
-          exit $code
-      - name: Show the table
-        if: always() && matrix.part == 'bench'
+          if ($server.HasExited) { Write-Host "::error::The S3 server exited with $($server.ExitCode)"; $failed++ }
+          if ($failed) { Get-Content "$dir\out.log", "$dir\err.log" -Tail 40; exit 1 }
+
+      - name: Collect logs
+        if: always()
         shell: pwsh
         run: |
-          if (Test-Path sync-results.json) {
-            $r = Get-Content sync-results.json -Raw | ConvertFrom-Json
-            "### Sync on $($r.machine), $($r.rclone)", '' + $r.table | Add-Content $env:GITHUB_STEP_SUMMARY
-          }
-          Get-Content C:\HydrantSyncBench\*.log*, C:\HydrantSyncBench\run*\*.log* -Tail 15 -ErrorAction SilentlyContinue | Select-Object -Last 60
+          New-Item -ItemType Directory -Force sync-logs | Out-Null
+          Copy-Item sync-results.json, "$env:RUNNER_TEMP\s3\*.log", C:\HydrantSyncBench\run*\*.log, C:\HydrantSyncBench\run*\*.err sync-logs -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
-        if: always() && matrix.part == 'bench'
+        if: always()
         with:
-          name: sync-results-${{ matrix.server }}
-          path: sync-results.json
+          name: sync-${{ matrix.server }}-${{ matrix.part }}
+          path: sync-logs

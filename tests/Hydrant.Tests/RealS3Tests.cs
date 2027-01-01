@@ -49,6 +49,8 @@ public sealed class RealS3Tests
             string how = "accepted";
             try { await send(); }
             catch (PreconditionFailedException) { how = ""; }
+            // AWS answers 404 instead of 412 when If-Match names an object that no longer exists.
+            catch (CloudStoreException ex) when (content == "(none)" && ex.Message.Contains(" 404 ", StringComparison.Ordinal)) { how = ""; }
             catch (Exception ex) { how = ex.Message; }
             string now = await Read(s3, path);
             if (how.Length > 0 || now != content)
