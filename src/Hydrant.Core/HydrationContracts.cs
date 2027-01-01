@@ -15,7 +15,8 @@ public sealed record TransferContext(
     string RelativePath,
     string Sha256Hex,
     uint ProcessId,
-    byte PriorityHint);
+    byte PriorityHint,
+    long FileId = 0);
 
 public sealed record HydrationRequest(
     TransferContext Context,
@@ -72,6 +73,13 @@ public interface ICfExecutor
     /// Caller guarantees offset/length still satisfy the 4 KB / EOF alignment rule.
     /// </summary>
     int FailTransfer(TransferContext context, long offset, long length, int cloudStatus);
+
+    /// <summary>
+    /// Opens the request's file so its TransferKey resolves again, and returns the handle to dispose.
+    /// cldflt.sys rejects every answer to a request once the file's last handle is closed, yet still
+    /// counts that request as pending. Returns null when the file can't be opened.
+    /// </summary>
+    IDisposable? HoldFileOpen(TransferContext context) => null;
 }
 
 public interface IBlobStore

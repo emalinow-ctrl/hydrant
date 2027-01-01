@@ -74,7 +74,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
     {
         _syncRootPath = Path.GetFullPath(syncRootPath);
         _blobStore = blobStore;
-        _executor = new Win32CfExecutor();
+        _executor = new Win32CfExecutor(_syncRootPath);
         _trace = trace;
         _hydrateMode = hydrateMode;
         _policy = policy;
@@ -609,7 +609,8 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
             path,
             shaHex,
             pid,
-            info.PriorityHint);
+            info.PriorityHint,
+            info.FileId);
 
         _coordinator.EnqueueFetch(new HydrationRequest(
             ctx,
@@ -787,6 +788,7 @@ internal sealed class CfSyncProvider : ICfCallbackSink, IVfsHost
             CfNative.CfDisconnectSyncRoot(_connectionKey);
         }
         _coordinator.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _executor.Dispose();
         if (_selfHandle.IsAllocated)
         {
             _selfHandle.Free();

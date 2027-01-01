@@ -28,6 +28,15 @@ public struct NATIVE_OVERLAPPED
     public nint EventHandle;
 }
 
+/// <summary>FILE_ID_DESCRIPTOR with Type = FileIdType (0), a 64-bit NTFS file ID.</summary>
+[StructLayout(LayoutKind.Explicit, Size = 24)]
+public struct FILE_ID_DESCRIPTOR
+{
+    [FieldOffset(0)] public uint Size;
+    [FieldOffset(4)] public int Type;
+    [FieldOffset(8)] public long FileId;
+}
+
 [SupportedOSPlatform("windows")]
 public static unsafe partial class Kernel32Native
 {
@@ -75,6 +84,15 @@ public static unsafe partial class Kernel32Native
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
         nint hTemplateFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial nint OpenFileById(
+        nint hVolumeHint,
+        FILE_ID_DESCRIPTOR* lpFileId,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        void* lpSecurityAttributes,
+        uint dwFlagsAndAttributes);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -398,7 +398,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         int hr;
                         lock (state.TransferSync)
                         {
-                            hr = _executor.TransferData(ctx, claim.Range.Start, rentedBuffer.AsMemory(0, localLength));
+                            hr = TransferOrReopen(ctx, claim.Range.Start, rentedBuffer.AsMemory(0, localLength));
                         }
                         long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
 
@@ -449,7 +449,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                         int hr;
                         lock (state.TransferSync)
                         {
-                            hr = _executor.TransferData(ctx, slice.Start, rentedBuffer.AsMemory(localOffset, localLength));
+                            hr = TransferOrReopen(ctx, slice.Start, rentedBuffer.AsMemory(localOffset, localLength));
                         }
                         _trace.Record(new HydrationEvent(
                             DateTimeOffset.UtcNow,
@@ -976,7 +976,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                 int hr;
                                 lock (state.TransferSync)
                                 {
-                                    hr = _executor.TransferData(
+                                    hr = TransferOrReopen(
                                         head.Context,
                                         head.Claim.Range.Start,
                                         head.Buffer.AsMemory(0, localLength));
@@ -1080,7 +1080,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
                                 int hr;
                                 lock (state.TransferSync)
                                 {
-                                    hr = _executor.TransferData(target, part.Start, head.Buffer.AsMemory(localOffset, localLength));
+                                    hr = TransferOrReopen(target, part.Start, head.Buffer.AsMemory(localOffset, localLength));
                                 }
                                 long hopT5 = _timing is not null ? Stopwatch.GetTimestamp() : 0;
                                 if (IsRequestGone(hr))
@@ -1272,6 +1272,35 @@ public sealed class HydrationCoordinator : IAsyncDisposable
         hr == HrRequestCanceled || hr == HrRequestAborted ||
         hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_CANCELED || hr == CloudStatus.STATUS_CLOUD_FILE_REQUEST_ABORTED;
 
+    /// <summary>
+    /// Sends data and, if cldflt.sys says the request is gone, sends it once more with the file held open.
+    /// A FETCH_DATA that arrives while the previous transfer is finishing can lose its last reader before
+    /// Hydrant answers. cldflt.sys then rejects the answer without sending a CANCEL, but keeps the request
+    /// pending: after the next dehydrate every read of the file waits on it until the 60 s timeout.
+    /// </summary>
+    private int TransferOrReopen(TransferContext ctx, long offset, ReadOnlyMemory<byte> data)
+    {
+        int hr = _executor.TransferData(ctx, offset, data);
+        if (!IsRequestGone(hr))
+        {
+            return hr;
+        }
+        using IDisposable? held = _executor.HoldFileOpen(ctx);
+        return held is null ? hr : _executor.TransferData(ctx, offset, data);
+    }
+
+    /// <summary>Same as <see cref="TransferOrReopen"/> for a failure status: it has to reach the request too.</summary>
+    private int FailOrReopen(TransferContext ctx, long offset, long length, int failStatus)
+    {
+        int hr = _executor.FailTransfer(ctx, offset, length, failStatus);
+        if (!IsRequestGone(hr))
+        {
+            return hr;
+        }
+        using IDisposable? held = _executor.HoldFileOpen(ctx);
+        return held is null ? hr : _executor.FailTransfer(ctx, offset, length, failStatus);
+    }
+
     private static List<(TransferContext Target, ByteRange Part)> PlanDeliveryLocked(
         FileHydrationState state,
         TransferContext claimContext,
@@ -1434,7 +1463,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
             }
             foreach (var (target, part) in targets)
             {
-                if (IsRequestGone(_executor.FailTransfer(target, part.Start, part.Length, failStatus)))
+                if (IsRequestGone(FailOrReopen(target, part.Start, part.Length, failStatus)))
                 {
                     lock (state.Sync)
                     {

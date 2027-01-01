@@ -1,12 +1,61 @@
 using System.Runtime.Versioning;
+using Microsoft.Win32.SafeHandles;
 using Hydrant.Core;
 using Hydrant.Interop;
 
 namespace Hydrant.Cli;
 
 [SupportedOSPlatform("windows10.0.16299")]
-internal sealed unsafe class Win32CfExecutor : ICfExecutor
+internal sealed unsafe class Win32CfExecutor(string syncRootPath) : ICfExecutor, IDisposable
 {
+    private const uint ShareAll =
+        Kernel32Native.FILE_SHARE_READ | Kernel32Native.FILE_SHARE_WRITE | Kernel32Native.FILE_SHARE_DELETE;
+
+    // OpenFileById needs any handle on the same volume. Opened on first use: most mounts never need it.
+    private readonly Lazy<SafeFileHandle> _volumeHint = new(() => new SafeFileHandle(
+        Kernel32Native.CreateFileW(
+            syncRootPath,
+            Kernel32Native.FILE_READ_ATTRIBUTES,
+            ShareAll,
+            null,
+            Kernel32Native.OPEN_EXISTING,
+            Kernel32Native.FILE_FLAG_BACKUP_SEMANTICS,
+            0),
+        ownsHandle: true));
+
+    public IDisposable? HoldFileOpen(TransferContext context)
+    {
+        // By file ID, not path: the file may have been renamed since the request arrived.
+        if (context.FileId == 0 || _volumeHint.Value.IsInvalid)
+        {
+            return null;
+        }
+        var id = new FILE_ID_DESCRIPTOR { Size = (uint)sizeof(FILE_ID_DESCRIPTOR), FileId = context.FileId };
+        var handle = new SafeFileHandle(
+            Kernel32Native.OpenFileById(
+                _volumeHint.Value.DangerousGetHandle(),
+                &id,
+                Kernel32Native.FILE_READ_ATTRIBUTES,
+                ShareAll,
+                null,
+                0),
+            ownsHandle: true);
+        if (handle.IsInvalid)
+        {
+            handle.Dispose();
+            return null;
+        }
+        return handle;
+    }
+
+    public void Dispose()
+    {
+        if (_volumeHint.IsValueCreated)
+        {
+            _volumeHint.Value.Dispose();
+        }
+    }
+
     public int TransferData(TransferContext context, long offset, ReadOnlyMemory<byte> data)
     {
         RangeMath.ValidateTransferRange(offset, data.Length, context.FileSize);
