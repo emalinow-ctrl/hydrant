@@ -214,6 +214,61 @@ public sealed class CoalescedRequestTests
 
         Assert.DoesNotContain(exec.Present, b => b);
     }
+
+    /// <summary>Returns one error for the first transfer under a key, and accepts everything else.</summary>
+    private sealed class RejectOnceExecutor(long rejectedKey, int error) : ICfExecutor
+    {
+        private readonly Lock _sync = new();
+        private bool _rejected;
+        public List<(long RequestKey, long Offset)> Accepted { get; } = [];
+
+        public int TransferData(TransferContext context, long offset, ReadOnlyMemory<byte> data)
+        {
+            lock (_sync)
+            {
+                if (context.RequestKey == rejectedKey && !_rejected)
+                {
+                    _rejected = true;
+                    return error;
+                }
+                Accepted.Add((context.RequestKey, offset));
+                return CloudStatus.STATUS_SUCCESS;
+            }
+        }
+
+        public int FailTransfer(TransferContext context, long offset, long length, int cloudStatus) => CloudStatus.STATUS_SUCCESS;
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x8007018E), true)]  // 398 ERROR_CLOUD_FILE_REQUEST_CANCELED
+    [InlineData(unchecked((int)0x80070189), true)]  // 393 ERROR_CLOUD_FILE_REQUEST_ABORTED
+    [InlineData(unchecked((int)0x8007018B), false)] // 395 ERROR_CLOUD_FILE_ACCESS_DENIED
+    public async Task OnlyCanceledAndAbortedTransfersDropTheRequest(int error, bool requestGone)
+    {
+        const int chunk = 65_536;
+        var (data, sha) = Blob(2 * chunk);
+        var store = new GatedStore(data);
+        var exec = new RejectOnceExecutor(rejectedKey: 502, error);
+        var trace = new HydrationTraceLog();
+        await using var coordinator = new HydrationCoordinator(store, exec, trace, maxConcurrency: 1, maxChunkSize: chunk);
+
+        var reader1 = new TransferContext(1, 30, RequestKey: 501, 0, data.Length, "shared.bin", sha, 1, 1);
+        var reader2 = new TransferContext(1, 30, RequestKey: 502, 0, data.Length, "shared.bin", sha, 2, 1);
+        coordinator.EnqueueFetch(new HydrationRequest(reader2, 0, data.Length, 0, data.Length));
+        await store.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        coordinator.EnqueueFetch(new HydrationRequest(reader1, 0, data.Length, 0, data.Length));
+        store.Release.SetResult();
+        await coordinator.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Reader 2's first chunk is rejected. It is offered the second one only if it is still waiting.
+        Assert.Contains((501L, 0L), exec.Accepted);
+        Assert.Contains((501L, (long)chunk), exec.Accepted);
+        Assert.Equal(!requestGone, exec.Accepted.Contains((502L, (long)chunk)));
+
+        HydrationEvent rejected = Assert.Single(trace.Snapshot(), e => e.Kind == HydrationEventKind.TransferFailed);
+        Assert.Equal(error, rejected.Status);
+        Assert.Equal(requestGone ? "request 502 already gone" : null, rejected.Note);
+    }
 }
 
 public sealed class PerFileOrderTests

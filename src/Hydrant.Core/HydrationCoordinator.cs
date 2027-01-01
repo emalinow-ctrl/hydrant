@@ -1266,7 +1266,7 @@ public sealed class HydrationCoordinator : IAsyncDisposable
     }
 
     private const int HrRequestCanceled = unchecked((int)0x8007018E);
-    private const int HrRequestAborted = unchecked((int)0x8007018B);
+    private const int HrRequestAborted = unchecked((int)0x80070189);
 
     private static bool IsRequestGone(int hr) =>
         hr == HrRequestCanceled || hr == HrRequestAborted ||
