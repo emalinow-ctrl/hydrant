@@ -240,6 +240,34 @@ public sealed class UploadPipelineTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task TwoConflictsOnOneFileInTheSameSecondKeepBothCopies(bool pullFirst)
+    {
+        await using Rig rig = Open(); // its clock stands still
+        await using var engine = new SyncEngine(rig.Journal, _store, _store, rig.State, _root, new UploadPipelineOptions { DeviceName = "laptop", UtcNow = () => Clock });
+        WriteLocal("a.txt", 100, 30);
+        await Record(rig, JournalRecordKind.Write, "a.txt");
+        await engine.RunOnceAsync(default);
+
+        var edits = new List<byte[]>();
+        for (int i = 1; i <= 2; i++)
+        {
+            edits.Add(WriteLocal("a.txt", 100, 30 + i, minuteOffset: i));
+            await Record(rig, JournalRecordKind.Write, "a.txt");
+            _s3.Put("a.txt", [(byte)i]);
+            SyncRunResult r = await (pullFirst ? engine.RunOnceAsync(default) : engine.PushOnceAsync(default));
+            Assert.Equal((0, 0, 1), (r.Pull.Failed, r.Push.Failed, r.Pull.Conflicts + r.Push.Conflicts));
+            await engine.RunOnceAsync(default);
+        }
+
+        string[] copies = [.. _s3.Keys.Where(k => k.StartsWith("a.conflict-laptop-", StringComparison.Ordinal))];
+        Assert.Equal(edits, copies.Select(k => _s3.Get(k)!));
+        Assert.Equal(edits, copies.Select(k => File.ReadAllBytes(Path.Combine(_root, k))));
+        Assert.Equal(new byte[] { 2 }, File.ReadAllBytes(Path.Combine(_root, "a.txt")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task AnInterruptedEditNeverReplacesANewerVersion(bool pullFirst)
     {
         byte[] edit = await StopAnEditHalfway();

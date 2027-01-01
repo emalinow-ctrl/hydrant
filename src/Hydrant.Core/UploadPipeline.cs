@@ -412,7 +412,7 @@ public sealed class UploadPipeline
             {
                 // Keep both: this version moves aside to a conflict copy, here and on the remote, and the pull side
                 // brings the remote version down to the original name.
-                string copy = ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+                string copy = FreeConflictCopyName(_root, path, _options.DeviceName, _options.UtcNow());
                 string copyFull = LocalPath(copy);
                 File.Move(info.FullName, copyFull, overwrite: false);
                 await _journal.AppendAsync(new JournalRecord(0, JournalRecordKind.Conflict, path, copy, conflict.Actual,
@@ -680,6 +680,19 @@ public sealed class UploadPipeline
         string ext = dot > 0 ? file[dot..] : string.Empty;
         string safeDevice = new([.. (string.IsNullOrWhiteSpace(device) ? "device" : device).Select(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' ? ch : '_')]);
         return $"{dir}{stem}.conflict-{safeDevice}-{utc.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture)}{ext}";
+    }
+
+    /// <summary>The name for now, or for the next second no copy has yet: a file can conflict twice within one.</summary>
+    internal static string FreeConflictCopyName(string root, string path, string device, DateTime utc)
+    {
+        for (; ; utc = utc.AddSeconds(1))
+        {
+            string copy = ConflictCopyName(path, device, utc);
+            if (!Path.Exists(Path.Combine(root, copy)))
+            {
+                return copy;
+            }
+        }
     }
 
     /// <summary>

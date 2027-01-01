@@ -172,7 +172,7 @@ public sealed class RemoteChangePuller
             }
             else
             {
-                string copy = UploadPipeline.ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+                string copy = UploadPipeline.FreeConflictCopyName(_root, path, _options.DeviceName, _options.UtcNow());
                 File.Move(left, LocalPath(copy), overwrite: false);
                 await RecordConflictAsync(path, copy, RemoteVersion.None, new Counters(), ct).ConfigureAwait(false);
             }
@@ -328,7 +328,7 @@ public sealed class RemoteChangePuller
 
     private async Task MoveLocalAsideAsync(string path, RemoteVersion remote, Counters c, CancellationToken ct)
     {
-        string copy = UploadPipeline.ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+        string copy = UploadPipeline.FreeConflictCopyName(_root, path, _options.DeviceName, _options.UtcNow());
         File.Move(LocalPath(path), LocalPath(copy), overwrite: false);
         await RecordConflictAsync(path, copy, remote, c, ct).ConfigureAwait(false);
     }
@@ -426,7 +426,7 @@ public sealed class RemoteChangePuller
             TryDelete(old);
             return;
         }
-        string copy = UploadPipeline.ConflictCopyName(path, _options.DeviceName, _options.UtcNow());
+        string copy = UploadPipeline.FreeConflictCopyName(_root, path, _options.DeviceName, _options.UtcNow());
         File.Move(old, LocalPath(copy), overwrite: false);
         await RecordConflictAsync(path, copy, remote, c, ct).ConfigureAwait(false);
     }
