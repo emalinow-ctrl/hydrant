@@ -313,7 +313,10 @@ for ($i = 0; $i -lt 200; $i++) {
 Write-Step "Computing SHA-256 reference hashes"
 $hashParSingle   = [BenchRunner]::HashStripes($bigPath, 8, 32, 0)
 $hashWanSeq      = [BenchRunner]::HashStripes($bigPath, 1, 32, 0)
-$hashWanPar      = [BenchRunner]::HashStripes($bigPath, 8, 4, 32MB)
+# The 8-reader WAN test reads 192..224 MB, a region the sequential WAN test before it (0..32 MB)
+# never touches, so no tool can serve it from data the earlier test already fetched or cached.
+$wanParBase      = 192MB
+$hashWanPar      = [BenchRunner]::HashStripes($bigPath, 8, 4, $wanParBase)
 $hashMulti       = [BenchRunner]::HashFiles($multiSrc)
 $hashSmall       = [BenchRunner]::HashFiles($smallSrc)
 
@@ -393,7 +396,7 @@ function Run-ToolSuite([string]$toolName, [string]$url, [string]$manifestJson, [
             $res["small_200x64KB"]    = [BenchRunner]::RunParallelMultiFile($smallPaths, $hashSmall, 8)
         } else {
             $res["wan_seq_32MB"]      = [BenchRunner]::RunParallelSingleFile($probe, $hashWanSeq, 1, 32, 0)
-            $res["wan_par_8x4MB"]     = [BenchRunner]::RunParallelSingleFile($probe, $hashWanPar, 8, 4, 32MB)
+            $res["wan_par_8x4MB"]     = [BenchRunner]::RunParallelSingleFile($probe, $hashWanPar, 8, 4, $wanParBase)
         }
 
         $proc.Refresh()
