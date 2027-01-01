@@ -74,7 +74,7 @@ $HydrantExe = (Resolve-Path $HydrantExe).Path
 $Rclone = (Get-Command $Rclone).Source
 # Chocolatey puts a launcher on PATH. Run rclone itself, or its time and memory are the launcher's.
 if ($Rclone -like "*\chocolatey\bin\*") {
-    $Rclone = (Get-ChildItem "$env:ChocolateyInstall\lib\rclone" -Recurse -Filter rclone.exe | Select-Object -First 1).FullName
+    $Rclone = (Get-ChildItem (Join-Path (Split-Path (Split-Path $Rclone)) "lib") -Recurse -Filter rclone.exe | Select-Object -First 1).FullName
 }
 
 function Write-Step($text) { Write-Host "== $text" -ForegroundColor Cyan }
