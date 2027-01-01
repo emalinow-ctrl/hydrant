@@ -187,7 +187,7 @@ The 40 ms WAN numbers above come from a proxy on `127.0.0.1` that delays each re
 
 - **Hydrant is ready about twice as fast as rclone**, and with `--streaming` it has the fastest random reads and scrubs of the mounts.
 - **rclone was usually faster at sequential reads here**, though the link varied a lot. The sequential lead in the tables above doesn't carry over to this link.
-- **Random reads cost about four round trips where one is enough.** For any read of 64 KB or more, the `raw` client asks for a 64 MiB range. When the next read is elsewhere, it drops that connection and opens a new one. Twelve random 64 KB reads per row:
+- **Random reads cost about four round trips where one is enough.** For any read of 64 KB or more, the `raw` client asked for a 64 MiB range. When the next read was elsewhere, it dropped that connection and opened a new one. This is fixed, see below. Twelve random 64 KB reads per row:
 
 | Mount, `--http-client` | Median (ms) | New connections | Received for 0.75 MB read |
 |---|---:|---:|---:|
@@ -196,9 +196,24 @@ The 40 ms WAN numbers above come from a proxy on `127.0.0.1` that delays each re
 | `partial`, `raw` | 326 | 11 | 71.9 MB |
 | `partial`, `sockets` | 156 | 1 | 1.0 MB |
 
-For random access to a distant server, `--http-client sockets` is the better choice for now. Its sequential speed on this link wasn't measured.
+#### After the random-read fix
 
-**Changed after this run.** The `raw` client now asks for a lone 64 KB read plus the next 64 KB (256 KB at the start of a file) and keeps the connection. It opens the 64 MiB range only from the third contiguous read. Against a local server that logs each request, twelve random 64 KB reads went from 82 to 84 MB sent over 12 connections to 1.5 MB over 2. This link hasn't been measured again, so the table above and the advice to use `sockets` still describe the older client.
+The `raw` client now asks for a lone 64 KB read plus the next 64 KB (256 KB at the start of a file) and keeps the connection. It opens the 64 MiB range only from the third contiguous read. Against a local server that logs each request, twelve random 64 KB reads went from 82 to 84 MB sent over 12 connections to 1.5 MB over 2.
+
+The same link was measured again later that day (76 ms round trip, Defender off), with the builds before and after the fix in alternating order. Medians of 4 rounds, and every byte matched:
+
+| Tool | Random 64 KB (ms) | Scrub 1 MB (ms) | Sequential, MB/s (range) |
+|---|---:|---:|---:|
+| http | 81 | 399 | 4.4 (1.6 to 4.6) |
+| Hydrant `--streaming`, before | 338 | 796 | 9.1 (4.9 to 11.4) |
+| Hydrant `--streaming`, after | **83** | **252** | 10.2 (5.5 to 10.7) |
+| Hydrant `--policy partial`, before | 383 | 869 | 8.6 (7.4 to 9.8) |
+| Hydrant `--policy partial`, after | **95** | **455** | 12.3 (10.9 to 14.0) |
+
+- **Random reads are about four times faster.** With `--streaming` they now take about as long as the plain HTTP client, so there is no longer a reason to switch to `--http-client sockets` for them.
+- **Ready time and the first 64 KB didn't change.** Sequential speed didn't drop, but with `--streaming` it varied too much to call a gain.
+- **Sequential 64 KB reads that start mid-file pay slightly more at first.** With `--streaming`, the first 1 MB took 578 ms instead of 554 ms (medians of 4). By 8 MB the two builds overlapped.
+- **rclone and `sockets` weren't measured again**, so their rows above are from the earlier run.
 
 ### First 64 KB on a fresh mount
 
