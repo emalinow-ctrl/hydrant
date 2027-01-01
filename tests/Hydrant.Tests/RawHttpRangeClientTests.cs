@@ -264,6 +264,86 @@ public sealed class RawHttpRangeClientTests
     }
 
     [Fact]
+    public async Task SequentialReadsAreServedWhileTheReadAheadIsStillDownloading()
+    {
+        // On a link the read-ahead requests have to share, a whole slot takes seconds. The server
+        // holds back everything past the first 1 MiB of each read-ahead response until the client
+        // has read that much.
+        const int block = 1024 * 1024;
+        byte[] payload = new byte[24 * block];
+        new Random(11).NextBytes(payload);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var cts = new CancellationTokenSource();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task server = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(cts.Token); }
+                catch { break; }
+                _ = ServeAsync(client);
+            }
+        });
+
+        async Task ServeAsync(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    NetworkStream ns = client.GetStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = await ns.ReadAsync(buf, cts.Token)) > 0)
+                    {
+                        string range = Encoding.ASCII.GetString(buf, 0, n).Split("\r\n").First(l => l.StartsWith("Range: bytes=", StringComparison.Ordinal));
+                        string[] parts = range["Range: bytes=".Length..].Split('-');
+                        int start = int.Parse(parts[0]);
+                        int len = Math.Min(payload.Length - 1, int.Parse(parts[1])) - start + 1;
+                        await ns.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\n\r\n"), cts.Token);
+                        int first = Math.Min(len, block);
+                        await ns.WriteAsync(payload.AsMemory(start, first), cts.Token);
+                        if (len > first)
+                        {
+                            await release.Task.WaitAsync(cts.Token);
+                            await ns.WriteAsync(payload.AsMemory(start + first, len - first), cts.Token);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException)
+            {
+            }
+        }
+
+        try
+        {
+            using var raw = new RawHttpRangeClient();
+            var url = new Uri($"http://127.0.0.1:{port}/shared-link.bin");
+            void ReadBlock(int i)
+            {
+                byte[] dst = new byte[block];
+                Assert.Equal(block, raw.ReadRange(url, (long)i * block, dst, null, maxRetries: 1, CancellationToken.None));
+                Assert.True(payload.AsSpan(i * block, block).SequenceEqual(dst), $"Block {i} bytes differ.");
+            }
+
+            await Task.Run(() => { ReadBlock(0); ReadBlock(1); }).WaitAsync(TimeSpan.FromSeconds(10));
+            release.SetResult();
+            await Task.Run(() => { for (int i = 2; i < 24; i++) ReadBlock(i); }).WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            cts.Cancel();
+            listener.Stop();
+            await server;
+        }
+    }
+
+    [Fact]
     public async Task FollowsAndCaches302RedirectAndStripsBearerOnCrossOrigin()
     {
         byte[] payload = new byte[128 * 1024];
@@ -474,6 +554,62 @@ public sealed class RawHttpRangeClientTests
         Assert.True(server.Ranges.Length <= readers * 4, $"{server.Ranges.Length} requests for {readers * 32} reads");
     }
 
+    [Fact]
+    public async Task DistantSequentialReaderKeepsOneStreamWhenTheLinkIsTheLimit()
+    {
+        const int block = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * block, delayMs: 40, bytesPerMs: 20 * 1024);
+        using var raw = new RawHttpRangeClient();
+        server.AssertRead(raw, 40 * block, Kb64); // measures the round trip
+
+        for (int i = 0; i < 8; i++)
+        {
+            server.AssertRead(raw, i * block, block);
+        }
+
+        Assert.Equal([(40L * block, 2L * Kb64), (0L, 64L * block)], server.Ranges);
+    }
+
+    [Fact]
+    public async Task DistantSequentialReaderGetsTheReadAheadWhenTheReceiveWindowIsTheLimit()
+    {
+        const int block = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * block, delayMs: 40, bytesPerMs: 110 * 1024); // about one window per round trip
+        using var raw = new RawHttpRangeClient();
+        server.AssertRead(raw, 40 * block, Kb64); // measures the round trip
+
+        for (int i = 0; i < 32; i++)
+        {
+            server.AssertRead(raw, i * block, block);
+        }
+
+        Assert.True(server.Ranges.Length > 4, $"{server.Ranges.Length} requests: the read-ahead never started.");
+    }
+
+    [Fact]
+    public async Task OverlappingRequestsOfOneReaderShareItsStream()
+    {
+        // Windows asks for the next range before the previous one is answered.
+        const int block = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * block, delayMs: 40, bytesPerMs: 20 * 1024);
+        using var raw = new RawHttpRangeClient();
+        server.AssertRead(raw, 40 * block, Kb64);
+
+        server.AssertRead(raw, 0, block);
+        Task previous = Task.CompletedTask;
+        for (int i = 1; i < 8; i++)
+        {
+            int at = i * block;
+            Task next = Task.Run(() => server.AssertRead(raw, at, block));
+            await Task.Delay(10);
+            await previous;
+            previous = next;
+        }
+        await previous;
+
+        Assert.Equal(2, server.Ranges.Length);
+    }
+
     /// <summary>Keep-alive server that records each connection and each requested range (clamped to the file).</summary>
     private sealed class RecordingRangeServer : IAsyncDisposable
     {
@@ -482,10 +618,14 @@ public sealed class RawHttpRangeClientTests
         private readonly List<(long Start, long Length)> _ranges = [];
         private readonly Task _acceptLoop;
         private readonly Uri _url;
+        private readonly int _delayMs;
+        private readonly int _bytesPerMs;
         private int _connections;
 
-        public RecordingRangeServer(int size)
+        public RecordingRangeServer(int size, int delayMs = 0, int bytesPerMs = 0)
         {
+            _delayMs = delayMs;
+            _bytesPerMs = bytesPerMs;
             Payload = new byte[size];
             new Random(11).NextBytes(Payload);
             _listener.Start();
@@ -539,9 +679,15 @@ public sealed class RawHttpRangeClientTests
                         int end = (int)Math.Min(Payload.Length - 1, long.Parse(parts[1]));
                         int length = end - start + 1;
                         lock (_ranges) { _ranges.Add((start, length)); }
+                        if (_delayMs > 0) await Task.Delay(_delayMs, _cts.Token);
                         string hdr = $"HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\nContent-Range: bytes {start}-{end}/{Payload.Length}\r\nETag: \"v1\"\r\n\r\n";
                         await ns.WriteAsync(Encoding.ASCII.GetBytes(hdr), _cts.Token);
-                        await ns.WriteAsync(Payload.AsMemory(start, length), _cts.Token);
+                        int chunk = _bytesPerMs > 0 ? _bytesPerMs * 16 : length;
+                        for (int sent = 0; sent < length; sent += chunk)
+                        {
+                            if (_bytesPerMs > 0) await Task.Delay(16, _cts.Token);
+                            await ns.WriteAsync(Payload.AsMemory(start + sent, Math.Min(chunk, length - sent)), _cts.Token);
+                        }
                     }
                 }
                 catch

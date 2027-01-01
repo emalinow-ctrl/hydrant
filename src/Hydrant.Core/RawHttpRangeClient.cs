@@ -41,6 +41,12 @@ public sealed class RawHttpRangeClient : IDisposable
     /// <summary>A run is sequential once this many bytes were read contiguously before the current read.</summary>
     private const long SequentialMinRunBytes = 128 * 1024;
 
+    /// <summary>Time to first byte from which a link counts as distant.</summary>
+    private const double WanRttMs = 15.0;
+
+    /// <summary>Receive buffer, and so the most bytes one connection can have in flight.</summary>
+    private const int ReceiveWindowBytes = 4 * 1024 * 1024;
+
     private readonly string? _bearerToken;
     private readonly int _timeoutMs;
     private readonly ConcurrentDictionary<EndpointKey, ConcurrentBag<PooledConn>> _pools = new();
@@ -53,6 +59,7 @@ public sealed class RawHttpRangeClient : IDisposable
     private ManualResetEventSlim? _warmUpGate;
     private EndpointKey _warmUpEndpoint;
     private int _activePrefetchers;
+    private long _readAheadLastUse;
     private int _disposed;
 
     public RawHttpRangeClient(string? bearerToken = null, int timeoutMs = 30_000)
@@ -223,6 +230,30 @@ public sealed class RawHttpRangeClient : IDisposable
             return 0;
         }
 
+        SeqTracker tracker = _seqTrackers.GetOrAdd(url.AbsoluteUri, static _ => new SeqTracker());
+        ReadRun run = tracker.NoteRead(offset, destination.Length, out int runReads, out long runBytes);
+        try
+        {
+            return ReadRangeCore(url, tracker, run, runReads, runBytes, offset, destination, expectedStrongETag, maxRetries, cancellationToken);
+        }
+        finally
+        {
+            run.Complete(offset + destination.Length);
+        }
+    }
+
+    private int ReadRangeCore(
+        Uri url,
+        SeqTracker tracker,
+        ReadRun run,
+        int runReads,
+        long runBytes,
+        long offset,
+        Span<byte> destination,
+        string? expectedStrongETag,
+        int maxRetries,
+        CancellationToken cancellationToken)
+    {
         long endInclusive = offset + destination.Length - 1;
         Uri originalUrl = url;
         bool usedCachedRedirect = _resolvedRedirects.TryGetValue(originalUrl.AbsoluteUri, out Uri? effectiveUrl);
@@ -232,19 +263,20 @@ public sealed class RawHttpRangeClient : IDisposable
         bool isHttps = string.Equals(effectiveUrl.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var endpoint = new EndpointKey(effectiveUrl.Host, effectiveUrl.Port, isHttps);
         byte[] prefix = GetOrBuildPrefix(effectiveUrl, allowAuth);
-        SeqTracker tracker = _seqTrackers.GetOrAdd(originalUrl.AbsoluteUri, static _ => new SeqTracker());
-        tracker.NoteRead(offset, destination.Length, out int runReads, out long runBytes);
 
         // Fast path 1: serve from an active parallel read-ahead if it already covers this offset.
         // This has to come before the single-socket streaming paths: once a large sequential read
         // has been handed off to the multi-slot prefetcher, every following block is served here.
         if (TryServeFromReadAhead(tracker, offset, destination, expectedStrongETag, cancellationToken, out int streamedBytes))
         {
+            run.Streaming = false;
             return streamedBytes;
         }
 
         // Fast path 2: continue reading directly from an already-open streaming HTTP/1.1 cursor
         // (zero HTTP headers, zero extra RTT, zero extra memcpy, zero background threads).
+        // Windows often asks for the next range before the previous one is done, so let that finish.
+        run.WaitForStream(offset, cancellationToken);
         if (TryServeFromStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, expectedStrongETag, out int directStreamBytes))
         {
             return directStreamBytes;
@@ -253,9 +285,14 @@ public sealed class RawHttpRangeClient : IDisposable
         // Fast path 3: one request that also covers reads likely to follow. An isolated 64 KB read
         // asks for itself plus a small tail, so its connection stays reusable when the next read is
         // elsewhere. Only a run that is already sequential opens the 64 MiB streaming window.
-        // Reads of 256 KB and up skip this: they request exactly what they need below, and the
-        // parallel read-ahead takes over once they turn out to be contiguous.
-        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes);
+        // Nearby, reads of 256 KB and up skip this: they request exactly what they need below, and
+        // the parallel read-ahead takes over once they turn out to be contiguous.
+        // A read that beats the warm-up's measurement counts as distant; if it was not, the first
+        // block already hands over to the read-ahead.
+        double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
+        bool maybeWan = rttMs >= WanRttMs || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
+        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, streamLarge: maybeWan || ReadAheadBusy);
+        run.Streaming = windowBytes == StreamWindowBytes;
         if (windowBytes > 0 &&
             TryOpenAndReadStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, windowBytes, isolated: runReads == 0, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
         {
@@ -411,12 +448,24 @@ public sealed class RawHttpRangeClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// True while some reader is using a read-ahead. On a nearby server one is enough to keep the
+    /// machine busy; a read-ahead per reader only adds copies and memory.
+    /// </summary>
+    private bool ReadAheadBusy =>
+        Volatile.Read(ref _activePrefetchers) > 0 &&
+        Environment.TickCount64 - Volatile.Read(ref _readAheadLastUse) < 100;
+
     /// <summary>How many bytes to request for a read, or 0 to request exactly the read itself.</summary>
-    private static long ChooseWindow(long offset, int length, int runReads, long runBytes)
+    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool streamLarge)
     {
         if (length >= ReadAheadMinReadBytes)
         {
-            return 0;
+            // On a distant link every new connection has to ramp up again, so a sequential reader
+            // keeps one stream. So do readers next to one that already has the read-ahead.
+            return !streamLarge ? 0
+                : offset == 0 || runBytes >= ReadAheadMinReadBytes ? StreamWindowBytes
+                : (long)length + TailBytes;
         }
         // Two contiguous reads are not enough: a random 64 KB read followed by one 4 KB read is common.
         if (runReads >= 2 && runBytes >= SequentialMinRunBytes)
@@ -501,7 +550,7 @@ public sealed class RawHttpRangeClient : IDisposable
     /// <summary>Test hook: extra time each new connection takes, to stand in for a slow network.</summary>
     internal int ConnectDelayForTestsMs { get; set; }
 
-    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = 4 * 1024 * 1024)
+    private PooledConn Connect(EndpointKey ep, int receiveBufferSize = ReceiveWindowBytes)
     {
         if (ConnectDelayForTestsMs > 0)
         {
@@ -586,7 +635,8 @@ public sealed class RawHttpRangeClient : IDisposable
         out bool keepAlive,
         out int retryStatus,
         out long firstByteTicks,
-        out Uri? redirectTarget)
+        out Uri? redirectTarget,
+        Action<int>? onProgress = null)
     {
         keepAlive = true;
         retryStatus = 0;
@@ -753,6 +803,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 break;
             }
             copied += n;
+            onProgress?.Invoke(copied);
         }
 
         // If server sent more bytes than destination (e.g. 200 OK), don't reuse dirty stream
@@ -811,6 +862,7 @@ public sealed class RawHttpRangeClient : IDisposable
         Span<byte> destination,
         string? expectedStrongETag,
         int maxRetries,
+        Action<int>? onProgress,
         CancellationToken cancellationToken)
     {
         long endInclusive = offset + destination.Length - 1;
@@ -838,7 +890,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 int reqLen = BuildRequest(conn!.ReqBuf, prefix, offset, endInclusive);
                 conn.SendAll(conn.ReqBuf.AsSpan(0, reqLen));
 
-                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks, out _);
+                int got = ReadResponse(conn, url, offset, destination, expectedStrongETag, out bool keepAlive, out int retryStatus, out long firstByteTicks, out _, onProgress);
                 long ttfbTicks = firstByteTicks - reqStartTicks;
                 if (ttfbTicks > 0)
                 {
@@ -1001,7 +1053,7 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
-        bool isWan = rttMs >= 15.0;
+        bool isWan = rttMs >= WanRttMs;
         bool likelyWan = isWan || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
         // On WAN offset 0, even a 64 KB MP4 ftyp header read pre-launches the first GOP in the same RTT;
         // otherwise require >= 256 KB so tiny random 64 KB reads don't over-fetch.
@@ -1129,7 +1181,8 @@ public sealed class RawHttpRangeClient : IDisposable
         long offset,
         int requestedLength,
         int got,
-        string? expectedStrongETag)
+        string? expectedStrongETag,
+        long readAheadGap = 0)
     {
         if (got <= 0 || got < requestedLength || requestedLength < 64 * 1024 || Volatile.Read(ref _disposed) != 0)
         {
@@ -1137,8 +1190,8 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
-        bool isWan = rttMs >= 15.0;
-        if (!isWan && requestedLength < 256 * 1024)
+        bool isWan = rttMs >= WanRttMs;
+        if (!isWan && (requestedLength < 256 * 1024 || ReadAheadBusy))
         {
             return;
         }
@@ -1175,7 +1228,7 @@ public sealed class RawHttpRangeClient : IDisposable
                         url,
                         endpoint,
                         prefix,
-                        offset + got,
+                        offset + got + readAheadGap,
                         expectedStrongETag,
                         slotSize,
                         numSlots);
@@ -1216,7 +1269,7 @@ public sealed class RawHttpRangeClient : IDisposable
                         url,
                         endpoint,
                         prefix,
-                        offset + got,
+                        offset + got + readAheadGap,
                         expectedStrongETag,
                         slotSize,
                         numSlots: 6);
@@ -1307,21 +1360,42 @@ public sealed class RawHttpRangeClient : IDisposable
         long offset,
         int requestedLength,
         int got,
-        string? expectedStrongETag)
+        string? expectedStrongETag,
+        long waitedTicks,
+        long streamedBytes,
+        out long streamKeeps)
     {
+        streamKeeps = 0;
         if (requestedLength < 256 * 1024 || got < requestedLength || Volatile.Read(ref _disposed) != 0)
         {
             return false;
         }
 
-        long nextOffset = offset + got;
+        // Parallel fetches only help a distant link when this connection is held back by its receive
+        // window. Slower than that, the link itself is the limit, and fetches further ahead would
+        // take bandwidth from the block the reader is waiting for. Well above one window per round
+        // trip, the server was only slow to answer, and another request would wait for that again.
+        double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
+        if (rttMs >= WanRttMs)
+        {
+            double bytesPerRoundTrip = streamedBytes * rttMs / HopTimingTracker.TicksToMs(waitedTicks);
+            if (streamedBytes < ReceiveWindowBytes || bytesPerRoundTrip is < ReceiveWindowBytes / 2 or > ReceiveWindowBytes * 2.0)
+            {
+                return false;
+            }
+            // The next window is already on its way, so the stream delivers it while the
+            // read-ahead, which starts behind it, waits out its first round trip.
+            streamKeeps = ReceiveWindowBytes;
+        }
+
+        long nextOffset = offset + got + streamKeeps;
         long knownFileSize = Volatile.Read(ref tracker.FileSize);
         if (knownFileSize > 0 && nextOffset >= knownFileSize)
         {
             return false;
         }
 
-        RecordSequentialProgress(tracker, url, endpoint, prefix, offset, requestedLength, got, expectedStrongETag);
+        RecordSequentialProgress(tracker, url, endpoint, prefix, offset, requestedLength, got, expectedStrongETag, streamKeeps);
 
         lock (tracker.Sync)
         {
@@ -1403,6 +1477,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 copied += take;
             }
 
+            long waitStart = Stopwatch.GetTimestamp();
             while (copied < want)
             {
                 int n = stream.Conn.Receive(destination[copied..want]);
@@ -1414,12 +1489,19 @@ public sealed class RawHttpRangeClient : IDisposable
                 copied += n;
             }
 
+            stream.WaitedTicks += Stopwatch.GetTimestamp() - waitStart;
             stream.NextOffset += copied;
             stream.Remaining -= copied;
             stream.LastAccessTick = Environment.TickCount64;
             bytesRead = copied;
 
-            if (TryHandOffToReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, copied, expectedStrongETag))
+            if (!stream.HandedOff &&
+                TryHandOffToReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, copied, expectedStrongETag, stream.WaitedTicks, stream.NextOffset - stream.StartOffset, out long keep))
+            {
+                stream.EndAfter(keep);
+            }
+
+            if (stream.Remaining == 0 && stream.HandedOff)
             {
                 // The parallel read-ahead now owns everything after this block; the rest of this
                 // single-socket window would only race it, so close the socket.
@@ -1627,6 +1709,10 @@ public sealed class RawHttpRangeClient : IDisposable
                     }
                 }
 
+                // A server can need tens of milliseconds to finish a long response before it answers
+                // again on that connection. Connecting anew is quicker unless the link is distant.
+                keepAlive &= windowBytes < StreamWindowBytes || HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks)) >= WanRttMs;
+
                 int bodyStart = headerEnd + 4;
                 int alreadyInBuf = filled - bodyStart;
                 int want = (int)Math.Min(destination.Length, contentLength);
@@ -1654,10 +1740,12 @@ public sealed class RawHttpRangeClient : IDisposable
                     copied += n;
                 }
 
+                long waitedTicks = Stopwatch.GetTimestamp() - firstByteTicks;
                 long leftInStream = contentLength - copied;
                 bytesRead = copied;
 
-                if (TryHandOffToReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, copied, expectedStrongETag))
+                bool handedOff = TryHandOffToReadAhead(tracker, url, endpoint, prefix, offset, destination.Length, copied, expectedStrongETag, waitedTicks, copied, out long keep);
+                if (handedOff && keep == 0)
                 {
                     conn.Dispose();
                     conn = null;
@@ -1673,7 +1761,15 @@ public sealed class RawHttpRangeClient : IDisposable
                         bufferedLen,
                         expectedStrongETag,
                         keepAlive,
-                        Environment.TickCount64);
+                        Environment.TickCount64)
+                    {
+                        StartOffset = offset,
+                        WaitedTicks = waitedTicks,
+                    };
+                    if (handedOff)
+                    {
+                        stream.EndAfter(keep);
+                    }
                     conn = null;
 
                     StreamingConn? evicted = null;
@@ -1769,13 +1865,66 @@ public sealed class RawHttpRangeClient : IDisposable
         public int BufferedPos = bufferedPos;
         public int BufferedLen = bufferedLen;
         public readonly string? ExpectedStrongETag = expectedStrongETag;
-        public readonly bool KeepAlive = keepAlive;
+        public bool KeepAlive { get; private set; } = keepAlive;
         public long LastAccessTick = lastAccessTick;
+
+        /// <summary>Where the stream began and how long readers waited for its bytes: how fast the connection runs.</summary>
+        public long StartOffset { get; init; }
+        public long WaitedTicks { get; set; }
+
+        /// <summary>True once a read-ahead covers everything after this stream's remaining bytes.</summary>
+        public bool HandedOff { get; private set; }
+
+        /// <summary>Serves only <paramref name="bytes"/> more. The connection then still holds unread data, so it can't be reused.</summary>
+        public void EndAfter(long bytes)
+        {
+            HandedOff = true;
+            if (bytes < Remaining)
+            {
+                Remaining = bytes;
+                KeepAlive = false;
+            }
+        }
 
         /// <summary>True when so little is unread that receiving it beats opening a new connection.</summary>
         public bool IsDrainable => KeepAlive && Remaining <= MaxDrainBytes;
 
         public void Dispose() => Conn.Dispose();
+    }
+
+    /// <summary>One contiguous run of reads. <see cref="SeqTracker.Sync"/> guards the public fields above <c>_doneTo</c>.</summary>
+    private sealed class ReadRun(long start)
+    {
+        public readonly long Start = start;
+        public long End = start;
+        public int Reads;
+        public long LastUse;
+        private long _doneTo = start;
+
+        /// <summary>True while one streaming connection serves the run, in order.</summary>
+        public volatile bool Streaming;
+
+        /// <summary>Waits until the reads before <paramref name="offset"/> have left the stream.</summary>
+        public void WaitForStream(long offset, CancellationToken cancellationToken)
+        {
+            lock (this)
+            {
+                while (Streaming && _doneTo < offset)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Monitor.Wait(this, 25);
+                }
+            }
+        }
+
+        public void Complete(long end)
+        {
+            lock (this)
+            {
+                _doneTo = Math.Max(_doneTo, end);
+                Monitor.PulseAll(this);
+            }
+        }
     }
 
     private sealed class SeqTracker
@@ -1786,42 +1935,40 @@ public sealed class RawHttpRangeClient : IDisposable
         public readonly List<StreamingConn> Streams = new(MaxCursors);
         public long FileSize;
 
-        private readonly ReadRun[] _runs = new ReadRun[MaxCursors];
+        private readonly ReadRun?[] _runs = new ReadRun?[MaxCursors];
         private long _runClock;
 
         /// <summary>
-        /// Records a read and reports the contiguous run it continues: how many reads and bytes came
-        /// directly before it (0 and 0 for an isolated read). Called before the read is served, so
-        /// chunks of one large request that are fetched in parallel still count as one run.
+        /// Records a read and returns the contiguous run it continues, with how many reads and bytes
+        /// came directly before it (0 and 0 for an isolated read). Called before the read is served,
+        /// so chunks of one large request that are fetched in parallel still count as one run.
         /// </summary>
-        public void NoteRead(long offset, int length, out int priorReads, out long priorBytes)
+        public ReadRun NoteRead(long offset, int length, out int priorReads, out long priorBytes)
         {
             lock (Sync)
             {
                 int slot = 0;
-                priorReads = 0;
-                priorBytes = 0;
+                ReadRun? run = null;
                 for (int i = 0; i < _runs.Length; i++)
                 {
-                    if (_runs[i].Reads > 0 && _runs[i].End == offset)
+                    if (_runs[i] is { } known && known.End == offset)
                     {
                         slot = i;
-                        priorReads = _runs[i].Reads;
-                        priorBytes = _runs[i].Bytes;
+                        run = known;
                         break;
                     }
-                    if (_runs[i].LastUse < _runs[slot].LastUse)
+                    if ((_runs[i]?.LastUse ?? 0) < (_runs[slot]?.LastUse ?? 0))
                     {
                         slot = i;
                     }
                 }
-                _runs[slot] = new ReadRun
-                {
-                    End = offset + length,
-                    Bytes = priorBytes + length,
-                    Reads = priorReads == int.MaxValue ? priorReads : priorReads + 1,
-                    LastUse = ++_runClock,
-                };
+                _runs[slot] = run ??= new ReadRun(offset);
+                priorReads = run.Reads;
+                priorBytes = run.End - run.Start;
+                run.End = offset + length;
+                run.Reads = priorReads == int.MaxValue ? priorReads : priorReads + 1;
+                run.LastUse = ++_runClock;
+                return run;
             }
         }
 
@@ -1841,14 +1988,6 @@ public sealed class RawHttpRangeClient : IDisposable
                 }
             }
             return null;
-        }
-
-        private struct ReadRun
-        {
-            public long End;
-            public long Bytes;
-            public int Reads;
-            public long LastUse;
         }
     }
 
@@ -1912,6 +2051,7 @@ public sealed class RawHttpRangeClient : IDisposable
             _slotSize = slotSize;
             _numSlots = numSlots;
             _slots = new Slot[numSlots];
+            Volatile.Write(ref owner._readAheadLastUse, Environment.TickCount64);
             Interlocked.Increment(ref owner._activePrefetchers);
 
             for (int i = 0; i < _numSlots; i++)
@@ -1953,6 +2093,7 @@ public sealed class RawHttpRangeClient : IDisposable
                 stamp.FirstByteTicks = Stopwatch.GetTimestamp();
             }
 
+            Volatile.Write(ref _owner._readAheadLastUse, Environment.TickCount64);
             long curOff = offset;
             int remaining = destination.Length;
 
@@ -1962,7 +2103,10 @@ public sealed class RawHttpRangeClient : IDisposable
                 long blockStart = _baseOffset + block * _slotSize;
                 Slot slot = _slots[block % _numSlots];
 
-                if (!slot.TryAcquireRead(blockStart, cancellationToken, out int validLen))
+                // Wait only for the bytes this read needs, not for the whole slot: on a link that the
+                // slots share, a full slot can take seconds.
+                int needed = (int)Math.Min(_slotSize, curOff - blockStart + remaining);
+                if (!slot.TryAcquireRead(blockStart, needed, cancellationToken, out int validLen))
                 {
                     return false;
                 }
@@ -2044,6 +2188,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     slot.Buffer.AsSpan(0, _slotSize),
                     _expectedStrongETag,
                     maxRetries: 1,
+                    slot.Progress,
                     CancellationToken.None);
 
                 slot.CompleteFetch(startOffset, failed: false, validLen: got);
@@ -2084,7 +2229,11 @@ public sealed class RawHttpRangeClient : IDisposable
             private int _consumedBytes;
             private int _state; // 0 = idle, 1 = filling, 2 = ready, 3 = failed
             private int _refs = 1; // 1 for Dispose; +1 per in-flight fetch or active reader
+            private int _wanted = int.MaxValue; // fewest bytes any waiting reader needs
             private bool _disposed;
+            private Action<int>? _progress;
+
+            public Action<int> Progress => _progress ??= ReportProgress;
 
             public bool MatchesBlock(long expectedStart)
             {
@@ -2114,6 +2263,7 @@ public sealed class RawHttpRangeClient : IDisposable
                     _startOffset = startOffset;
                     _validLen = 0;
                     _consumedBytes = 0;
+                    _wanted = int.MaxValue;
                     _state = 1;
                     _refs++;
                     return true;
@@ -2142,14 +2292,38 @@ public sealed class RawHttpRangeClient : IDisposable
                 }
             }
 
-            public bool TryAcquireRead(long expectedStart, CancellationToken ct, out int validLen)
+            /// <summary>
+            /// Publishes how much of the current fetch has arrived. Only the fetch in progress calls it,
+            /// and a retry never lowers it: those bytes were already checked and may have been read.
+            /// </summary>
+            private void ReportProgress(int received)
+            {
+                lock (_monitor)
+                {
+                    if (_state == 1 && received > _validLen)
+                    {
+                        _validLen = received;
+                        if (received >= _wanted)
+                        {
+                            _wanted = int.MaxValue;
+                            Monitor.PulseAll(_monitor);
+                        }
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Waits until the first <paramref name="needed"/> bytes have arrived, or the fetch ended.
+            /// A shorter <paramref name="validLen"/> therefore means the end of the file.
+            /// </summary>
+            public bool TryAcquireRead(long expectedStart, int needed, CancellationToken ct, out int validLen)
             {
                 validLen = 0;
                 // Quick spin before taking monitor
                 var spin = new SpinWait();
                 for (int i = 0; i < 32; i++)
                 {
-                    if (Volatile.Read(ref _state) != 1)
+                    if (Volatile.Read(ref _state) != 1 || Volatile.Read(ref _validLen) >= needed)
                     {
                         break;
                     }
@@ -2158,8 +2332,9 @@ public sealed class RawHttpRangeClient : IDisposable
 
                 lock (_monitor)
                 {
-                    while (!_disposed && _startOffset == expectedStart && _state == 1)
+                    while (!_disposed && _startOffset == expectedStart && _state == 1 && _validLen < needed)
                     {
+                        _wanted = Math.Min(_wanted, needed);
                         if (ct.IsCancellationRequested)
                         {
                             ct.ThrowIfCancellationRequested();
@@ -2167,7 +2342,7 @@ public sealed class RawHttpRangeClient : IDisposable
                         Monitor.Wait(_monitor, 25);
                     }
 
-                    if (_disposed || _startOffset != expectedStart || _state != 2)
+                    if (_disposed || _startOffset != expectedStart || (_state != 2 && !(_state == 1 && _validLen >= needed)))
                     {
                         return false;
                     }
