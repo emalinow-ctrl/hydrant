@@ -471,6 +471,10 @@ internal static class Program
             bool lazyTree = HasFlag(args, "--lazy-tree");
             bool validateData = HasFlag(args, "--validate-data");
             bool streamingAllowed = HasFlag(args, "--streaming");
+            if (DefenderScanAdvice.MountWarning(DefenderProbe.Check(syncRoot), streamingAllowed, policyDecision) is string defenderWarning)
+            {
+                Console.Error.WriteLine($"Warning: {defenderWarning}");
+            }
             bool traceTiming = HasFlag(args, "--trace-timing");
             bool verbose = HasFlag(args, "--verbose");
             bool useDedicatedWorkers = HasFlag(args, "--dedicated-workers") ||

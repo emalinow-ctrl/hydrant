@@ -131,6 +131,73 @@ The runner tables above measure the mount that keeps data on disk, while the Win
 - **Bigger transfers alone don't fix it.** Windows sends its own small requests (often 4 KB) right at the edge of what is already on disk, and each one is its own transfer. An experiment that widened sequential requests to 4 MiB reached 77 to 102 MB/s, close to the noise between runs, and is parked on the `perf/sequential-read-ahead` branch. Reading ahead of Windows, so those small requests never come, is the next thing to try.
 - **What to quote.** The rclone comparison holds on the runner only for `--streaming`, and only as roughly even. For the mount that keeps data on disk, the Windows 11 table is the one to quote.
 
+### With Microsoft Defender on (December 31, 2026)
+
+A second Windows 11 PC (build 26300, `cldflt.sys` 10.0.26100.10248, the same Ryzen 7 5800X3D, Hydrant 0.9.0 from commit `11c6a88`) has Defender's real-time protection on, which is the Windows default. The PC behind the Windows 11 tables above had Defender stopped when checked on the same day. Its state during the December 28 runs wasn't recorded, but the 267 MB on disk in those tables shows that files were not fetched whole.
+
+**Opening a file fetched all of it.** Under `--policy partial`, opening a file without reading it pulled 100% of its bytes, for all nine file types tried (`.bin`, `.mp4`, `.mkv`, `.safetensors`, `.gguf`, `.zip`, `.txt`, `.parquet`, `.jpg`) and for sizes from 1 MB to 1 GB. On the PC without Defender, the same open took 4 ms and fetched nothing.
+
+| `compare.ps1`, 2 GB file, `--policy partial` | First 64 KB (ms) | Disk used (MB) |
+|---|---:|---:|
+| Windows 11 table above | 6.9 | 267 |
+| Defender on | 1,790.7 | 2,048 |
+
+Over a real 74 ms link (about 7 MB/s), that open took **14.3 s** for a 64 MB file and **91.2 s** for a 512 MB file.
+
+**`--streaming` stalled.** Every open stalled for more than 6 s, when the test gave up. Opens that were left to finish took about 60 or 121 s, in steps of Windows' 60 s cloud-file timeout, although Hydrant had sent every byte within milliseconds. While streaming opens were stuck, opens on other mounts could stall too.
+
+| 4 MB files with new contents | Opens | Stalled more than 6 s |
+|---|---:|---:|
+| `--policy progressive --streaming` | 20 | **20** |
+| `--policy partial` | 14 | 0 |
+| `--policy progressive` | 14 | 0 |
+| `--policy full` | 14 | 0 |
+
+The streaming row includes 6 opens of repeated contents. In one other run, files whose first open had been left to finish opened in about 10 ms, which may be Defender remembering them.
+
+**Defender is the cause.** On the same PC, one folder was excluded from Defender while a second folder stayed scanned, and the same opens ran in both, in turn (16 MB files, new contents each time). Before the exclusion was added and after it was removed, the two folders behaved the same: whole-file fetches, and a stall on every streaming open.
+
+| While one folder was excluded | Open (ms) | Fetched by the open | Streaming opens stalled |
+|---|---:|---:|---:|
+| Excluded folder | 0.2 to 0.3 | **0 MB** of 16 (15 opens) | **0 of 5** |
+| Scanned folder | 45 to 72, streaming excepted | 16 MB of 16 (15 opens) | 5 of 5 |
+
+In the excluded folder, `compare.ps1` (one run, 2 GB file) was back to on-demand behavior:
+
+| Excluded folder | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) | Disk used (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hydrant `--policy partial` | 68 | 2.3 | 18.1 | 108.2 | 364.1 | 268 |
+| Hydrant `--streaming` | 68 | 1.0 | 20.5 | 884.6 | 798.5 | 0 |
+
+**An exclusion isn't a safe fix for `partial`.** Defender's whole-file fetch also hides the kernel's odd-offset bug. Under `--policy partial`, `odd-offset-check.ps1` passed 200 of 200 in the scanned folder and 45 of 200 in the excluded one, where 263 reads did not match the source and 32 failed with Win32 `327` or `379`. So a pass with Defender on doesn't mean Windows has fixed the bug; this build still has it. `hydrant doctor` and every mount now warn when Defender will scan the folder.
+
+**SSH and background logons can't read a mount.** Over SSH with a key, every read failed with Win32 `395` (access to the cloud file is denied) under `auto`, `partial` and `progressive --streaming`. A scheduled task that runs without a stored password (S4U) failed the same way under `auto`, the only policy tried there. The same commands worked from the desktop session, with or without admin rights.
+
+### Over a real network link (December 31, 2026)
+
+The 40 ms WAN numbers above come from a proxy on `127.0.0.1` that delays each request. It doesn't charge for TCP handshakes or slow start, and it has no bandwidth limit. [`scripts/bench/wan.ps1`](scripts/bench/wan.ps1) reads from another machine instead. This run went over Tailscale with a 74 ms round trip, from the Windows 11 PC with Defender off. It shows medians of 4 rounds in rotating order, and every byte matched. `http` is a plain keep-alive HTTP client with no file system.
+
+| Tool | Ready (ms) | First 64 KB (ms) | Random 64 KB (ms) | Scrub 1 MB (ms) | Sequential, MB/s (range) |
+|---|---:|---:|---:|---:|---:|
+| http | n/a | 231 | **81** | **392** | 4.4 (4.3 to 4.7) |
+| Hydrant `--streaming` | **221** | 263 | 340 | 662 | 5.3 (4.1 to 9.7) |
+| Hydrant `--policy partial` | **214** | 262 | 395 | 870 | 7.1 (5.0 to 8.8) |
+| rclone, no cache | 406 | 462 | 550 | 872 | 12.1 (1.8 to 12.4) |
+| rclone, full cache | 451 | 308 | 390 | 1,239 | 9.8 (6.5 to 12.7) |
+
+- **Hydrant is ready about twice as fast as rclone**, and with `--streaming` it has the fastest random reads and scrubs of the mounts.
+- **rclone was usually faster at sequential reads here**, though the link varied a lot. The sequential lead in the tables above doesn't carry over to this link.
+- **Random reads cost about four round trips where one is enough.** For any read of 64 KB or more, the `raw` client asks for a 64 MiB range. When the next read is elsewhere, it drops that connection and opens a new one. Twelve random 64 KB reads per row:
+
+| Mount, `--http-client` | Median (ms) | New connections | Received for 0.75 MB read |
+|---|---:|---:|---:|
+| `--streaming`, `raw` | 340 | 10 | 73.7 MB |
+| `--streaming`, `sockets` | **84** | 0 | **1.5 MB** |
+| `partial`, `raw` | 326 | 11 | 71.9 MB |
+| `partial`, `sockets` | 156 | 1 | 1.0 MB |
+
+For random access to a distant server, `--http-client sockets` is the better choice for now. Its sequential speed on this link wasn't measured.
+
 ### First 64 KB on a fresh mount
 
 The first-read column above comes from one read per tool, and until December 31, 2026 it had a flaw: `compare.ps1` did not run its own read code before timing, so PowerShell's first-call costs (several milliseconds) landed on whichever tool ran first, which is always Hydrant. The script now runs the workload once on the local file before any tool. On the same runner and the same Hydrant build, that alone took Hydrant's first 64 KB from **11.0 ms to 2.8 ms**, while rclone without a cache went from 5.0 to 4.6 ms.
