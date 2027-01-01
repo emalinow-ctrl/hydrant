@@ -66,7 +66,7 @@ public sealed class SyncRestartTests : IDisposable
     {
         await Once(0);
         Directory.Delete(_root, true);
-        int exit = await Once(null, "--rescan");
+        int exit = await Once(null);
         Assert.Equal((All, true), (await Remote(), exit != 0));
     }
 
@@ -77,7 +77,7 @@ public sealed class SyncRestartTests : IDisposable
         await Once(0);
         Directory.Delete(_root, true);
         Directory.CreateDirectory(_root);
-        int exit = await Once(null, "--rescan");
+        int exit = await Once(null);
         Assert.Equal((All, true), (await Remote(), exit != 0));
     }
 
@@ -90,7 +90,7 @@ public sealed class SyncRestartTests : IDisposable
         try
         {
             Assert.ThrowsAny<UnauthorizedAccessException>(() => Directory.GetFiles(sub));
-            await Once(null, "--rescan");
+            await Once(null);
         }
         finally
         {
