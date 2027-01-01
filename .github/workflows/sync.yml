@@ -1,0 +1,65 @@
+name: Sync
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 'test/**' ]
+    paths: [ '.github/workflows/sync.yml', 'tests/**' ]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Conditional writes (${{ matrix.server }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [ versitygw, seaweedfs ]
+    env:
+      AWS_ACCESS_KEY_ID: hydranttest
+      AWS_SECRET_ACCESS_KEY: hydranttestsecret
+      HYDRANT_TEST_S3: http://127.0.0.1:8333
+      HYDRANT_TEST_BUCKET: hydrant-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - run: choco install rclone -y --no-progress
+      - name: Start the server
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\s3"; New-Item -ItemType Directory -Force $dir, "$dir\data", "$dir\side" | Out-Null
+          if ('${{ matrix.server }}' -eq 'versitygw') {
+            $url = 'https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Windows_x86_64.zip'
+            $sha = '7781769570a5e85cdeb3bcb02f9206f51267a335a16bf536123e07397f45a31d'
+          } else {
+            $url = 'https://github.com/seaweedfs/seaweedfs/releases/download/4.60/windows_amd64.zip'
+            $sha = '71d244f991f903e403da20dfea3b9a1c4019592a2964b82155c186e693d351d5'
+          }
+          Invoke-WebRequest $url -OutFile "$dir\s3.zip"
+          if ((Get-FileHash "$dir\s3.zip").Hash -ne $sha) { throw 'Wrong SHA-256' }
+          Expand-Archive "$dir\s3.zip" "$dir\bin"
+          $exe = (Get-ChildItem "$dir\bin" -Recurse -Filter *.exe | Select-Object -First 1).FullName
+          Write-Host $exe
+          if ('${{ matrix.server }}' -eq 'versitygw') {
+            $a = @('--access', $env:AWS_ACCESS_KEY_ID, '--secret', $env:AWS_SECRET_ACCESS_KEY, '--port', '127.0.0.1:8333', 'posix', '--sidecar', "$dir\side", "$dir\data")
+          } else {
+            $a = @('server', '-ip=127.0.0.1', "-dir=$dir\data", '-s3', '-s3.port=8333')
+          }
+          Start-Process $exe -ArgumentList $a -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log" -WindowStyle Hidden
+          $env:RCLONE_CONFIG_T_TYPE = 's3'; $env:RCLONE_CONFIG_T_PROVIDER = 'Other'; $env:RCLONE_CONFIG_T_ENDPOINT = $env:HYDRANT_TEST_S3
+          $env:RCLONE_CONFIG_T_ENV_AUTH = 'true'; $env:RCLONE_CONFIG_T_REGION = 'us-east-1'; $env:RCLONE_CONFIG_T_FORCE_PATH_STYLE = 'true'
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep 2
+            rclone mkdir t:hydrant-test --retries 1 --low-level-retries 1 --contimeout 2s; if ($LASTEXITCODE -eq 0) { break }
+          }
+          Get-Content "$dir\out.log", "$dir\err.log" -Tail 30
+          rclone lsd t:
+      - run: dotnet test tests/Hydrant.Tests -c Release --filter RealS3Tests --logger "console;verbosity=detailed"
+      - if: failure()
+        shell: pwsh
+        run: Get-Content "$env:RUNNER_TEMP\s3\out.log", "$env:RUNNER_TEMP\s3\err.log" -Tail 60
