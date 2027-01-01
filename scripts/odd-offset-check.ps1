@@ -25,6 +25,9 @@
     When above 0, also mount a file of this many MiB and time the first 64 KB read at its middle,
     to show what the policy costs a reader that wants a small slice of a big file.
 
+.PARAMETER Rclone
+    Path to rclone.exe. When set, `rclone serve http` serves the files and Python isn't needed.
+
 .PARAMETER RequirePass
     Exit 1 when any read fails. Without it the script only reports.
 #>
@@ -35,6 +38,7 @@ param(
     [int] $Port = 18327,
     [string] $ExpectPolicy = '',
     [int] $LatencyMb = 0,
+    [string] $Rclone = '',
     [switch] $RequirePass
 )
 
@@ -102,8 +106,13 @@ with S(('127.0.0.1', port), H) as httpd:
     httpd.serve_forever()
 '@ | Set-Content -Path $srvPy
 
-$python = (Get-Command python -ErrorAction SilentlyContinue) ?? (Get-Command python3)
-$srv = Start-Process $python.Source -ArgumentList @($srvPy, "$work\src", "$Port") -PassThru -NoNewWindow
+if ($Rclone) {
+    $srv = Start-Process (Get-Command $Rclone).Source -ArgumentList @('serve', 'http', "$work\src", '--addr', "127.0.0.1:$Port", '--read-only') `
+        -PassThru -NoNewWindow -RedirectStandardError "$work\rclone.err"
+} else {
+    $python = (Get-Command python -ErrorAction SilentlyContinue) ?? (Get-Command python3)
+    $srv = Start-Process $python.Source -ArgumentList @($srvPy, "$work\src", "$Port") -PassThru -NoNewWindow
+}
 # Wait until the range server answers; a cold runner can take several seconds to start Python.
 $ready = $false
 for ($i = 0; $i -lt 120 -and -not $srv.HasExited; $i++) {

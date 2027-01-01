@@ -1,12 +1,13 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
+using Hydrant.Core;
 using Microsoft.Win32;
 
 namespace Hydrant.Cli;
 
 /// <summary>
 /// Environment diagnostics (<c>hydrant doctor [path]</c>) verifying Windows version,
-/// NTFS filesystem, cldapi.dll / cldflt.sys, LongPathsEnabled, experimental hydrantflt.sys,
+/// NTFS filesystem, cldapi.dll / cldflt.sys, LongPathsEnabled, experimental hydrantflt.sys, Defender scanning,
 /// and optional benchmark tooling.
 /// </summary>
 [SupportedOSPlatform("windows10.0.16299")]
@@ -115,7 +116,21 @@ internal static class DoctorCommand
             Info("Experimental hydrantflt.sys not installed (not required). --policy auto uses full hydration so odd-offset reads never fail with Win32 327.");
         }
 
-        // 7. Optional rclone (for benchmarks)
+        // 7. Microsoft Defender scanning the target folder
+        DefenderScanState defender = DefenderProbe.Check(targetPath);
+        string? defenderWarning = DefenderScanAdvice.DoctorWarning(defender);
+        if (defenderWarning is not null)
+        {
+            Warn(defenderWarning);
+        }
+        else
+        {
+            Pass(defender == DefenderScanState.Excluded
+                ? "Microsoft Defender excludes this folder, so opening a file won't download all of it"
+                : "Microsoft Defender real-time protection is off, so it won't download whole files on open");
+        }
+
+        // 8. Optional rclone (for benchmarks)
         string? rcloneOnPath = FindOnPath("rclone.exe");
         if (rcloneOnPath is not null)
         {
@@ -129,7 +144,9 @@ internal static class DoctorCommand
         Console.WriteLine();
         if (failures == 0)
         {
-            Console.WriteLine("Result: READY — all required Cloud Files checks passed.");
+            Console.WriteLine(defenderWarning is null
+                ? "Result: READY — all required Cloud Files checks passed."
+                : "Result: READY — all required Cloud Files checks passed, but see the Microsoft Defender warning above.");
             return 0;
         }
 
