@@ -21,15 +21,56 @@
 
 <sub>Watch the [60 fps version](docs/demo.mp4).</sub>
 
+## What Hydrant does
+
+Hydrant makes files stored online, such as an Amazon S3 bucket, a Hugging Face AI model or a big file on a website, show up as a normal folder in File Explorer on Windows. You can open them in any program straight away. Hydrant fetches only the parts a program actually reads, instead of downloading everything first.
+
+**Who it's for:** anyone on Windows who works with large files kept online: AI models and datasets, video, disk images, archives and backups in S3 or similar storage. You don't need to know how to program to use it.
+
+## Quick start
+
+You need Windows 10 (version 1709 or later) or Windows 11.
+
+1. **Download:** get `hydrant-v0.10.0-win-x64.zip` from [Releases](https://github.com/emalinow-ctrl/hydrant/releases/latest) (or the `win-arm64` one for an Arm PC) and unzip it into a folder.
+2. **Open a terminal there:** in File Explorer, right-click inside that folder and pick **Open in Terminal**.
+3. **Mount something**, for example a public AI model, then open `C:\Models\gpt2` in File Explorer:
+
+   ```powershell
+   .\hydrant.exe mount-hf openai-community/gpt2 C:\Models\gpt2
+   ```
+
+   Press Ctrl+C in the terminal to stop, then run `.\hydrant.exe unmount C:\Models\gpt2`. Run `.\hydrant.exe doctor` if something doesn't work; it checks your PC and says what to fix.
+
+For an S3 bucket, the command is `.\hydrant.exe mount-s3 <endpointUrl> <bucket> <folder>`, with your keys passed as `--access-key` and `--secret-key`. [What you can mount](#what-you-can-mount) lists every kind of source.
+
+## How fast is it, in plain words
+
+These are measured on one Windows 11 PC on January 1, 2027, against rclone, the most common free tool for this, with Microsoft Defender's scanning turned off ([BENCHMARKS.md](BENCHMARKS.md), "Read rerun against rclone"):
+
+- **Ready to use:** a mounted file can be opened after 63 ms, against 201 to 245 ms for rclone.
+- **Jumping around inside a big file** (like scrubbing through a video or loading parts of an AI model): 87.7 MB/s the first time and 783 MB/s the second, against 34.0 and 35.5 MB/s for rclone without its cache.
+- **Reading straight through:** 1,393 MB/s, about the same as rclone with its full cache (1,379) and almost twice rclone without it (754).
+- **Several files at once:** 2,518 MB/s, against 2,044 for rclone, using 53 MB of memory.
+- **Disk space:** with `--streaming`, nothing is kept on disk.
+
+rclone still wins some cases, and [BENCHMARKS.md](BENCHMARKS.md) lists them.
+
+**Good to know:** with Microsoft Defender's real-time scanning on, which is the Windows default, opening a file downloads all of it, so these speeds apply to folders Defender doesn't scan. `hydrant doctor` tells you whether that applies to you. Mounting works on Windows only. [Honest limits](#honest-limits) has the details.
+
+---
+
+## For developers
+
+Hydrant is written in C# on .NET 11 and compiled ahead of time with NativeAOT. The result is a single native `hydrant.exe` for x64 or Arm64 that runs without .NET installed and calls the Windows Cloud Files API directly, with no reflection and no runtime code generation. You don't need .NET installed to run it.
+
 Hydrant puts remote files into a normal Windows folder. A HuggingFace model, a giant `.zip` on a web server, an S3 bucket: they all show up in Explorer right away, at full size, using no disk space. When a program reads 64 KB from the middle of a 40 GB file, Hydrant fetches those 64 KB, and nothing else.
 
 It uses the same part of Windows that OneDrive uses for "Files On-Demand". It's one small `hydrant.exe` with no installer and no dependencies.
 
-Hydrant is written in C# on .NET 11 and compiled ahead of time with NativeAOT. The result is a single native `hydrant.exe` for x64 or Arm64 that runs without .NET installed and calls the Windows Cloud Files API directly, with no reflection and no runtime code generation.
 
 ---
 
-## Why this is a big deal
+### Why this is a big deal
 
 Windows has had a built-in way to do this since 2017: the **Cloud Files API** and its kernel driver, `cldflt.sys`. It's how OneDrive keeps your files "in the cloud" until you open them. But almost nobody outside Microsoft builds on it, because the hard parts aren't written down anywhere:
 
@@ -46,7 +87,7 @@ Hydrant learned those rules the hard way, by running against the real `cldflt.sy
 
 ---
 
-## Try it in two minutes
+### Try it in two minutes
 
 You need Windows 10 (version 1709 or later) or Windows 11, on an NTFS drive.
 
@@ -74,7 +115,7 @@ Want to see it under stress? The [60-second demo](docs/demo-script.md) mounts 10
 
 ---
 
-## How fast is it?
+### How fast is it?
 
 [BENCHMARKS.md](BENCHMARKS.md) compares Hydrant with `rclone mount` (`--vfs-cache-mode off` and `full`) and with downloading the file first, reading the same 2 GB file the same way, with every byte SHA-256 checked.
 
@@ -96,7 +137,7 @@ On a simulated 40 ms cloud WAN link, Hydrant streams 1 GB 4K MP4 video at **`72.
 
 ---
 
-## What you can mount
+### What you can mount
 
 | Source | Command | What's fetched up front |
 |---|---|---|
@@ -113,7 +154,7 @@ Several mounts can run in one background process (`hydrant daemon`), and Hydrant
 
 ---
 
-## How it's tested
+### How it's tested
 
 Every push runs on Linux and Windows in GitHub Actions:
 
@@ -123,7 +164,7 @@ Every push runs on Linux and Windows in GitHub Actions:
 
 ---
 
-## Honest limits
+### Honest limits
 
 - **Two-way sync is new and S3-only.** `hydrant sync` keeps a plain folder and an S3 prefix in sync both ways, and `mount-s3 --sync` uploads saved files from a mounted bucket when they are closed. Neither overwrites a version it hasn't seen. Other backends can't be written to yet.
 - **Windows only** for mounting. The core logic and its tests also run on Linux.
@@ -134,7 +175,7 @@ Every push runs on Linux and Windows in GitHub Actions:
 
 ---
 
-## Get involved
+### Get involved
 
 Hydrant is young, and there's room to help at every level, from fixing a sentence in the Field Guide to building a whole new kind of mount.
 
