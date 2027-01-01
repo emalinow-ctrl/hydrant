@@ -81,50 +81,51 @@ Measured by [`scripts/bench/suite.ps1`](scripts/bench/suite.ps1) on the same Win
 
 #### Read rerun against rclone (January 1, 2027)
 
-Hydrant before and after the change below, and rclone v1.76.1, in alternating order on the same Windows 11 PC, with Defender off. Medians of 5 rounds with the range in brackets. Every byte check passed. Hydrant was built from commit `70a5f6f`, without and with the change. These tables replace the older ones above wherever they compare Hydrant with rclone.
+Hydrant before and after the read changes below (commits `a02dbde` and `803fd85`), and rclone v1.76.1, in alternating order on the same Windows 11 PC, with Defender off. Medians of 5 rounds with the range in brackets. Every byte check passed. These tables replace the older ones above wherever they compare Hydrant with rclone.
 
 [`compare.ps1`](scripts/bench/compare.ps1), 2 GB file:
 
 | Tool | Ready (ms) | First 64 KB (ms) | Random cold (MB/s) | Random warm (MB/s) | Sequential (MB/s) |
 |---|---:|---:|---:|---:|---:|
-| Hydrant `--streaming`, before | 64.0 (59.0 to 89.0) | 0.9 (0.9 to 1.5) | 84.0 (64.5 to 92.7) | 749 (573 to 789) | 1,290 (1,016 to 1,594) |
-| Hydrant `--streaming`, after | 63.0 (57.0 to 74.0) | 0.9 (0.9 to 1.3) | 75.1 (50.6 to 88.1) | 716 (688 to 800) | 1,411 (707 to 1,691) |
-| Hydrant `partial`, before | 70.0 (69.0 to 102) | 1.7 (1.2 to 1.9) | 40.9 (30.1 to 42.1) | 101 (93.0 to 115) | 523 (502 to 620) |
-| Hydrant `partial`, after | 70.0 (66.0 to 96.0) | 1.4 (1.3 to 1.9) | 33.5 (26.7 to 39.6) | 106 (83.9 to 123) | 527 (494 to 609) |
-| rclone, no cache | 204 (174 to 231) | 3.7 (2.9 to 5.6) | 31.6 (19.5 to 34.1) | 33.8 (19.3 to 36.7) | 718 (574 to 775) |
-| rclone, full cache | 234 (217 to 291) | 2.3 (2.0 to 3.1) | 17.1 (16.8 to 18.9) | 247 (209 to 267) | 1,499 (1,372 to 1,661) |
+| Hydrant `--streaming`, before | 65.0 (61.0 to 78.0) | 1.0 (1.0 to 1.1) | 83.2 (68.4 to 88.6) | 714 (702 to 777) | 1,264 (725 to 1,703) |
+| Hydrant `--streaming`, after | 63.0 (60.0 to 165) | 1.0 (0.9 to 1.0) | 87.7 (74.3 to 89.1) | 783 (688 to 1,001) | 1,393 (1,122 to 1,431) |
+| Hydrant `partial`, before | 66.0 (60.0 to 74.0) | 1.5 (1.2 to 2.3) | 39.4 (33.3 to 40.4) | 106 (104 to 109) | 597 (503 to 644) |
+| Hydrant `partial`, after | 77.0 (67.0 to 175) | 2.6 (1.3 to 3.3) | 37.7 (19.2 to 39.9) | 107 (102 to 109) | 580 (462 to 616) |
+| rclone, no cache | 201 (172 to 233) | 3.8 (3.5 to 4.8) | 34.0 (32.1 to 34.9) | 35.5 (34.5 to 36.0) | 754 (750 to 777) |
+| rclone, full cache | 245 (230 to 284) | 2.7 (2.5 to 6.0) | 15.8 (12.8 to 19.1) | 217 (164 to 247) | 1,379 (1,132 to 1,479) |
 
 [`suite.ps1`](scripts/bench/suite.ps1). The last two columns go through the proxy that adds 40 ms to each request:
 
 | Tool | 8 readers, one file (MB/s) | 8 files at once (MB/s) | 200 small files (ms) | Peak RAM (MB) | 40 ms, sequential (MB/s) | 40 ms, 8 readers (MB/s) |
 |---|---:|---:|---:|---:|---:|---:|
-| Hydrant `--streaming`, before | 1,543 (1,498 to 1,625) | 1,284 (1,282 to 1,303) | 41.1 (40.8 to 42.0) | 172 (164 to 177) | 223 (213 to 229) | 239 (192 to 341) |
-| Hydrant `--streaming`, after | 1,644 (1,564 to 1,712) | 2,635 (2,351 to 2,749) | 37.1 (33.5 to 44.8) | 53.0 (48.9 to 57.0) | 283 (278 to 295) | 214 (209 to 220) |
-| Hydrant `partial`, before | 532 (485 to 628) | 1,065 (853 to 1,134) | 42.9 (37.8 to 43.4) | 173 (172 to 173) | 213 (184 to 216) | 195 (156 to 228) |
-| Hydrant `partial`, after | 519 (510 to 553) | 1,336 (958 to 1,627) | 41.5 (40.2 to 44.0) | 59.1 (57.5 to 59.9) | 274 (262 to 278) | 200 (190 to 217) |
-| rclone, no cache | 1,722 (1,464 to 2,013) | 2,073 (1,661 to 2,469) | 80.7 (52.8 to 83.0) | 91.0 (84.0 to 144) | 280 (273 to 290) | 246 (226 to 254) |
-| rclone, full cache | 1,023 (812 to 1,058) | 1,938 (1,546 to 2,029) | 124 (114 to 198) | 222 (216 to 256) | 269 (252 to 280) | 461 (373 to 500) |
+| Hydrant `--streaming`, before | 1,543 (1,371 to 1,725) | 1,301 (1,099 to 1,374) | 43.8 (36.4 to 48.0) | 172 (172 to 177) | 180 (172 to 220) | 317 (272 to 512) |
+| Hydrant `--streaming`, after | 1,726 (1,593 to 1,738) | 2,518 (1,781 to 2,640) | 39.3 (36.3 to 47.9) | 52.8 (49.3 to 134) | 320 (281 to 323) | 217 (214 to 277) |
+| Hydrant `partial`, before | 623 (510 to 671) | 948 (899 to 1,013) | 39.1 (37.9 to 50.1) | 172 (172 to 173) | 195 (177 to 198) | 196 (179 to 270) |
+| Hydrant `partial`, after | 637 (543 to 669) | 1,423 (1,264 to 1,497) | 42.4 (38.2 to 45.2) | 59.5 (59.4 to 63.5) | 285 (273 to 290) | 198 (167 to 224) |
+| rclone, no cache | 1,852 (1,705 to 2,218) | 2,044 (1,736 to 2,496) | 68.5 (63.1 to 80.3) | 112 (89.0 to 148) | 294 (276 to 316) | 239 (227 to 248) |
+| rclone, full cache | 1,033 (1,015 to 1,143) | 1,795 (1,525 to 1,930) | 110 (107 to 126) | 257 (254 to 292) | 297 (283 to 299) | 458 (391 to 473) |
 
 **What changed**
 
-- **Eight files at once:** every reader used to start its own parallel read-ahead. Now one reader at a time has it and the others stream. `--streaming` went from 1,284 to 2,635 MB/s, and peak memory from 172 to 53 MB.
-- **Sequential reads at 40 ms:** Hydrant used to close its first connection and start six new ones, which cost a round trip. It now keeps the first one unless the receive window is holding it back.
-- **8 readers at 40 ms:** no gain. The `--streaming` median fell from 239 to 214 MB/s, inside the earlier build's range of 192 to 341.
-- **`compare.ps1` didn't change.** Cold random reads look lower in this table, so the two builds alone ran 10 more rounds: 75.9 and 75.8 MB/s with `--streaming`, 33.7 and 33.5 with `partial`.
+- **Eight files at once:** every reader used to start its own parallel read-ahead. Now one reader at a time has it and the others stream. `--streaming` went from 1,301 to 2,518 MB/s, and median peak memory from 172 to 53 MB.
+- **Sequential reads at 40 ms:** Hydrant used to replace its first connection with six new ones, which cost a round trip. It now keeps one stream unless the receive window is holding it back.
+- **8 readers at 40 ms got slower in this run with `--streaming`:** 317 to 217 MB/s. Three earlier sets of 5 rounds gave 239 to 214, 225 to 217 and 213 to 237.
+- **The `compare.ps1` columns didn't change** beyond their ranges.
 
 **Where rclone still wins**
 
 | Case | Hydrant | rclone |
 |---|---|---|
-| `partial`, sequential | 527 MB/s | 1,499 (full cache), 718 (no cache) |
-| `partial`, warm random | 106 MB/s | 247 (full cache) |
-| `partial`, 8 readers of one file | 519 MB/s | 1,722 (no cache), 1,023 (full cache) |
-| `partial`, 8 files at once | 1,336 MB/s | 2,073 (no cache) |
-| 40 ms, 8 readers | 214 `--streaming`, 200 `partial` | 461 (full cache), 246 (no cache) |
+| `partial`, sequential | 580 MB/s | 1,379 (full cache), 754 (no cache) |
+| `partial`, warm random | 107 MB/s | 217 (full cache) |
+| `partial`, 8 readers of one file | 637 MB/s | 1,852 (no cache), 1,033 (full cache) |
+| `partial`, 8 files at once | 1,423 MB/s | 2,044 (no cache), 1,795 (full cache) |
+| 40 ms, 8 readers, `--streaming` | 217 MB/s | 458 (full cache) |
+| 40 ms, 8 readers, `partial` | 198 MB/s | 458 (full cache), 239 (no cache) |
 
-Too close to call, because the ranges overlap: `partial` cold random reads against rclone without cache, `--streaming` sequential reads against the full cache, `--streaming` with 8 readers of one file against no cache, `partial` with 8 files at once against the full cache, and 40 ms sequential reads in both modes.
+Too close to call, because the ranges overlap: `partial` cold random reads against rclone without cache, `--streaming` sequential reads against the full cache, `--streaming` with 8 readers of one file against no cache, `--streaming` with 8 files at once against both rclone modes, `--streaming` with 8 readers at 40 ms against no cache, and 40 ms sequential reads in both modes.
 
-- **`partial` is held back by writing to disk.** Each 1 MB `CfExecute` call took 1.0 to 1.4 ms and Windows completes them one after another, which limits this mode to roughly 600 MB/s here. Releasing the file earlier, so that the next request skips the worker thread, made no difference and was dropped.
+- **`partial` is held back by writing to disk.** Each 1 MB `CfExecute` call took 1.0 to 1.4 ms and Windows completes them one after another, which limits this mode to roughly 600 MB/s here.
 - **At 40 ms, 8 readers need two round trips each:** one for the first read, one to open the stream. rclone with a full cache fetches far ahead after any read and needs one. Hydrant doesn't, because that is what makes random reads slow over a real link.
 
 #### 4K Cloud Video Streaming & Timeline Scrubbing (`1 GB` MP4, `40 ms` WAN RTT)
@@ -287,18 +288,21 @@ The same link was measured again later that day (76 ms round trip, Defender off)
 
 #### Same-session rerun with rclone
 
-Late on December 31, 2026, Hydrant at commit `70a5f6f` and rclone ran in rotating order over the same link, with Defender off. Medians of 4 rounds, and every byte matched:
+On January 1, 2027, Hydrant before and after the same changes and rclone ran in rotating order over a 76 ms link, with Defender off. Medians of 8 rounds with the range in brackets, and every byte matched:
 
-| Tool | Ready (ms) | First 64 KB (ms) | Random 64 KB (ms) | Scrub 1 MB (ms) | Sequential, MB/s (range) |
+| Tool | Ready (ms) | First 64 KB (ms) | Random 64 KB (ms) | Scrub 1 MB (ms) | Sequential (MB/s) |
 |---|---:|---:|---:|---:|---:|
-| Hydrant `--streaming` | 222 | 271 | 82 | 252 | 8.4 (8.0 to 11.4) |
-| Hydrant `--policy partial` | 210 | 269 | 91 | 470 | 6.2 (5.2 to 13.8) |
-| rclone, no cache | 484 | 424 | 545 | 900 | 12.9 (11.8 to 14.3) |
-| rclone, full cache | 536 | 294 | 384 | 959 | 6.8 (2.9 to 10.5) |
+| Hydrant `--streaming`, before | 208 (201 to 216) | 277 (264 to 282) | 80.0 (79.5 to 83.9) | 256 (245 to 444) | 11.2 (8.5 to 16.3) |
+| Hydrant `--streaming`, after | 210 (202 to 271) | 272 (266 to 280) | 80.0 (79.7 to 83.6) | 260 (254 to 288) | 13.9 (12.5 to 14.7) |
+| Hydrant `partial`, before | 214 (194 to 224) | 275 (267 to 285) | 90.7 (88.3 to 95.9) | 453 (441 to 503) | 10.8 (7.2 to 14.5) |
+| Hydrant `partial`, after | 211 (205 to 246) | 273 (234 to 289) | 88.3 (87.8 to 95.4) | 395 (346 to 630) | 12.4 (11.9 to 14.7) |
+| rclone, no cache | 415 (406 to 441) | 461 (457 to 683) | 525 (463 to 627) | 871 (832 to 942) | 11.7 (1.9 to 12.7) |
+| rclone, full cache | 438 (428 to 670) | 307 (290 to 309) | 384 (377 to 433) | 794 (742 to 1,241) | 8.4 (4.7 to 12.3) |
 
-- **Hydrant led every column except sequential reads,** where rclone without cache was faster.
-- **The link is the limit, not the number of connections.** Plain `curl` moved 32 MB at 14.1 and 14.3 MB/s over one connection, and at 9.6 to 17.4 MB/s over 2 to 16.
-- **Hydrant split that link six ways.** It fetched six 4 MB pieces at once, and a reader waited until a whole piece had arrived. It now keeps one connection on a link like this. **The finished change has not been measured over this link yet**, so there is no claim here that it beats rclone.
+- **Sequential reads now have the best median here,** but the ranges overlap with rclone without cache and with Hydrant before the change, so the lead is small. Two of its 8 rounds fell to 1.9 MB/s. Hydrant's slowest round after the change was 11.9.
+- **Ready time, random reads and scrubs were faster than both rclone modes** in every round.
+- **A connection that has served random reads streams slower.** Over a plain socket, a new connection read 24 MB at 14.0 MB/s and a used one at 7.4 (medians of 5 and 10). So a long stream on a distant link now gets its own connection.
+- **A run of small reads no longer opens a 64 MB request at once.** Windows can follow a random read with dozens of 4 KB reads, and the unread data crowded out the next real read. On distant links the request now grows with the run.
 
 ### First 64 KB on a fresh mount
 
