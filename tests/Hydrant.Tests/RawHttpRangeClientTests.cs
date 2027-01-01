@@ -572,6 +572,24 @@ public sealed class RawHttpRangeClientTests
     }
 
     [Fact]
+    public async Task DistantRunOfSmallReadsAsksForMoreOnlyAsItGrows()
+    {
+        const int mb = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * mb, delayMs: 20);
+        using var raw = new RawHttpRangeClient();
+        server.AssertRead(raw, 8 * mb, Kb64);
+
+        for (int at = Kb64; at < 4 * mb; at += 4096)
+        {
+            server.AssertRead(raw, 8 * mb + at, 4096);
+        }
+
+        // 128 KB read so far asks for at most 1 MiB, not for a 64 MiB stream nobody may want.
+        Assert.All(server.Ranges, r => Assert.True(r.Length <= 8 * Math.Max(r.Start - 8 * mb, Kb64), $"{r} is too far ahead."));
+        Assert.InRange(server.Ranges.Length, 3, 6);
+    }
+
+    [Fact]
     public async Task DistantLargeReadReusesTheConnectionUsedLast()
     {
         const int block = 1024 * 1024;

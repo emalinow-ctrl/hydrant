@@ -291,8 +291,8 @@ public sealed class RawHttpRangeClient : IDisposable
         // block already hands over to the read-ahead.
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
         bool maybeWan = rttMs >= WanRttMs || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
-        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, streamLarge: maybeWan || ReadAheadBusy);
-        run.Streaming = windowBytes == StreamWindowBytes;
+        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, maybeWan, ReadAheadBusy);
+        run.Streaming = windowBytes > destination.Length + (long)HeadTailBytes;
         if (windowBytes > 0 &&
             TryOpenAndReadStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, windowBytes, isolated: runReads == 0, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
         {
@@ -457,20 +457,22 @@ public sealed class RawHttpRangeClient : IDisposable
         Environment.TickCount64 - Volatile.Read(ref _readAheadLastUse) < 100;
 
     /// <summary>How many bytes to request for a read, or 0 to request exactly the read itself.</summary>
-    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool streamLarge)
+    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool distant, bool readAheadBusy)
     {
         if (length >= ReadAheadMinReadBytes)
         {
             // On a distant link every new connection has to ramp up again, so a sequential reader
             // keeps one stream. So do readers next to one that already has the read-ahead.
-            return !streamLarge ? 0
+            return !distant && !readAheadBusy ? 0
                 : offset == 0 || runBytes >= ReadAheadMinReadBytes ? StreamWindowBytes
                 : (long)length + TailBytes;
         }
         // Two contiguous reads are not enough: a random 64 KB read followed by one 4 KB read is common.
         if (runReads >= 2 && runBytes >= SequentialMinRunBytes)
         {
-            return StreamWindowBytes;
+            // Windows can follow a random read with dozens of 4 KB reads. On a slow link, 64 MiB for
+            // those would crowd out the next real read, so the request grows with the run.
+            return distant ? Math.Min(StreamWindowBytes, runBytes * 8) : StreamWindowBytes;
         }
         if (length < 64 * 1024 && runReads == 0)
         {
