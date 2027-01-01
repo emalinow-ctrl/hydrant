@@ -229,6 +229,50 @@ The first-read column above comes from one read per tool, and until December 31,
 
 Where Hydrant's streaming read goes, medians of the first run: opening the file 0.07 ms, ReadFile until Hydrant's callback starts 0.11 ms, inside Hydrant 0.72 ms (the server's first byte 0.49 ms, the body 0.04 ms, `CfExecute` 0.15 ms), and the rest is Windows completing the read. Hydrant answers the first request on the callback thread itself, so there is no worker hop, and the warm-up connection was ready 12 to 27 ms before every first read. That puts the first read inside the 2 ms budget in [docs/performance-plan.md](docs/performance-plan.md) on the runner. It still has to be repeated on Windows 11.
 
+### Two-way sync (January 1, 2027)
+
+`hydrant sync --once` against `rclone copy`, and against `rclone bisync` for `bidir`. Measured by [`scripts/bench/sync-matrix.ps1`](scripts/bench/sync-matrix.ps1) in the [Sync workflow](.github/workflows/sync.yml) on GitHub's `windows-latest` runner, with the S3 server on the same machine. Engine at `91dfd89`, NativeAOT build, rclone v1.76.1. Each time is the median of 3 runs, from process start to exit. rclone ran with the same parallelism as Hydrant (`--transfers 32 --checkers 32`) and with its defaults (4 and 8).
+
+| Case | What changes |
+|---|---|
+| full-upload | 2,000 files of 16 KiB and one of 256 MB, to an empty prefix |
+| edit-1pct | 20 of those files are edited, then everything is synced again |
+| small-1000 | 1,000 files of 4 KiB, to an empty prefix |
+| bidir | 200 files in sync; then 5 are edited here, 5 on the remote and 3 on both sides |
+
+SeaweedFS 4.60, AMD EPYC 7763. Seconds, lower is better:
+
+| Case | Hydrant, 32 | rclone, 32 | rclone, defaults | rclone, 32, `--update --use-server-modtime` |
+|---|---:|---:|---:|---:|
+| full-upload | **1.85** | 2.71 | 2.92 | |
+| edit-1pct | **0.18** | 0.55 | 0.59 | 0.20 |
+| small-1000 | **0.63** | 0.92 | 1.02 | |
+| bidir | **0.22** | 0.43 | 0.43 | |
+
+versitygw 1.12.0, AMD EPYC 9V45:
+
+| Case | Hydrant, 32 | rclone, 32 | rclone, defaults | rclone, 32, `--update --use-server-modtime` |
+|---|---:|---:|---:|---:|
+| full-upload | 7.33 | 6.71 | **6.42** | |
+| edit-1pct | **0.21** | 0.72 | 0.73 | 0.22 |
+| small-1000 | 3.10 | 2.94 | **2.86** | |
+| bidir | **0.23** | 0.38 | 0.36 | |
+
+- **Syncing changes:** Hydrant took 0.18 to 0.23 s, and rclone's usual modes 1.6 to 3.5 times as long. With `--update --use-server-modtime`, rclone is about even with Hydrant on `edit-1pct`.
+- **First upload:** it depends on the server. Hydrant was 1.4 to 1.6 times as fast on SeaweedFS. On versitygw rclone won: Hydrant took 5 to 14% longer, with overlapping ranges.
+- **Memory:** on `full-upload` Hydrant peaked at 81 to 86 MB and rclone at 63 to 77 MB. On the other cases Hydrant used 17 to 34 MB and rclone 52 to 65 MB.
+- **Not measured:** a distant server, or AWS itself. The two servers ran on different processors, so compare tools within a table, not across the two.
+
+Both tools kept every edit in `bidir`. Hydrant was also tested for lost edits, with two devices on one prefix, random edits, renames and deletes, and syncs that were cut off:
+
+| Test | Versions written | Syncs killed | Requests or connections broken | Versions lost |
+|---|---:|---:|---:|---:|
+| `SyncRandomTests`, 1,000 seeds, simulated S3 | 12,436 | 969 | 1,159 | 0 |
+| `SyncProcessTests`, 40 seeds, SeaweedFS | 940 | 68 | 48 | 0 |
+| `SyncProcessTests`, 40 seeds, versitygw | 937 | 72 | 116 | 0 |
+
+A version counts as lost if it is gone without a later edit by someone who had seen it. In this engine version one of the 40 process seeds did not finish on either server: an interrupted upload of a file over 8 MiB fails in every later round if its object or its parts have since been deleted from the bucket. The file stays safe on the device that has it. `SyncStuckUploadTests` reproduces it.
+
 ### What these numbers say
 
 - **Hydrant is ready the fastest.** The file appears in **58–77 ms** on Windows 11 (68–77 ms on Windows Server), more than twice as fast as either rclone mount, while downloading first takes 4.7–15.9 seconds before the first byte.
