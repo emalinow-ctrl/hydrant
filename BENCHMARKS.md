@@ -362,6 +362,35 @@ Both tools kept every edit in `bidir`. Hydrant was also tested for lost edits, w
 
 A version counts as lost if it is gone without a later edit by someone who had seen it. Every history also had to end with both devices and the bucket holding the same files, and all of them did.
 
+#### Uploads to AWS S3 (January 1, 2027, evening)
+
+`sync-matrix.ps1` cases `full-upload` and `small-1000` with `-Files 5000`, from a Windows 11 desktop to a real AWS S3 bucket in `us-east-2`, medians of 3 runs in rotating order. `main` is commit `c652247`; the upload change is `perf/upload-memory-rebased` at `8f383f6`. Hydrant used as many parallel files as rclone's `--transfers`. Seconds, lower is better; peak memory in MB:
+
+| Case | Transfers | Hydrant `main` | Hydrant, upload change | rclone, same transfers | rclone, defaults |
+|---|---:|---:|---:|---:|---:|
+| full-upload | 8 | 50.15 (107 MB) | **38.18** (94 MB) | 61.98 / 60.82 (72 / 74 MB) | 123.09 / 122.40 (70 MB) |
+| full-upload | 32 | 23.43 (112 MB) | **18.20** (98 MB) | 18.72 / 18.58 (92 / 93 MB) | 122.66 / 123.01 (70 MB) |
+| small-1000 | 8 | 7.17 (38 MB) | 7.58 (39 MB) | 11.31 / 11.49 (68 / 66 MB) | 21.96 / 21.92 (64 MB) |
+| small-1000 | 32 | 2.17 (42 MB) | 2.23 (43 MB) | 2.92 / 3.13 (73 / 74 MB) | 22.55 / 22.54 (64 MB) |
+
+rclone ran once next to each Hydrant build, so its columns show both runs (next to `main` / next to the change).
+
+- **Large upload:** the change took `full-upload` from 50.2 to 38.2 s at 8 transfers (1.59 times as fast as rclone) and from 23.4 to 18.2 s at 32, where rclone took 18.6 to 18.7 s, so the two are about even. Peak memory fell from about 112 to 98 MB, still above rclone's 92 MB and above the 64 MB goal.
+- **Small files:** no change beyond run-to-run noise. One of the three 8-transfer runs with the change took 23.0 s, so its median is higher than the other two runs suggest.
+
+#### 8 readers over 40 ms on a fresh region (January 1, 2027, evening)
+
+`suite.ps1` on the same desktop with `main` at `c652247`, after the 8-reader test moved to a part of the file that no earlier test reads (PR 36):
+
+| Tool | 8 readers, one file (MB/s) | 8 files at once (MB/s) | 200 small files (ms) | 40 ms, sequential (MB/s) | 40 ms, 8 readers (MB/s) | Peak RAM (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hydrant `--streaming` | 1,690 | **2,268** | 48.0 | **310** | 166 | **57.4** |
+| Hydrant `partial` | 648 | 1,505 | 40.4 | 237 | 177 | 59.2 |
+| rclone, no cache | **2,217** | 1,439 | **36.3** | 297 | 235 | 182 |
+| rclone, full cache | 1,246 | 2,162 | 101 | 300 | **313** | 224 |
+
+One run each. With a fresh region the gap to rclone on 8 readers at 40 ms is real: 166 MB/s against 235 and 313. rclone without cache is also ahead on 8 readers of one file nearby (2,217 against 1,690).
+
 ### What these numbers say
 
 The figures below are from the December runs. For Hydrant against rclone, use the [January 1, 2027 rerun](#read-rerun-against-rclone-january-1-2027), which also lists where rclone wins.
