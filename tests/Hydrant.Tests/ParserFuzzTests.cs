@@ -233,8 +233,7 @@ public sealed class ParserFuzzTests
                 try
                 {
                     long count = 0;
-                    var e = j.ReplayAsync(0, default).GetAsyncEnumerator();
-                    while (e.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+                    await foreach (JournalRecord _ in j.ReplayAsync(0, default))
                     {
                         count++;
                     }
@@ -246,7 +245,7 @@ public sealed class ParserFuzzTests
                 }
                 finally
                 {
-                    j.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    await j.DisposeAsync();
                 }
             }
         }
