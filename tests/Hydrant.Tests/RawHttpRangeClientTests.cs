@@ -626,6 +626,43 @@ public sealed class RawHttpRangeClientTests
     }
 
     [Fact]
+    public async Task DistantParallelReaderOpensItsStreamOnItsFirstRead()
+    {
+        const int block = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * block, delayMs: 40);
+        using var raw = new RawHttpRangeClient();
+        server.AssertRead(raw, 60 * block, Kb64); // measures the round trip
+
+        // Another reader's read of the same file is still in flight when this reader starts.
+        Task other = Task.Run(() => server.AssertRead(raw, 8 * block, block));
+        await Task.Delay(10);
+        for (int i = 0; i < 4; i++)
+        {
+            server.AssertRead(raw, (32 + i) * block, block);
+        }
+        await other;
+
+        // The first read asked for the whole stripe, so the next three needed no request.
+        (long Start, long Length)[] mine = server.Ranges.Where(r => r.Start >= 32L * block && r.Start < 60L * block).ToArray();
+        Assert.Single(mine);
+        Assert.Equal(4L * block, mine[0].Length);
+    }
+
+    [Fact]
+    public async Task DistantLoneLargeReadStillAsksForLittleMore()
+    {
+        const int block = 1024 * 1024;
+        await using var server = new RecordingRangeServer(64 * block, delayMs: 40);
+        using var raw = new RawHttpRangeClient();
+        server.AssertRead(raw, 60 * block, Kb64);
+
+        server.AssertRead(raw, 32 * block, block);
+
+        // With no other read in flight, a large read elsewhere is treated as a scrub.
+        Assert.Equal((32L * block, (long)block + Kb64), server.Ranges[^1]);
+    }
+
+    [Fact]
     public async Task OverlappingRequestsOfOneReaderShareItsStream()
     {
         // Windows asks for the next range before the previous one is answered.
