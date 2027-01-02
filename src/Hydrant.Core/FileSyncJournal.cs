@@ -85,14 +85,7 @@ public sealed class FileSyncJournal : ISyncJournal
             }
             else
             {
-                Span<byte> header = stackalloc byte[HeaderBytes];
-                log.Position = 0;
-                if (log.ReadAtLeast(header, HeaderBytes, throwOnEndOfStream: false) != HeaderBytes ||
-                    !header[..4].SequenceEqual(Magic) ||
-                    BinaryPrimitives.ReadInt32LittleEndian(header[4..]) != FormatVersion)
-                {
-                    throw new InvalidDataException($"'{logPath}' is not a Hydrant sync journal of a supported version.");
-                }
+                ValidateHeader(log, logPath);
             }
 
             (long goodEnd, long lastLsn) = Scan(log, onRecord: null);
@@ -333,7 +326,31 @@ public sealed class FileSyncJournal : ISyncJournal
     }
 
     /// <summary>Reads records from just after the header until the first bad one. Returns where good data ends and the last LSN.</summary>
-    private static (long GoodEnd, long LastLsn) Scan(FileStream fs, Action<JournalRecord>? onRecord, long limit = -1)
+    private static void ValidateHeader(Stream log, string name)
+    {
+        Span<byte> header = stackalloc byte[HeaderBytes];
+        log.Position = 0;
+        if (log.ReadAtLeast(header, HeaderBytes, throwOnEndOfStream: false) != HeaderBytes ||
+            !header[..4].SequenceEqual(Magic) ||
+            BinaryPrimitives.ReadInt32LittleEndian(header[4..]) != FormatVersion)
+        {
+            throw new InvalidDataException($"'{name}' is not a Hydrant sync journal of a supported version.");
+        }
+    }
+
+    /// <summary>
+    /// Reads a log image the way <see cref="Open"/> does, without touching the disk: checks the header, then returns
+    /// the records up to the first damaged one. For tests that fuzz the parser.
+    /// </summary>
+    internal static List<JournalRecord> ParseLog(Stream log)
+    {
+        ValidateHeader(log, "log");
+        var records = new List<JournalRecord>();
+        Scan(log, records.Add);
+        return records;
+    }
+
+    private static (long GoodEnd, long LastLsn) Scan(Stream fs, Action<JournalRecord>? onRecord, long limit = -1)
     {
         long end = limit >= 0 ? limit : fs.Length;
         long pos = HeaderBytes;

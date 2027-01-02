@@ -207,25 +207,47 @@ public sealed class ParserFuzzTests
             string log = Path.Combine(dir, FileSyncJournal.LogFileName);
             byte[] seed = File.ReadAllBytes(log);
 
+            // The time limit is for the parser, so the fuzzed images are parsed in memory. Opening each one from disk
+            // also timed the flush that cuts a torn tail, which on a busy Windows runner can take over a second.
             Fuzz("sync-journal", seed, 6001, b =>
             {
-                File.WriteAllBytes(log, b);
-                FileSyncJournal j = FileSyncJournal.Open(dir);
+                List<JournalRecord> records = FileSyncJournal.ParseLog(new MemoryStream(b, writable: false));
+                Assert.True(records.Count <= 6);
+            }, typeof(InvalidDataException));
+
+            // A few damaged images still go through Open from disk, untimed, to check that recovery opens them.
+            var rng = new Random(6002);
+            for (int i = 0; i < 25; i++)
+            {
+                byte[] damaged = Mutate(seed, rng);
+                File.WriteAllBytes(log, damaged);
+                FileSyncJournal j;
+                try
+                {
+                    j = FileSyncJournal.Open(dir);
+                }
+                catch (InvalidDataException)
+                {
+                    continue;
+                }
                 try
                 {
                     long count = 0;
-                    var e = j.ReplayAsync(0, default).GetAsyncEnumerator();
-                    while (e.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+                    await foreach (JournalRecord _ in j.ReplayAsync(0, default))
                     {
                         count++;
                     }
                     Assert.True(count <= 6);
+                    if (damaged.Length > 0) // an empty file is a new journal, with no header to parse
+                    {
+                        Assert.Equal(FileSyncJournal.ParseLog(new MemoryStream(damaged, writable: false)).Count, count);
+                    }
                 }
                 finally
                 {
-                    j.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    await j.DisposeAsync();
                 }
-            }, typeof(InvalidDataException));
+            }
         }
         finally
         {
