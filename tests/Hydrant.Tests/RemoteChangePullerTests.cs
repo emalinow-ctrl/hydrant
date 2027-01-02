@@ -68,6 +68,37 @@ public sealed class RemoteChangePullerTests : IDisposable
     }
 
     [Fact]
+    public async Task AnObjectListedWithoutAnETagWaitsAndIsNotRecorded()
+    {
+        _s3.Put("root/a.txt", B("one"));
+        _s3.ListWithoutETags = true;
+        SyncRunResult r = await _engine.RunOnceAsync(default);
+        Assert.Equal((0, 1), (r.Pull.Pulled, r.Pull.Failed));
+        Assert.Contains("without an ETag", Assert.Single(r.Pull.Errors));
+        Assert.False(_state.TryGet("a.txt", out _));
+
+        _s3.ListWithoutETags = false;
+        r = await _engine.RunOnceAsync(default);
+        Assert.Equal((1, 0), (r.Pull.Pulled, r.Pull.Failed));
+        Assert.Equal(B("one"), File.ReadAllBytes(Local("a.txt")));
+    }
+
+    [Fact]
+    public async Task AnAgreedVersionWithNoTagIsPulledAgainInsteadOfFailingEveryRound()
+    {
+        // A state file can hold a file agreed with no remote version; comparing against it used to throw every round.
+        WriteLocal("d.bin", B("old"));
+        _state.Set("d.bin", new SyncedFile(RemoteVersion.None, 3, File.GetLastWriteTimeUtc(Local("d.bin")).Ticks, string.Empty));
+        _s3.Put("root/d.bin", B("newer"));
+        SyncRunResult r = await _engine.RunOnceAsync(default);
+        Assert.Equal((1, 0), (r.Pull.Pulled, r.Pull.Failed));
+        Assert.Equal(B("newer"), File.ReadAllBytes(Local("d.bin")));
+
+        r = await _engine.RunOnceAsync(default);
+        Assert.Equal((0, 0, 0), (r.Pull.Pulled, r.Pull.Failed, r.Push.Uploaded));
+    }
+
+    [Fact]
     public async Task AFileChangedOnBothSidesIsKeptTwiceHereAndThere()
     {
         WriteLocal("notes.md", B("base"));

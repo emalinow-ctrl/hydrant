@@ -46,7 +46,20 @@ public sealed class SyncProcessTests(ITestOutputHelper output)
                     p.Kill();
                     kills++;
                 }
-                await p.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2));
+                try
+                {
+                    await p.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2));
+                }
+                catch (TimeoutException)
+                {
+                    // Say what the stuck process was waiting on before it goes, so a hang can be told apart from a slow run.
+                    string sockets = Sockets(p.Id);
+                    p.Kill();
+                    await p.WaitForExitAsync();
+                    throw new TimeoutException(
+                        $"seed {seed}: {device} via {(endpoint == flaky.Url ? "the flaky proxy" : "the server")} did not exit in 2 minutes.\n" +
+                        $"Its connections:\n{sockets}\nIts output:\n{await text}{await err}\nSteps so far:\n{string.Join("\n", model.Trace)}");
+                }
                 return $"{device} (exit {p.ExitCode})\n{await text}{await err}";
             }
 
@@ -95,6 +108,23 @@ public sealed class SyncProcessTests(ITestOutputHelper output)
         }
         output.WriteLine($"{count} seeds, {versions} versions, {runs} sync processes, {kills} killed, {drops} connections dropped, {failures.Count} failures");
         Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>The TCP connections a process holds, as netstat lists them.</summary>
+    private static string Sockets(int pid)
+    {
+        try
+        {
+            using var netstat = Process.Start(new ProcessStartInfo("netstat", "-ano -p tcp") { RedirectStandardOutput = true })!;
+            string all = netstat.StandardOutput.ReadToEnd();
+            netstat.WaitForExit();
+            string id = pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return string.Join("\n", all.Split('\n').Where(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries) is [.., var last] && last.Trim() == id));
+        }
+        catch (Exception ex)
+        {
+            return "netstat failed: " + ex.Message;
+        }
     }
 
     private static async Task<SortedDictionary<string, int>> Remote(S3MutableStore s3)
