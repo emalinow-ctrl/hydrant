@@ -20,6 +20,7 @@ internal sealed class UploadBufferPool
     private readonly LinkedList<Waiter> _waiters = new();
     private readonly Dictionary<int, Stack<byte[]>> _free = [];
     private long _held;
+    private long _peak;
     private long _cached;
 
     public UploadBufferPool(long capacity)
@@ -29,6 +30,12 @@ internal sealed class UploadBufferPool
     }
 
     public long Capacity { get; }
+
+    /// <summary>Most bytes held at once since this pool was created.</summary>
+    public long PeakHeld
+    {
+        get { lock (_gate) { return _peak; } }
+    }
 
     /// <summary>Bytes held by buffers that are in use right now.</summary>
     public long Held
@@ -54,6 +61,7 @@ internal sealed class UploadBufferPool
             if (_waiters.Count == 0 && Fits(need))
             {
                 _held += need;
+                _peak = Math.Max(_peak, _held);
             }
             else
             {
@@ -127,6 +135,7 @@ internal sealed class UploadBufferPool
             {
                 _waiters.RemoveFirst();
                 _held += first.Value.Length;
+                _peak = Math.Max(_peak, _held);
                 (wake ??= []).Add(first.Value);
             }
         }
