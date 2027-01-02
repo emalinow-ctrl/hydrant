@@ -202,7 +202,7 @@ jobs:
           '@ -replace '(?m)^          ', '' | Set-Content -Path $srvPy
             $srv = Start-Process -FilePath python -ArgumentList @($srvPy, $zipPath, '18942') -PassThru -NoNewWindow
             Start-Sleep -Seconds 2
-            $mountArgs = @('mount-zip', 'http://127.0.0.1:18942/archive.zip', $root, '--policy', 'partial')
+            $mountArgs = @('mount-zip', 'http://127.0.0.1:18942/archive.zip', $root, '--policy', 'partial', '--unsafe-on-demand')
           }
           elseif ('${{ matrix.mode }}' -eq 'pq-tamper-http') {
             $keyPrefix = Join-Path $env:RUNNER_TEMP 'ci-pq'
@@ -241,7 +241,7 @@ jobs:
           '@ -replace '(?m)^          ', '' | Set-Content -Path $srvPy
             $srv = Start-Process -FilePath python -ArgumentList @($srvPy, $hpqPath, '18943') -PassThru -NoNewWindow
             Start-Sleep -Seconds 2
-            $mountArgs = @('mount-pq', 'http://127.0.0.1:18943/secret.hpq', $root, "$keyPrefix.pqkey", '--policy', 'partial')
+            $mountArgs = @('mount-pq', 'http://127.0.0.1:18943/secret.hpq', $root, "$keyPrefix.pqkey", '--policy', 'partial', '--unsafe-on-demand')
           }
           elseif ('${{ matrix.mode }}' -eq 'lazy-tree-validate') {
             $sigPrefix = Join-Path $env:RUNNER_TEMP 'ci-sig'
@@ -251,13 +251,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "keygen-pq failed" }
             & $exe sign-manifest $store "$sigPrefix.sigkey"
             if ($LASTEXITCODE -ne 0) { throw "sign-manifest failed" }
-            $mountArgs = @('mount', $store, $root, '--policy', 'partial', '--lazy-tree', '--validate-data', '--require-signature', "$sigPrefix.sigpub")
+            $mountArgs = @('mount', $store, $root, '--policy', 'partial', '--unsafe-on-demand', '--lazy-tree', '--validate-data', '--require-signature', "$sigPrefix.sigpub")
           }
           else {
             & $exe init-store $store --small-files 50 --large-file-mb 8 --torture-files 16 --seed 42
             if ($LASTEXITCODE -ne 0) { throw "init-store failed" }
             $policy = if ('${{ matrix.mode }}' -eq 'partial-range-exact') { 'partial' } else { 'full' }
             $mountArgs = @('mount', $store, $root, '--policy', $policy, '--hydrate-mode', 'range', '--latency-ms', '2', '--jitter-ms', '3')
+            if ($policy -ne 'full') { $mountArgs += '--unsafe-on-demand' }
           }
 
           $mount = Start-Process -FilePath $exe -PassThru -NoNewWindow `

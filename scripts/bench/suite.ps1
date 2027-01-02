@@ -365,8 +365,8 @@ function Run-ToolSuite([string]$toolName, [string]$url, [string]$manifestJson, [
         New-Item -ItemType Directory -Force $mountRoot | Out-Null
 
         $hArgs = @("mount-http", $manifestJson, $mountRoot)
-        if ($toolName -eq "hydrant-stream") { $hArgs += @("--policy", "progressive", "--streaming") }
-        else                                { $hArgs += @("--policy", "partial") }
+        if ($toolName -eq "hydrant-stream") { $hArgs += @("--policy", "progressive", "--unsafe-on-demand", "--streaming") }
+        else                                { $hArgs += @("--policy", "partial", "--unsafe-on-demand") }
 
         $proc = Start-Process $HydrantExe -ArgumentList $hArgs -PassThru -WindowStyle Hidden
     } else {

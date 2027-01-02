@@ -38,8 +38,8 @@ param(
     [string] $DriveLetter = "R",
     # Each entry is one Hydrant configuration: a label, '=', then extra mount arguments.
     [string[]] $HydrantConfigs = @(
-        "partial=--policy partial",
-        "streaming=--policy progressive --streaming"
+        "partial=--policy partial --unsafe-on-demand",
+        "streaming=--policy progressive --unsafe-on-demand --streaming"
     ),
     [switch] $SkipRclone,
     [string] $OutFile = "first-read-results.json"

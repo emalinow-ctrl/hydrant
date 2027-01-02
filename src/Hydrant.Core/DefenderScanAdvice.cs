@@ -104,7 +104,7 @@ public static class DefenderScanAdvice
         "A Defender exclusion for the folder avoids this, but its files are then not scanned" +
         (oddOffsetReadsSafe
             ? "."
-            : ", and --policy partial or progressive without hydrantflt.sys can then return wrong bytes for reads at odd offsets.");
+            : ", and --policy partial or progressive can then return wrong bytes.");
 
     /// <summary>
     /// True when a Defender exclusion covers the folder: the same folder or a parent, where <c>*</c>

@@ -105,15 +105,15 @@ internal static class DoctorCommand
         int? hydrantFltStart = ReadRegDword(@"SYSTEM\CurrentControlSet\Services\hydrantflt", "Start");
         if (AlignmentFilterProbe.IsRunning())
         {
-            Pass("Experimental hydrantflt.sys minifilter is running: --policy auto uses on-demand partial hydration, safe at any read offset");
+            Pass("Experimental hydrantflt.sys minifilter is running (it removes Win32 327 and 379 under --policy partial --unsafe-on-demand, but --policy auto still uses full hydration)");
         }
         else if (hydrantFltStart is not null && hydrantFltStart != 4)
         {
-            Info("Experimental hydrantflt.sys is installed but not running (start it with 'fltmc load hydrantflt'). Until then --policy auto uses full hydration.");
+            Info("Experimental hydrantflt.sys is installed but not running (start it with 'fltmc load hydrantflt'). --policy auto uses full hydration either way.");
         }
         else
         {
-            Info("Experimental hydrantflt.sys not installed (not required). --policy auto uses full hydration so odd-offset reads never fail with Win32 327.");
+            Info("Experimental hydrantflt.sys not installed (not required). --policy auto uses full hydration, so reads never fail with Win32 327 or return wrong bytes.");
         }
 
         // 7. Microsoft Defender scanning the target folder

@@ -15,9 +15,10 @@ if (-not (Test-Path $HydrantExe)) {
 function Start-HydrantMount([string]$Policy) {
     $log = Join-Path $env:TEMP "hydrant-demo-$Policy.log"
     $err = Join-Path $env:TEMP "hydrant-demo-$Policy.err.log"
-    $proc = Start-Process -FilePath $HydrantExe -ArgumentList @(
+    $unsafe = if ($Policy -in @("partial", "progressive")) { @("--unsafe-on-demand") } else { @() }
+    $proc = Start-Process -FilePath $HydrantExe -ArgumentList (@(
         "mount", $StorePath, $SyncRoot, "--policy", $Policy, "--hydrate-mode", "range", "--latency-ms", "15", "--jitter-ms", "10"
-    ) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError $err
+    ) + $unsafe) -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError $err
 
     for ($i = 0; $i -lt 60 -and -not $proc.HasExited; $i++) {
         if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Hydrant connected' -Quiet)) {

@@ -28,8 +28,8 @@ $blob200 = [byte[]]::new(250007); $rng.NextBytes($blob200); [IO.File]::WriteAllB
 $srv = Start-Process $Rclone -ArgumentList @("serve","http","$work\src","--addr","127.0.0.1:$Port","--read-only") -PassThru -WindowStyle Hidden
 Start-Sleep -Milliseconds 400
 
-$p1 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/repro327.bin","$work\m327","--policy","partial","--http-client","raw") -PassThru -WindowStyle Hidden
-$p2 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/repro379.bin","$work\m379","--policy","partial","--http-client","raw") -PassThru -WindowStyle Hidden
+$p1 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/repro327.bin","$work\m327","--policy","partial","--unsafe-on-demand","--http-client","raw") -PassThru -WindowStyle Hidden
+$p2 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/repro379.bin","$work\m379","--policy","partial","--unsafe-on-demand","--http-client","raw") -PassThru -WindowStyle Hidden
 
 try {
     $f1 = "$work\m327\repro327.bin"
@@ -52,7 +52,7 @@ try {
 
     # Stress: 200 random odd-offset sync + overlapped async reads on a 250,007-byte file
     New-Item -ItemType Directory -Force "$work\m200" | Out-Null
-    $p3 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/odd200.bin","$work\m200","--policy","partial","--http-client","raw") -PassThru -WindowStyle Hidden
+    $p3 = Start-Process $HydrantExe -ArgumentList @("mount-http","http://127.0.0.1:$Port/odd200.bin","$work\m200","--policy","partial","--unsafe-on-demand","--http-client","raw") -PassThru -WindowStyle Hidden
     $ok200 = $false
     try {
         $f3 = "$work\m200\odd200.bin"

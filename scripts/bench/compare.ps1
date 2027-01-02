@@ -206,7 +206,8 @@ function Test-Hydrant([int64[]] $offsets, [string] $name = "hydrant", [string[]]
     if (Test-Path $root) { Remove-Item $root -Recurse -Force }
     New-Item -ItemType Directory -Force $root | Out-Null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $hydrantArgs = @("mount-http", "$Url/bench.bin", $root, "--policy", $HydrantPolicy, "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) + $modeArgs + $HydrantExtraArgs
+    $unsafeArgs = if ($HydrantPolicy -in @("partial", "progressive")) { @("--unsafe-on-demand") } else { @() }
+    $hydrantArgs = @("mount-http", "$Url/bench.bin", $root, "--policy", $HydrantPolicy, "--hydrate-mode", "range", "--trace-timing", "--pipe", $pipe) + $unsafeArgs + $modeArgs + $HydrantExtraArgs
     $p = Start-Process $HydrantExe -ArgumentList $hydrantArgs `
         -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "$name.log") -RedirectStandardError (Join-Path $WorkDir "$name.err")
     try {

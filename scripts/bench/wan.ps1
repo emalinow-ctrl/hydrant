@@ -147,7 +147,7 @@ function Invoke-Tool([string] $tool, [int] $round) {
     if ($tool -like "hydrant-*") {
         $root = Join-Path $WorkDir "m-$tool-$PID-$round"
         New-Item -ItemType Directory -Force $root | Out-Null
-        $mode = if ($tool -eq "hydrant-stream") { @("--policy", "progressive", "--streaming") } else { @("--policy", "partial") }
+        $mode = if ($tool -eq "hydrant-stream") { @("--policy", "progressive", "--unsafe-on-demand", "--streaming") } else { @("--policy", "partial", "--unsafe-on-demand") }
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $p = Start-Process $HydrantExe -PassThru -WindowStyle Hidden -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err" `
             -ArgumentList (@("mount-http", $Url, $root, "--http-client", "raw", "--pipe", "wan-$PID-$round") + $mode)
