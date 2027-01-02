@@ -112,7 +112,7 @@ internal static class Program
         Console.WriteLine("  hydrant init-store <storePath> [--small-files N] [--large-file-mb N] [--torture-files N] [--seed N]");
         Console.WriteLine("  hydrant journal <dir> [--from LSN]                    print a sync journal");
         Console.WriteLine("  hydrant journal-crash-test [--rounds N]                kill a journal writer at random points and check no acknowledged append is lost");
-        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy auto|full|partial|progressive] [--streaming|--force-streaming] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
+        Console.WriteLine("  hydrant mount <storePath> <syncRootPath> [--policy auto|full|partial|progressive] [--unsafe-on-demand] [--streaming|--force-streaming] [--hydrate-mode range|whole-file] [--lazy-tree] [--validate-data] [--require-signature PUB] [--cache-dir DIR] [--dedup] [--prefetch N] [--max-local-gb N|--max-local-mb N] [--max-mbps N] [--drive-letter H:] [--icon PATH.ico] [--label NAME] [--http-client raw|sockets|http2|http3] [--trace-timing] [--journal DIR] [--verbose] [--tui]");
         Console.WriteLine("  hydrant mount-http <urlOrManifestJson> <syncRootPath> [mount options...]");
         Console.WriteLine("  hydrant mount-hf <org/repo> <syncRootPath> [--type model|dataset] [--revision main] [--token HF_TOKEN] [mount options...]");
         Console.WriteLine("  hydrant mount-gdrive <folderId|root> <syncRootPath> [--token ACCESS_TOKEN | --oauth-client ID [--oauth-secret SECRET]] [--token-file PATH] [mount options...]");
@@ -456,7 +456,8 @@ internal static class Program
         {
             var policyDecision = HydrationPolicyChoice.Resolve(
                 GetStringOption(args, "--policy", HydrationPolicyChoice.AutoOptionValue),
-                AlignmentFilterProbe.IsRunning());
+                AlignmentFilterProbe.IsRunning(),
+                HasFlag(args, HydrationPolicyChoice.UnsafeOnDemandFlag));
             var policy = ToCfPolicy(policyDecision.Policy);
             if (policyDecision.Warning is not null)
             {

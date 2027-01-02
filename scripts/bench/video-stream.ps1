@@ -311,8 +311,8 @@ try {
             if (Test-Path $mountRoot) { Remove-Item $mountRoot -Recurse -Force }
             New-Item -ItemType Directory -Force $mountRoot | Out-Null
             $hArgs = @("mount-http", $manifestJson, $mountRoot)
-            if ($t -eq "hydrant-stream") { $hArgs += @("--policy", "progressive", "--streaming") }
-            else                         { $hArgs += @("--policy", "partial") }
+            if ($t -eq "hydrant-stream") { $hArgs += @("--policy", "progressive", "--unsafe-on-demand", "--streaming") }
+            else                         { $hArgs += @("--policy", "partial", "--unsafe-on-demand") }
             $proc = Start-Process $HydrantExe -ArgumentList $hArgs -PassThru -WindowStyle Hidden
         } else {
             $mode = if ($t -eq "rclone-off") { "off" } else { "full" }

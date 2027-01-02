@@ -7,7 +7,7 @@ public sealed class DefenderScanAdviceTests
 {
     private const string Folder = @"C:\Users\me\Models\llama";
     private static readonly HydrationPolicyDecision Full = HydrationPolicyChoice.Resolve("full", false);
-    private static readonly HydrationPolicyDecision Partial = HydrationPolicyChoice.Resolve("partial", false);
+    private static readonly HydrationPolicyDecision Partial = HydrationPolicyChoice.Resolve("partial", false, unsafeOnDemandAllowed: true);
 
     [Fact]
     public void ClassifiesEachState()
