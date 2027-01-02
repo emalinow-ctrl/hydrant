@@ -24,6 +24,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
     public int FailPutsAfter = int.MaxValue;
     public int CopyRequests;
     public int ListPageSize = 1000;
+    public bool ListWithoutETags;
     public int ListRequests;
     public int GetObjectRequests;
     public string? LastAuthorization;
@@ -77,7 +78,7 @@ internal sealed class FakeS3Handler(string bucket) : HttpMessageHandler
             int end = Math.Min(page.Count, start + ListPageSize);
             for (int i = start; i < end; i++)
             {
-                sb.Append($"<Contents><Key>{System.Security.SecurityElement.Escape(page[i].Key)}</Key><Size>{page[i].Data.Length}</Size><ETag>{System.Security.SecurityElement.Escape(page[i].ETag)}</ETag></Contents>");
+                sb.Append($"<Contents><Key>{System.Security.SecurityElement.Escape(page[i].Key)}</Key><Size>{page[i].Data.Length}</Size>{(ListWithoutETags ? "" : $"<ETag>{System.Security.SecurityElement.Escape(page[i].ETag)}</ETag>")}</Contents>");
             }
             bool more = end < page.Count;
             sb.Append($"<IsTruncated>{(more ? "true" : "false")}</IsTruncated>");

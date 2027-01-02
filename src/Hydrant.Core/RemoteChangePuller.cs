@@ -181,6 +181,12 @@ public sealed class RemoteChangePuller
 
     private async Task ApplyRemoteObjectAsync(string path, RemoteVersion remote, Counters c, CancellationToken ct)
     {
+        if (remote.IsNone)
+        {
+            // Recorded, a version with no tag could never be told apart from the next one, and no later write could be
+            // made conditional on it. Left alone, the file comes down once the server lists it with its ETag.
+            throw new InvalidDataException("The server listed it without an ETag, so it waits until the server reports one.");
+        }
         bool known = _state.TryGet(path, out SyncedFile? agreed);
         if (known && SameVersion(agreed!.Remote, remote))
         {
@@ -459,8 +465,10 @@ public sealed class RemoteChangePuller
         return Convert.ToHexStringLower(await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false));
     }
 
+    // An agreed version with no tag, as a state file written before the check above may hold, matches nothing, so the
+    // file is pulled again and gets a real one.
     private static bool SameVersion(RemoteVersion a, RemoteVersion b)
-        => string.Equals(a.Value.Trim('"'), b.Value.Trim('"'), StringComparison.Ordinal);
+        => !a.IsNone && !b.IsNone && string.Equals(a.Value.Trim('"'), b.Value.Trim('"'), StringComparison.Ordinal);
 
     private string TempPath(string path)
     {
