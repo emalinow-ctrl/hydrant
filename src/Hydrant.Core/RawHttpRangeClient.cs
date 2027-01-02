@@ -231,13 +231,14 @@ public sealed class RawHttpRangeClient : IDisposable
         }
 
         SeqTracker tracker = _seqTrackers.GetOrAdd(url.AbsoluteUri, static _ => new SeqTracker());
-        ReadRun run = tracker.NoteRead(offset, destination.Length, out int runReads, out long runBytes);
+        ReadRun run = tracker.NoteRead(offset, destination.Length, out int runReads, out long runBytes, out bool othersInFlight);
         try
         {
-            return ReadRangeCore(url, tracker, run, runReads, runBytes, offset, destination, expectedStrongETag, maxRetries, cancellationToken);
+            return ReadRangeCore(url, tracker, run, runReads, runBytes, othersInFlight, offset, destination, expectedStrongETag, maxRetries, cancellationToken);
         }
         finally
         {
+            tracker.EndRead();
             run.Complete(offset + destination.Length);
         }
     }
@@ -248,6 +249,7 @@ public sealed class RawHttpRangeClient : IDisposable
         ReadRun run,
         int runReads,
         long runBytes,
+        bool othersInFlight,
         long offset,
         Span<byte> destination,
         string? expectedStrongETag,
@@ -291,7 +293,7 @@ public sealed class RawHttpRangeClient : IDisposable
         // block already hands over to the read-ahead.
         double rttMs = HopTimingTracker.TicksToMs(Volatile.Read(ref _lastRttTicks));
         bool maybeWan = rttMs >= WanRttMs || (rttMs == 0 && Volatile.Read(ref _warmUpStarted) != 0);
-        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, maybeWan, ReadAheadBusy);
+        long windowBytes = ChooseWindow(offset, destination.Length, runReads, runBytes, maybeWan, ReadAheadBusy, othersInFlight);
         run.Streaming = windowBytes > destination.Length + (long)HeadTailBytes;
         if (windowBytes > 0 &&
             TryOpenAndReadStreamingConn(tracker, effectiveUrl, endpoint, prefix, offset, destination, windowBytes, isolated: runReads == 0, expectedStrongETag, maxRetries, cancellationToken, out int openedStreamBytes))
@@ -457,12 +459,20 @@ public sealed class RawHttpRangeClient : IDisposable
         Environment.TickCount64 - Volatile.Read(ref _readAheadLastUse) < 100;
 
     /// <summary>How many bytes to request for a read, or 0 to request exactly the read itself.</summary>
-    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool distant, bool readAheadBusy)
+    private static long ChooseWindow(long offset, int length, int runReads, long runBytes, bool distant, bool readAheadBusy, bool othersInFlight = false)
     {
         if (length >= ReadAheadMinReadBytes)
         {
             // On a distant link every new connection has to ramp up again, so a sequential reader
             // keeps one stream. So do readers next to one that already has the read-ahead.
+            // A large read that starts a new run on a distant link while another read of the same
+            // file is still in flight is most likely one of several parallel readers. It asks for
+            // four times its length, so its next reads need no round trip of their own, while a
+            // lone scrub elsewhere in the file costs at most a few reads' worth of extra data.
+            if (distant && othersInFlight && runReads == 0 && offset != 0)
+            {
+                return Math.Min(StreamWindowBytes, (long)length * 4);
+            }
             return !distant && !readAheadBusy ? 0
                 : offset == 0 || runBytes >= ReadAheadMinReadBytes ? StreamWindowBytes
                 : (long)length + TailBytes;
@@ -1982,16 +1992,28 @@ public sealed class RawHttpRangeClient : IDisposable
 
         private readonly ReadRun?[] _runs = new ReadRun?[MaxCursors];
         private long _runClock;
+        private int _inFlight;
+
+        /// <summary>Marks the end of a read that <see cref="NoteRead"/> recorded.</summary>
+        public void EndRead()
+        {
+            lock (Sync)
+            {
+                _inFlight--;
+            }
+        }
 
         /// <summary>
         /// Records a read and returns the contiguous run it continues, with how many reads and bytes
         /// came directly before it (0 and 0 for an isolated read). Called before the read is served,
         /// so chunks of one large request that are fetched in parallel still count as one run.
         /// </summary>
-        public ReadRun NoteRead(long offset, int length, out int priorReads, out long priorBytes)
+        public ReadRun NoteRead(long offset, int length, out int priorReads, out long priorBytes, out bool othersInFlight)
         {
             lock (Sync)
             {
+                othersInFlight = _inFlight > 0;
+                _inFlight++;
                 int slot = 0;
                 ReadRun? run = null;
                 for (int i = 0; i < _runs.Length; i++)
